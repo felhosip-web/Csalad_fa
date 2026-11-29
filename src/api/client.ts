@@ -171,7 +171,6 @@ export const familyApi = {
       death_date?: string;
       is_living?: boolean;
       relation_type?: RelationType;
-      union_id?: string | null;
     },
   ): Promise<{ person: Person }> {
     return request<{ person: Person }>(

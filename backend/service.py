@@ -544,21 +544,22 @@ class FamilyTreeService:
         """Create a new person and immediately link them as parent of child_id."""
         relation_type = validate_relation_type(payload.get("relation_type"))
         raw_union_id = payload.get("union_id")
-        union_id = normalize_text(raw_union_id) if raw_union_id else None
+        if raw_union_id is not None:
+            raise ValidationError(
+                "Új szülő hozzáadásakor union_id nem adható meg; az új személy még nem tagja meglévő kapcsolatnak."
+            )
         person_fields = self._validate_person_payload(payload, partial=False)
 
         conn, repo = self._repo()
         try:
             conn.execute("BEGIN IMMEDIATE;")
             repo.get_person(child_id)
-            if union_id is not None:
-                repo.get_union(union_id)
             self._push_undo(f"Szülő hozzáadása: {person_fields['full_name']}")
             parent = repo.create_person(**person_fields)
             rel = repo.upsert_parent_child(
                 child_id=child_id,
                 parent_id=parent.id,
-                union_id=union_id,
+                union_id=None,
                 relation_type=relation_type,
             )
             conn.commit()

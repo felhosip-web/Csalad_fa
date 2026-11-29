@@ -24,7 +24,7 @@ Alapértelmezett helyi cím: `http://127.0.0.1:8001` (vagy a Vite/Express proxy-
 
 ## Gyors kapcsolathozzáadás (kevésbé technikai felhasználóknak)
 
-- `POST /api/persons/{id}/quick-parent` — Új szülő létrehozása és összekapcsolása (`relation_type`, opcionális `union_id`).
+- `POST /api/persons/{id}/quick-parent` — Új szülő létrehozása és összekapcsolása (`relation_type`). A `union_id` elhagyható vagy `null`; nem null érték nem adható meg, mert az új személy a meglévő unionok egyikének sem tagja. Meglévő szülő unionhoz kötéséhez a `POST /api/relations` útvonal használható.
 - `POST /api/persons/{id}/quick-child` — Új gyermek létrehozása és összekapcsolása (`union_id`, `link_both_partners: true`).
 - `POST /api/persons/{id}/quick-partner` — Új partner létrehozása és `union` rekord felvétele (`status`, `start_date`, `end_date`).
 
