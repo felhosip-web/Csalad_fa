@@ -544,7 +544,7 @@ class FamilyTreeService:
         """Create a new person and immediately link them as parent of child_id."""
         relation_type = validate_relation_type(payload.get("relation_type"))
         raw_union_id = payload.get("union_id")
-        if raw_union_id:
+        if raw_union_id is not None:
             raise ValidationError(
                 "Új szülő hozzáadásakor union_id nem adható meg; az új személy még nem tagja meglévő kapcsolatnak."
             )

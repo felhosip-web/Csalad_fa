@@ -254,7 +254,7 @@ class SchemaAndServiceTests(unittest.TestCase):
         relations_before = self._parent_child_pairs()
         undo_count_before = len(self.service._undo_stack)
 
-        for union_id in ("missing-union", union["id"]):
+        for union_id in ("missing-union", union["id"], ""):
             with self.subTest(union_id=union_id):
                 with self.assertRaises(ValidationError):
                     self.service.quick_add_parent(
