@@ -217,6 +217,11 @@ class SchemaAndServiceTests(unittest.TestCase):
             child_id, {"full_name": "Gyorsan hozzáadott szülő"}
         )
         expected.add((child_id, parent_result["person"]["id"]))
+        null_union_parent = self.service.quick_add_parent(
+            child_id,
+            {"full_name": "Null unionos szülő", "union_id": None},
+        )
+        expected.add((child_id, null_union_parent["person"]["id"]))
         self.assertEqual(self._parent_child_pairs(), expected)
 
         partner_result = self.service.quick_add_partner(
@@ -227,6 +232,107 @@ class SchemaAndServiceTests(unittest.TestCase):
         self.assertEqual(
             {item["id"] for item in self.service.get_tree_snapshot()["unions"]},
             {union["id"], partner_result["union"]["id"]},
+        )
+
+    def test_quick_add_parent_rejects_union_id_without_partial_changes(self) -> None:
+        child = self.service.create_person({"full_name": "Célgyermek"})
+        first_partner = self.service.create_person({"full_name": "Union első tag"})
+        second_partner = self.service.create_person({"full_name": "Union második tag"})
+        union = self.service.create_union(
+            {
+                "partner1_id": first_partner["id"],
+                "partner2_id": second_partner["id"],
+            }
+        )
+        conn = connect_sqlite(self.service.db_path)
+        try:
+            person_count_before = int(
+                conn.execute("SELECT COUNT(*) FROM persons;").fetchone()[0]
+            )
+        finally:
+            conn.close()
+        relations_before = self._parent_child_pairs()
+        undo_count_before = len(self.service._undo_stack)
+
+        for union_id in ("missing-union", union["id"]):
+            with self.subTest(union_id=union_id):
+                with self.assertRaises(ValidationError):
+                    self.service.quick_add_parent(
+                        child["id"],
+                        {
+                            "full_name": f"Elutasított szülő {union_id}",
+                            "union_id": union_id,
+                        },
+                    )
+
+                conn = connect_sqlite(self.service.db_path)
+                try:
+                    self.assertEqual(
+                        conn.execute("SELECT COUNT(*) FROM persons;").fetchone()[0],
+                        person_count_before,
+                    )
+                finally:
+                    conn.close()
+                self.assertEqual(self._parent_child_pairs(), relations_before)
+                self.assertEqual(len(self.service._undo_stack), undo_count_before)
+
+    def test_quick_add_child_checks_and_selects_union_members(self) -> None:
+        shared_parent = self.service.create_person({"full_name": "Több unionos szülő"})
+        first_partner = self.service.create_person({"full_name": "Első partner"})
+        second_partner = self.service.create_person({"full_name": "Második partner"})
+        outsider = self.service.create_person({"full_name": "Nem tag"})
+        first_union = self.service.create_union(
+            {
+                "partner1_id": shared_parent["id"],
+                "partner2_id": first_partner["id"],
+            }
+        )
+        second_union = self.service.create_union(
+            {
+                "partner1_id": shared_parent["id"],
+                "partner2_id": second_partner["id"],
+            }
+        )
+        conn = connect_sqlite(self.service.db_path)
+        try:
+            person_count_before = int(
+                conn.execute("SELECT COUNT(*) FROM persons;").fetchone()[0]
+            )
+        finally:
+            conn.close()
+
+        with self.assertRaises(ValidationError):
+            self.service.quick_add_child(
+                outsider["id"],
+                {"full_name": "Elutasított gyermek", "union_id": second_union["id"]},
+            )
+        conn = connect_sqlite(self.service.db_path)
+        try:
+            self.assertEqual(
+                conn.execute("SELECT COUNT(*) FROM persons;").fetchone()[0],
+                person_count_before,
+            )
+        finally:
+            conn.close()
+        self.assertEqual(self._parent_child_pairs(), set())
+
+        result = self.service.quick_add_child(
+            shared_parent["id"],
+            {"full_name": "Második union gyermeke", "union_id": second_union["id"]},
+        )
+        child_id = result["person"]["id"]
+        self.assertEqual(
+            {(relation["parent_id"], relation["union_id"]) for relation in result["relations"]},
+            {
+                (shared_parent["id"], second_union["id"]),
+                (second_partner["id"], second_union["id"]),
+            },
+        )
+        self.assertNotIn(first_partner["id"], {r["parent_id"] for r in result["relations"]})
+        self.assertNotEqual(first_union["id"], second_union["id"])
+        self.assertEqual(
+            self._parent_child_pairs(),
+            {(child_id, shared_parent["id"]), (child_id, second_partner["id"])},
         )
 
     def test_concurrent_parent_child_additions_cannot_create_cycle(self) -> None:
