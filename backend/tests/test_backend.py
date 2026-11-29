@@ -17,6 +17,7 @@ import urllib.request
 import zipfile
 from pathlib import Path
 
+import backend.db as db_module
 from backend.db import CURRENT_SCHEMA_VERSION, connect_sqlite, ensure_schema, get_schema_version
 from backend.media import MAX_UPLOAD_BYTES
 from backend.models import (
@@ -85,6 +86,29 @@ class PartialDateTests(unittest.TestCase):
         with self.assertRaises(ValidationError) as ctx:
             validate_date_order("1990", "1985", earlier_label="Születési dátum", later_label="Halálozási dátum")
         self.assertIn("nem lehet korábbi", ctx.exception.message)
+
+
+class SQLiteConnectionTests(unittest.TestCase):
+    def test_connect_closes_connection_and_preserves_configuration_error(self) -> None:
+        class CloseRaisesConnection(db_module._TrackedConnection):
+            def close(self) -> None:
+                super().close()
+                raise OSError("simulated close failure")
+
+        original_connect = sqlite3.connect
+        conn = original_connect(":memory:", factory=CloseRaisesConnection)
+        configure_error = sqlite3.OperationalError("simulated configuration failure")
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            with mock.patch.object(db_module.sqlite3, "connect", return_value=conn), mock.patch.object(
+                db_module, "configure_connection", side_effect=configure_error
+            ):
+                with self.assertRaisesRegex(
+                    sqlite3.OperationalError, "simulated configuration failure"
+                ):
+                    connect_sqlite(Path(tmp_dir) / "broken.db")
+
+        with self.assertRaises(sqlite3.ProgrammingError):
+            conn.execute("SELECT 1;")
 
 
 class SchemaAndServiceTests(unittest.TestCase):
@@ -1113,6 +1137,32 @@ class WorkspaceAtomicityTests(unittest.TestCase):
         held_connection = connect_sqlite(self.root / "family.db")
         FamilyRepository(held_connection).create_person(full_name="WAL-ban commitolt adat")
         before = self._workspace_state()
+        wal_path = self.root / "family.db-wal"
+        self.assertTrue(wal_path.is_file())
+        self.assertGreater(wal_path.stat().st_size, 0)
+
+        def snapshot_active_files() -> dict[str, bytes]:
+            candidates = [
+                self.root / "family.db",
+                self.root / "family.db-wal",
+                self.root / "family.db-shm",
+                self.root / "meta.json",
+                *(self.root / "media").rglob("*"),
+            ]
+            return {
+                path.relative_to(self.root).as_posix(): path.read_bytes()
+                for path in candidates
+                if path.is_file()
+            }
+
+        files_before_rejected_swap = snapshot_active_files()
+        try:
+            with self.assertRaises(WorkspaceSwapError):
+                self.service.import_package(archive)
+            self.assertEqual(snapshot_active_files(), files_before_rejected_swap)
+        finally:
+            held_connection.close()
+
         install = workspace_ops._install_path
 
         def fail_after_database_install(source: Path, destination: Path, previous: Path) -> None:
@@ -1120,14 +1170,11 @@ class WorkspaceAtomicityTests(unittest.TestCase):
             if destination.name == "family.db":
                 raise OSError("injected metadata boundary failure")
 
-        try:
-            with mock.patch.object(
-                workspace_ops, "_install_path", side_effect=fail_after_database_install
-            ):
-                with self.assertRaises(WorkspaceSwapError):
-                    self.service.import_package(archive)
-        finally:
-            held_connection.close()
+        with mock.patch.object(
+            workspace_ops, "_install_path", side_effect=fail_after_database_install
+        ):
+            with self.assertRaises(WorkspaceSwapError):
+                self.service.import_package(archive)
 
         after = self._workspace_state()
         self.assertEqual(after, before)

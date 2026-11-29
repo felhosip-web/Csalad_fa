@@ -15,6 +15,7 @@ import threading
 import uuid
 from typing import Iterator
 
+from .db import assert_no_open_sqlite_connections
 from .models import WorkspaceRecoveryError, WorkspaceSwapError
 
 _JOURNAL_NAME = ".workspace-journal.json"
@@ -299,6 +300,13 @@ def _transaction_root(root: Path, journal: dict[str, object]) -> Path:
 
 
 def _restore_old_workspace(root: Path, transaction: Path, journal: dict[str, object]) -> None:
+    try:
+        assert_no_open_sqlite_connections(root / "family.db")
+    except sqlite3.OperationalError as exc:
+        raise WorkspaceRecoveryError(
+            "A workspace nem állítható vissza, amíg SQLite-kapcsolat használja az adatbázist."
+        ) from exc
+
     old_dir = transaction / "old"
     flags = journal.get("old_present")
     names = ("family.db", "meta.json", "media")
@@ -321,9 +329,6 @@ def _restore_old_workspace(root: Path, transaction: Path, journal: dict[str, obj
             require_meta=flags["meta.json"],
             check_meta=False,
         )
-
-    for sidecar in (root / "family.db-wal", root / "family.db-shm"):
-        sidecar.unlink(missing_ok=True)
 
     for name in names:
         live = root / name
@@ -392,6 +397,10 @@ def _recover_workspace_locked(root: Path) -> None:
 
 
 def _install_path(source: Path, destination: Path, previous: Path) -> None:
+    if destination.name == "family.db":
+        os.replace(source, destination)
+        _fsync_directory(destination.parent)
+        return
     if destination.exists():
         previous.parent.mkdir(parents=True, exist_ok=True)
         os.replace(destination, previous)
@@ -405,6 +414,13 @@ def replace_workspace(workspace_dir: str | Path, prepared_workspace: str | Path)
     prepared = Path(prepared_workspace).resolve()
     with workspace_operation(root):
         _verify_workspace(prepared, check_checksums=True)
+        try:
+            assert_no_open_sqlite_connections(root / "family.db")
+        except sqlite3.OperationalError as exc:
+            raise WorkspaceSwapError(
+                "A workspace nem cserélhető, amíg egy SQLite-kapcsolat nyitva tartja az adatbázist."
+            ) from exc
+
         transaction_id = uuid.uuid4().hex
         transaction = root / f"{_TRANSACTION_PREFIX}{transaction_id}"
         new_dir = transaction / "new"
@@ -445,14 +461,22 @@ def replace_workspace(workspace_dir: str | Path, prepared_workspace: str | Path)
             }
             try:
                 _write_json_durable(root / _JOURNAL_NAME, journal)
-                for sidecar in (root / "family.db-wal", root / "family.db-shm"):
-                    sidecar.unlink(missing_ok=True)
-                for name in ("media", "family.db", "meta.json"):
+                for name in ("family.db", "media", "meta.json"):
                     _install_path(new_dir / name, root / name, previous_dir / name)
                 _verify_workspace(root, check_checksums=True)
                 journal["phase"] = "committed"
                 _write_json_durable(root / _JOURNAL_NAME, journal)
             except BaseException as exc:
+                active_changed = any(
+                    (previous_dir / name).exists()
+                    or not (new_dir / name).exists()
+                    for name in ("family.db", "meta.json", "media")
+                )
+                if not active_changed:
+                    _cleanup_transaction(root, journal)
+                    raise WorkspaceSwapError(
+                        "A workspace-csere biztonságosan elutasítva; az aktív workspace változatlan maradt."
+                    ) from exc
                 try:
                     _restore_old_workspace(root, transaction, journal)
                     _cleanup_transaction(root, journal)
