@@ -3,16 +3,16 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from functools import wraps
 from pathlib import Path
 import sqlite3
+import shutil
 import tempfile
 from typing import Any
 
 from .db import connect_sqlite
 from .gedcom import export_gedcom_text, parse_gedcom_bytes
 from .media import (
-    _atomic_write_bytes,
-    cleanup_unused_avatars,
     delete_media_file,
     resolve_media_path,
     save_portrait_image,
@@ -20,6 +20,7 @@ from .media import (
 from .models import ConflictError, NotFoundError, PackageError, ParentChild, Person, UnionRecord, ValidationError
 from .package import (
     export_ftree_package,
+    finalize_workspace,
     import_ftree_package_checked,
     initialize_workspace,
     read_workspace_meta,
@@ -38,16 +39,27 @@ from .validators import (
     validate_source_type,
     validate_union_status,
 )
+from .workspace import replace_workspace, workspace_operation
 
 
 @dataclass
 class _UndoSnapshot:
     label: str
     db_bytes: bytes
+    meta_bytes: bytes
     media_backups: dict[str, bytes]
 
 
 MAX_UNDO_STEPS = 25
+
+
+def _workspace_synchronized(method):
+    @wraps(method)
+    def synchronized(self, *args, **kwargs):
+        with workspace_operation(self.workspace_dir):
+            return method(self, *args, **kwargs)
+
+    return synchronized
 
 
 class FamilyTreeService:
@@ -55,7 +67,8 @@ class FamilyTreeService:
 
     def __init__(self, workspace_dir: str | Path) -> None:
         self.workspace_dir = Path(workspace_dir)
-        self.db_path = initialize_workspace(self.workspace_dir)
+        with workspace_operation(self.workspace_dir):
+            self.db_path = initialize_workspace(self.workspace_dir)
         self._undo_stack: list[_UndoSnapshot] = []
 
     def _repo(self) -> tuple[Any, FamilyRepository]:
@@ -63,7 +76,14 @@ class FamilyTreeService:
         return conn, FamilyRepository(conn)
 
     def _push_undo(self, label: str, *, media_paths: list[str] | None = None) -> None:
-        """Save a lightweight SQLite backup snapshot before a mutating operation."""
+        """Save a SQLite backup and changed media before a mutating operation."""
+        self._undo_stack.append(self._make_undo_snapshot(label, media_paths=media_paths))
+        if len(self._undo_stack) > MAX_UNDO_STEPS:
+            self._undo_stack.pop(0)
+
+    def _make_undo_snapshot(
+        self, label: str, *, media_paths: list[str] | None = None
+    ) -> _UndoSnapshot:
         with tempfile.TemporaryDirectory(prefix="ftree_undo_") as tmp_dir:
             snap_path = Path(tmp_dir) / "snap.db"
             src_conn = connect_sqlite(self.db_path)
@@ -89,43 +109,37 @@ class FamilyTreeService:
             except ValidationError:
                 pass
 
-        self._undo_stack.append(
-            _UndoSnapshot(label=label, db_bytes=db_bytes, media_backups=media_backups)
+        return _UndoSnapshot(
+            label=label,
+            db_bytes=db_bytes,
+            meta_bytes=(self.workspace_dir / "meta.json").read_bytes(),
+            media_backups=media_backups,
         )
-        if len(self._undo_stack) > MAX_UNDO_STEPS:
-            self._undo_stack.pop(0)
 
+    @_workspace_synchronized
     def undo_last_action(self) -> dict[str, Any]:
         """Restore the workspace to the state prior to the latest mutation."""
         if not self._undo_stack:
             raise ValidationError("Nincs visszavonható művelet.")
-        snap = self._undo_stack.pop()
-        for suffix in ("-wal", "-shm"):
-            sidecar = Path(f"{self.db_path}{suffix}")
-            if sidecar.is_file():
-                sidecar.unlink()
-        _atomic_write_bytes(self.db_path, snap.db_bytes)
-        for suffix in ("-wal", "-shm"):
-            sidecar = Path(f"{self.db_path}{suffix}")
-            if sidecar.is_file():
-                sidecar.unlink()
+        snap = self._undo_stack[-1]
+        with tempfile.TemporaryDirectory(prefix="ftree_undo_") as tmp_dir:
+            staged = Path(tmp_dir) / "workspace"
+            staged.mkdir()
+            (staged / "family.db").write_bytes(snap.db_bytes)
+            (staged / "meta.json").write_bytes(snap.meta_bytes)
+            current_media = self.workspace_dir / "media"
+            if current_media.is_dir():
+                shutil.copytree(current_media, staged / "media")
+            else:
+                (staged / "media").mkdir()
+            for rel, data in snap.media_backups.items():
+                target = staged / rel
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_bytes(data)
+            finalize_workspace(staged)
+            replace_workspace(self.workspace_dir, staged)
 
-        for rel, data in snap.media_backups.items():
-            try:
-                target = resolve_media_path(self.workspace_dir, rel)
-                _atomic_write_bytes(target, data)
-            except ValidationError:
-                pass
-
-        conn, _repo = self._repo()
-        try:
-            avatar_rows = conn.execute(
-                "SELECT DISTINCT avatar_path FROM persons WHERE avatar_path != '';"
-            ).fetchall()
-            referenced_paths = {str(r["avatar_path"]).lstrip("/") for r in avatar_rows}
-        finally:
-            conn.close()
-        cleanup_unused_avatars(self.workspace_dir, referenced_paths)
+        self._undo_stack.pop()
 
         return {
             "undone_label": snap.label,
@@ -134,6 +148,7 @@ class FamilyTreeService:
         }
 
     # --- Tree & Metadata ---
+    @_workspace_synchronized
     def get_tree_snapshot(self, search: str = "") -> dict[str, Any]:
         conn, repo = self._repo()
         try:
@@ -161,6 +176,7 @@ class FamilyTreeService:
         finally:
             conn.close()
 
+    @_workspace_synchronized
     def rename_tree(self, tree_name: str) -> dict[str, Any]:
         clean_name = validate_required_name(tree_name, "Családfa neve")
         conn, repo = self._repo()
@@ -174,22 +190,21 @@ class FamilyTreeService:
         write_workspace_meta(self.workspace_dir, meta)
         return meta.to_dict()
 
+    @_workspace_synchronized
     def create_new_tree(self, tree_name: str = "Új családfa") -> dict[str, Any]:
         clean_name = validate_required_name(tree_name, "Családfa neve")
+        with tempfile.TemporaryDirectory(prefix="ftree_new_") as tmp_dir:
+            staged = Path(tmp_dir) / "workspace"
+            initialize_workspace(staged, tree_name=clean_name)
+            (staged / "media" / "avatars").mkdir(parents=True, exist_ok=True)
+            finalize_workspace(staged)
+            replace_workspace(self.workspace_dir, staged)
+        self.db_path = self.workspace_dir / "family.db"
         self._undo_stack.clear()
-        for fname in ("family.db", "family.db-wal", "family.db-shm", "meta.json"):
-            p = self.workspace_dir / fname
-            if p.is_file():
-                p.unlink()
-        media_dir = self.workspace_dir / "media"
-        if media_dir.exists():
-            import shutil
-
-            shutil.rmtree(media_dir)
-        self.db_path = initialize_workspace(self.workspace_dir, tree_name=clean_name)
         return self.get_tree_snapshot()
 
     # --- Person CRUD ---
+    @_workspace_synchronized
     def list_persons(self, search: str = "") -> list[dict[str, Any]]:
         conn, repo = self._repo()
         try:
@@ -197,6 +212,7 @@ class FamilyTreeService:
         finally:
             conn.close()
 
+    @_workspace_synchronized
     def create_person(self, payload: dict[str, Any]) -> dict[str, Any]:
         cleaned = self._validate_person_payload(payload, partial=False)
         self._push_undo(f"Személy felvétele: {cleaned['full_name']}")
@@ -207,6 +223,7 @@ class FamilyTreeService:
         finally:
             conn.close()
 
+    @_workspace_synchronized
     def update_person(self, person_id: str, payload: dict[str, Any]) -> dict[str, Any]:
         cleaned = self._validate_person_payload(payload, partial=True)
         conn, repo = self._repo()
@@ -232,6 +249,7 @@ class FamilyTreeService:
         finally:
             conn.close()
 
+    @_workspace_synchronized
     def delete_person(self, person_id: str) -> dict[str, Any]:
         conn, repo = self._repo()
         try:
@@ -247,6 +265,7 @@ class FamilyTreeService:
             delete_media_file(self.workspace_dir, deleted.avatar_path)
         return {"deleted": deleted.to_dict()}
 
+    @_workspace_synchronized
     def upload_person_avatar(self, person_id: str, raw_bytes: bytes) -> dict[str, Any]:
         conn, repo = self._repo()
         saved_path = ""
@@ -274,6 +293,7 @@ class FamilyTreeService:
 
         return {"person": updated.to_dict(), "media": media_info}
 
+    @_workspace_synchronized
     def remove_person_avatar(self, person_id: str) -> dict[str, Any]:
         conn, repo = self._repo()
         try:
@@ -290,6 +310,7 @@ class FamilyTreeService:
         delete_media_file(self.workspace_dir, existing.avatar_path)
         return updated.to_dict()
 
+    @_workspace_synchronized
     def get_person_bundle(self, person_id: str) -> dict[str, Any]:
         """Return a person with parents, unions, children, and computed full/half siblings."""
         conn, repo = self._repo()
@@ -390,6 +411,7 @@ class FamilyTreeService:
             conn.close()
 
     # --- Unions ---
+    @_workspace_synchronized
     def create_union(self, payload: dict[str, Any]) -> dict[str, Any]:
         partner1_id = normalize_text(payload.get("partner1_id"))
         raw_p2 = payload.get("partner2_id")
@@ -430,6 +452,7 @@ class FamilyTreeService:
         finally:
             conn.close()
 
+    @_workspace_synchronized
     def update_union(self, union_id: str, payload: dict[str, Any]) -> dict[str, Any]:
         conn, repo = self._repo()
         try:
@@ -478,6 +501,7 @@ class FamilyTreeService:
         finally:
             conn.close()
 
+    @_workspace_synchronized
     def delete_union(self, union_id: str) -> dict[str, Any]:
         conn, repo = self._repo()
         try:
@@ -489,6 +513,7 @@ class FamilyTreeService:
             conn.close()
 
     # --- Parent-Child Relations ---
+    @_workspace_synchronized
     def add_parent_child(self, payload: dict[str, Any]) -> dict[str, Any]:
         child_id = normalize_text(payload.get("child_id"))
         parent_id = normalize_text(payload.get("parent_id"))
@@ -529,6 +554,7 @@ class FamilyTreeService:
         finally:
             conn.close()
 
+    @_workspace_synchronized
     def delete_parent_child(self, child_id: str, parent_id: str) -> dict[str, Any]:
         conn, repo = self._repo()
         try:
@@ -540,6 +566,7 @@ class FamilyTreeService:
             conn.close()
 
     # --- User-Friendly Quick-Add Workflows ---
+    @_workspace_synchronized
     def quick_add_parent(self, child_id: str, payload: dict[str, Any]) -> dict[str, Any]:
         """Create a new person and immediately link them as parent of child_id."""
         relation_type = validate_relation_type(payload.get("relation_type"))
@@ -570,6 +597,7 @@ class FamilyTreeService:
         finally:
             conn.close()
 
+    @_workspace_synchronized
     def quick_add_child(self, parent_id: str, payload: dict[str, Any]) -> dict[str, Any]:
         """Create a new child and attach them to parent_id (and optionally both parents of union_id)."""
         relation_type = validate_relation_type(payload.get("relation_type"))
@@ -622,6 +650,7 @@ class FamilyTreeService:
         finally:
             conn.close()
 
+    @_workspace_synchronized
     def quick_add_partner(self, person_id: str, payload: dict[str, Any]) -> dict[str, Any]:
         """Create a new person and immediately create a union with person_id."""
         status = validate_union_status(payload.get("status"))
@@ -654,6 +683,7 @@ class FamilyTreeService:
             conn.close()
 
     # --- Sources & Citations ---
+    @_workspace_synchronized
     def list_sources(self, search: str = "") -> list[dict[str, Any]]:
         conn, repo = self._repo()
         try:
@@ -661,6 +691,7 @@ class FamilyTreeService:
         finally:
             conn.close()
 
+    @_workspace_synchronized
     def create_source(self, payload: dict[str, Any]) -> dict[str, Any]:
         title = validate_required_name(payload.get("title"), "Forrás címe")
         source_type = validate_source_type(payload.get("source_type"))
@@ -683,6 +714,7 @@ class FamilyTreeService:
         finally:
             conn.close()
 
+    @_workspace_synchronized
     def update_source(self, source_id: str, payload: dict[str, Any]) -> dict[str, Any]:
         conn, repo = self._repo()
         try:
@@ -710,6 +742,7 @@ class FamilyTreeService:
         finally:
             conn.close()
 
+    @_workspace_synchronized
     def delete_source(self, source_id: str) -> dict[str, Any]:
         conn, repo = self._repo()
         try:
@@ -720,6 +753,7 @@ class FamilyTreeService:
         finally:
             conn.close()
 
+    @_workspace_synchronized
     def add_source_to_person(self, person_id: str, payload: dict[str, Any]) -> dict[str, Any]:
         raw_source_id = payload.get("source_id")
         existing_source_id = normalize_text(raw_source_id) if raw_source_id else ""
@@ -769,6 +803,7 @@ class FamilyTreeService:
         finally:
             conn.close()
 
+    @_workspace_synchronized
     def remove_source_from_person(self, person_id: str, source_id: str) -> dict[str, Any]:
         conn, repo = self._repo()
         try:
@@ -789,9 +824,11 @@ class FamilyTreeService:
             conn.close()
 
     # --- Packaging (.ftree) & GEDCOM (.ged) ---
+    @_workspace_synchronized
     def export_package(self, output_path: str | Path) -> Path:
         return export_ftree_package(self.workspace_dir, Path(output_path))
 
+    @_workspace_synchronized
     def import_package(self, archive_path: str | Path) -> dict[str, Any]:
         meta, warning = import_ftree_package_checked(Path(archive_path), self.workspace_dir)
         self._undo_stack.clear()
@@ -801,6 +838,7 @@ class FamilyTreeService:
             "warning": warning,
         }
 
+    @_workspace_synchronized
     def export_gedcom(self) -> str:
         conn, repo = self._repo()
         try:
@@ -815,6 +853,7 @@ class FamilyTreeService:
         finally:
             conn.close()
 
+    @_workspace_synchronized
     def import_gedcom(
         self, raw_bytes: bytes, *, tree_name: str | None = None
     ) -> dict[str, Any]:
@@ -881,39 +920,20 @@ class FamilyTreeService:
             finally:
                 tmp_conn.close()
 
-            for suffix in ("-wal", "-shm"):
-                sidecar = Path(f"{tmp_db}{suffix}")
-                if sidecar.is_file():
-                    sidecar.unlink()
-            staged_db_bytes = tmp_db.read_bytes()
+            finalize_workspace(tmp_ws)
+            conn, repo = self._repo()
+            try:
+                existing_media = [p.avatar_path for p in repo.list_persons() if p.avatar_path]
+            finally:
+                conn.close()
+            undo_snapshot = self._make_undo_snapshot(
+                "GEDCOM importálás", media_paths=existing_media
+            )
+            replace_workspace(self.workspace_dir, tmp_ws)
 
-        conn, repo = self._repo()
-        try:
-            existing_media = [p.avatar_path for p in repo.list_persons() if p.avatar_path]
-        finally:
-            conn.close()
-
-        self._push_undo("GEDCOM importálás", media_paths=existing_media)
-
-        for suffix in ("-wal", "-shm"):
-            sidecar = Path(f"{self.db_path}{suffix}")
-            if sidecar.is_file():
-                sidecar.unlink()
-        _atomic_write_bytes(self.db_path, staged_db_bytes)
-        for suffix in ("-wal", "-shm"):
-            sidecar = Path(f"{self.db_path}{suffix}")
-            if sidecar.is_file():
-                sidecar.unlink()
-
-        cleanup_unused_avatars(self.workspace_dir, set())
-
-        meta = read_workspace_meta(self.workspace_dir)
-        meta.tree_name = parsed.tree_name
-        meta.person_count = len(parsed.persons)
-        meta.union_count = len(parsed.unions)
-        meta.relation_count = len(parsed.relations)
-        meta.updated_at = utc_now_iso()
-        write_workspace_meta(self.workspace_dir, meta)
+        self._undo_stack.append(undo_snapshot)
+        if len(self._undo_stack) > MAX_UNDO_STEPS:
+            self._undo_stack.pop(0)
 
         snapshot = self.get_tree_snapshot()
         return {
@@ -928,100 +948,109 @@ class FamilyTreeService:
         }
 
     # --- Demo Sample Family (useful for testing multiple marriages & half-siblings) ---
+    @_workspace_synchronized
     def seed_sample_family(self) -> dict[str, Any]:
         """Reset workspace with a realistic Hungarian multi-marriage sample family."""
-        self.create_new_tree("Kovács–Nagy családfa")
-        conn, repo = self._repo()
-        try:
-            # Nagyszülők
-            nagyapa = repo.create_person(
-                full_name="Kovács István",
-                gender="male",
-                birth_date="1942",
-                death_date="2018-11",
-                is_living=False,
-                notes="Asztalosmester Szegeden, három unoka büszke nagyapja.",
-            )
-            nagyanya = repo.create_person(
-                full_name="Kovács Istvánné",
-                birth_name="Tóth Ilona",
-                gender="female",
-                birth_date="1945-04-12",
-                is_living=True,
-                notes="Nyugdíjas általános iskolai tanítónő.",
-            )
-            u_gp = repo.create_union(
-                partner1_id=nagyapa.id,
-                partner2_id=nagyanya.id,
-                status="widowed",
-                start_date="1966-08-20",
-                end_date="2018-11",
-                notes="Több mint 50 évig éltek boldog házasságban.",
-            )
-
-            # Második generáció (több házassággal)
-            peter = repo.create_person(
-                full_name="Kovács Péter",
-                gender="male",
-                birth_date="1968-03-05",
-                is_living=True,
-                notes="Gépészmérnök, első és második házasságából is született gyermeke.",
-            )
-            repo.upsert_parent_child(child_id=peter.id, parent_id=nagyapa.id, union_id=u_gp.id)
-            repo.upsert_parent_child(child_id=peter.id, parent_id=nagyanya.id, union_id=u_gp.id)
-
-            anna = repo.create_person(
-                full_name="Szabó Anna",
-                birth_name="Szabó Anna",
-                gender="female",
-                birth_date="1970",
-                is_living=True,
-                notes="Kovács Péter első házastársa.",
-            )
-            u_m1 = repo.create_union(
-                partner1_id=peter.id,
-                partner2_id=anna.id,
-                status="divorced",
-                start_date="1993-06-12",
-                end_date="2002",
-            )
-            kata = repo.create_person(
-                full_name="Kovács Kata",
-                gender="female",
-                birth_date="1995-09-18",
-                is_living=True,
-                notes="Kovács Péter és Szabó Anna lánya.",
-            )
-            repo.upsert_parent_child(child_id=kata.id, parent_id=peter.id, union_id=u_m1.id)
-            repo.upsert_parent_child(child_id=kata.id, parent_id=anna.id, union_id=u_m1.id)
-
-            eva = repo.create_person(
-                full_name="Kovácsné Nagy Éva",
-                birth_name="Nagy Éva",
-                gender="female",
-                birth_date="1976-11",
-                is_living=True,
-                notes="Kovács Péter második felesége, gyógyszerész.",
-            )
-            u_m2 = repo.create_union(
-                partner1_id=peter.id,
-                partner2_id=eva.id,
-                status="married",
-                start_date="2005-05-14",
-            )
-            bence = repo.create_person(
-                full_name="Kovács Bence",
-                gender="male",
-                birth_date="2007-02-23",
-                is_living=True,
-                notes="Kovács Péter és Nagy Éva fia (Kata féltestvére).",
-            )
-            repo.upsert_parent_child(child_id=bence.id, parent_id=peter.id, union_id=u_m2.id)
-            repo.upsert_parent_child(child_id=bence.id, parent_id=eva.id, union_id=u_m2.id)
-        finally:
-            conn.close()
-
+        with tempfile.TemporaryDirectory(prefix="ftree_sample_") as tmp_dir:
+            staged = Path(tmp_dir) / "workspace"
+            service = FamilyTreeService(staged)
+            service.create_new_tree("Kovács–Nagy családfa")
+            conn, repo = service._repo()
+            try:
+                self._populate_sample_family(repo)
+            finally:
+                conn.close()
+            finalize_workspace(staged)
+            replace_workspace(self.workspace_dir, staged)
+        self.db_path = self.workspace_dir / "family.db"
+        self._undo_stack.clear()
         return self.get_tree_snapshot()
+
+    @staticmethod
+    def _populate_sample_family(repo: FamilyRepository) -> None:
+        nagyapa = repo.create_person(
+            full_name="Kovács István",
+            gender="male",
+            birth_date="1942",
+            death_date="2018-11",
+            is_living=False,
+            notes="Asztalosmester Szegeden, három unoka büszke nagyapja.",
+        )
+        nagyanya = repo.create_person(
+            full_name="Kovács Istvánné",
+            birth_name="Tóth Ilona",
+            gender="female",
+            birth_date="1945-04-12",
+            is_living=True,
+            notes="Nyugdíjas általános iskolai tanítónő.",
+        )
+        u_gp = repo.create_union(
+            partner1_id=nagyapa.id,
+            partner2_id=nagyanya.id,
+            status="widowed",
+            start_date="1966-08-20",
+            end_date="2018-11",
+            notes="Több mint 50 évig éltek boldog házasságban.",
+        )
+
+        peter = repo.create_person(
+            full_name="Kovács Péter",
+            gender="male",
+            birth_date="1968-03-05",
+            is_living=True,
+            notes="Gépészmérnök, első és második házasságából is született gyermeke.",
+        )
+        repo.upsert_parent_child(child_id=peter.id, parent_id=nagyapa.id, union_id=u_gp.id)
+        repo.upsert_parent_child(child_id=peter.id, parent_id=nagyanya.id, union_id=u_gp.id)
+
+        anna = repo.create_person(
+            full_name="Szabó Anna",
+            birth_name="Szabó Anna",
+            gender="female",
+            birth_date="1970",
+            is_living=True,
+            notes="Kovács Péter első házastársa.",
+        )
+        u_m1 = repo.create_union(
+            partner1_id=peter.id,
+            partner2_id=anna.id,
+            status="divorced",
+            start_date="1993-06-12",
+            end_date="2002",
+        )
+        kata = repo.create_person(
+            full_name="Kovács Kata",
+            gender="female",
+            birth_date="1995-09-18",
+            is_living=True,
+            notes="Kovács Péter és Szabó Anna lánya.",
+        )
+        repo.upsert_parent_child(child_id=kata.id, parent_id=peter.id, union_id=u_m1.id)
+        repo.upsert_parent_child(child_id=kata.id, parent_id=anna.id, union_id=u_m1.id)
+
+        eva = repo.create_person(
+            full_name="Kovácsné Nagy Éva",
+            birth_name="Nagy Éva",
+            gender="female",
+            birth_date="1976-11",
+            is_living=True,
+            notes="Kovács Péter második felesége, gyógyszerész.",
+        )
+        u_m2 = repo.create_union(
+            partner1_id=peter.id,
+            partner2_id=eva.id,
+            status="married",
+            start_date="2005-05-14",
+        )
+        bence = repo.create_person(
+            full_name="Kovács Bence",
+            gender="male",
+            birth_date="2007-02-23",
+            is_living=True,
+            notes="Kovács Péter és Nagy Éva fia (Kata féltestvére).",
+        )
+        repo.upsert_parent_child(child_id=bence.id, parent_id=peter.id, union_id=u_m2.id)
+        repo.upsert_parent_child(child_id=bence.id, parent_id=eva.id, union_id=u_m2.id)
 
     # --- Internal Helpers ---
     def _validate_person_payload(

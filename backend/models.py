@@ -76,6 +76,18 @@ class PackageError(BackendError):
     default_message = "Hiba történt a .ftree csomag kezelése közben."
 
 
+class WorkspaceSwapError(BackendError):
+    status_code = 500
+    code = "workspace_swap_failed"
+    default_message = "A workspace cseréje nem fejeződött be."
+
+
+class WorkspaceRecoveryError(BackendError):
+    status_code = 500
+    code = "workspace_recovery_failed"
+    default_message = "A workspace biztonságos helyreállítása sikertelen."
+
+
 @dataclass(slots=True)
 class Person:
     id: str

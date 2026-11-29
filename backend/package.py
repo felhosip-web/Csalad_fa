@@ -19,6 +19,7 @@ from .db import CURRENT_SCHEMA_VERSION, connect_sqlite, ensure_schema
 from .models import ConflictError, PackageError, TreeMeta
 from .repository import FamilyRepository
 from .validators import utc_now_iso
+from .workspace import replace_workspace
 
 logger = logging.getLogger(__name__)
 
@@ -51,24 +52,6 @@ def _atomic_write_text(target: Path, content: str) -> None:
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
             fh.write(content)
-            fh.flush()
-            os.fsync(fh.fileno())
-        os.replace(str(tmp_path), str(target))
-    except Exception:
-        if tmp_path.exists():
-            tmp_path.unlink(missing_ok=True)
-        raise
-
-
-def _atomic_write_bytes(target: Path, data: bytes) -> None:
-    target.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp_name = tempfile.mkstemp(
-        dir=str(target.parent), prefix=".tmp_", suffix=target.suffix or ".tmp"
-    )
-    tmp_path = Path(tmp_name)
-    try:
-        with os.fdopen(fd, "wb") as fh:
-            fh.write(data)
             fh.flush()
             os.fsync(fh.fileno())
         os.replace(str(tmp_path), str(target))
@@ -173,8 +156,123 @@ def _snapshot_sqlite(source_db: Path, dest_db: Path) -> None:
             dst_conn.commit()
         finally:
             dst_conn.close()
+        checkpoint = src_conn.execute("PRAGMA wal_checkpoint(TRUNCATE);").fetchone()
+        if checkpoint is not None:
+            busy, log_frames, checkpointed_frames = map(int, checkpoint)
+            if busy or (log_frames >= 0 and log_frames != checkpointed_frames):
+                raise sqlite3.OperationalError("Active SQLite WAL could not be checkpointed")
     finally:
         src_conn.close()
+
+
+def finalize_workspace(workspace_dir: Path) -> TreeMeta:
+    """Validate a staged generation and write metadata checksums for its exact files."""
+    db_path = workspace_dir / "family.db"
+    if not db_path.is_file():
+        raise PackageError("A staging workspace adatbázisa hiányzik.", code="MISSING_DATABASE")
+
+    try:
+        conn = connect_sqlite(db_path)
+        try:
+            integrity = conn.execute("PRAGMA integrity_check;").fetchone()[0]
+            fk_errors = conn.execute("PRAGMA foreign_key_check;").fetchall()
+            if integrity != "ok" or fk_errors:
+                raise PackageError(
+                    "A staging workspace adatbázisa nem integritáshelyes.",
+                    code="CORRUPT_DATABASE",
+                )
+            try:
+                FamilyRepository(conn).ensure_parent_child_graph_acyclic()
+            except ConflictError as exc:
+                raise PackageError(
+                    "A staging workspace körkörös szülő–gyermek kapcsolatot tartalmaz.",
+                    code="INVALID_PARENT_CHILD_CYCLE",
+                ) from exc
+            schema_version = ensure_schema(conn)
+            person_count = int(conn.execute("SELECT COUNT(*) FROM persons;").fetchone()[0])
+            union_count = int(conn.execute("SELECT COUNT(*) FROM unions;").fetchone()[0])
+            relation_count = int(conn.execute("SELECT COUNT(*) FROM parent_child;").fetchone()[0])
+            tree_name_row = conn.execute(
+                "SELECT value FROM tree_settings WHERE key = 'tree_name';"
+            ).fetchone()
+            avatar_rows = conn.execute(
+                "SELECT DISTINCT avatar_path FROM persons WHERE avatar_path != '';"
+            ).fetchall()
+            referenced_media = {str(row["avatar_path"]).lstrip("/") for row in avatar_rows}
+        finally:
+            conn.close()
+        _snapshot_sqlite(db_path, workspace_dir / ".family-clean.db")
+        clean_db = workspace_dir / ".family-clean.db"
+        integrity_conn = sqlite3.connect(f"{clean_db.resolve().as_uri()}?mode=ro", uri=True)
+        try:
+            integrity = integrity_conn.execute("PRAGMA integrity_check;").fetchone()[0]
+            fk_errors = integrity_conn.execute("PRAGMA foreign_key_check;").fetchall()
+            if integrity != "ok" or fk_errors:
+                raise PackageError(
+                    "A staging workspace tiszta adatbázis-mentése nem integritáshelyes.",
+                    code="CORRUPT_DATABASE",
+                )
+        finally:
+            integrity_conn.close()
+        os.replace(clean_db, db_path)
+        for suffix in ("-wal", "-shm"):
+            (workspace_dir / f"family.db{suffix}").unlink(missing_ok=True)
+
+        media_entry = workspace_dir / "media"
+        if media_entry.is_symlink() or (
+            media_entry.exists() and not media_entry.is_dir()
+        ):
+            raise PackageError(
+                "A staging workspace média mappája nem szabályos könyvtár.",
+                code="INVALID_MEDIA_PATH",
+            )
+        media_root = media_entry.resolve()
+        if media_root.is_dir():
+            for candidate in media_root.rglob("*"):
+                if candidate.is_symlink():
+                    raise PackageError(
+                        "A staging workspace média mappája nem tartalmazhat szimbolikus linket.",
+                        code="INVALID_MEDIA_PATH",
+                    )
+                if candidate.is_file():
+                    relative = candidate.relative_to(workspace_dir.resolve()).as_posix()
+                    if relative not in referenced_media:
+                        candidate.unlink()
+        checksums = {"family.db": compute_sha256(db_path)}
+        for relative in sorted(referenced_media):
+            candidate = (workspace_dir / relative).resolve()
+            if (
+                "\\" in relative
+                or not relative.startswith("media/")
+                or not candidate.is_relative_to(media_root)
+                or not candidate.is_file()
+            ):
+                raise PackageError(
+                    "A staging workspace egy hivatkozott médiafájlja hiányzik vagy érvénytelen.",
+                    code="MISSING_MEDIA",
+                )
+            checksums[relative] = compute_sha256(candidate)
+
+        meta = read_workspace_meta(workspace_dir)
+        now = utc_now_iso()
+        meta.schema_version = schema_version
+        meta.tree_name = str(tree_name_row["value"]) if tree_name_row else meta.tree_name
+        meta.person_count = person_count
+        meta.union_count = union_count
+        meta.relation_count = relation_count
+        meta.updated_at = now
+        meta.checksum_algorithm = CHECKSUM_ALGORITHM
+        meta.checksums = checksums
+        write_workspace_meta(workspace_dir, meta)
+        return meta
+    except PackageError:
+        raise
+    except (OSError, sqlite3.Error) as exc:
+        logger.exception("Failed to finalize staged workspace")
+        raise PackageError(
+            "Nem sikerült ellenőrizni és előkészíteni a workspace-et.",
+            code="WORKSPACE_STAGING_ERROR",
+        ) from exc
 
 
 def export_ftree_package(workspace_dir: Path, output_path: Path) -> Path:
@@ -532,25 +630,6 @@ def import_ftree_package_checked(
 
         (staging / "media" / "avatars").mkdir(parents=True, exist_ok=True)
 
-        # Cleanly snapshot the migrated DB so WAL/SHM sidecars aren't needed during swap
-        clean_db = staging / "family_clean.db"
-        try:
-            _snapshot_sqlite(staged_db, clean_db)
-            db_bytes = clean_db.read_bytes()
-        except (sqlite3.Error, OSError) as exc:
-            logger.exception("Failed to snapshot migrated database during import")
-            raise PackageError(
-                "Nem sikerült előkészíteni a betöltendő adatbázist.",
-                code="PACKAGE_IMPORT_ERROR",
-            ) from exc
-
-        final_checksums: dict[str, str] = {"family.db": compute_sha256(clean_db)}
-        if staged_media_root.is_dir():
-            for rel in sorted(referenced_media):
-                candidate = (staging / rel).resolve()
-                if candidate.is_file() and candidate.is_relative_to(staged_media_root):
-                    final_checksums[rel] = compute_sha256(candidate)
-
         staged_meta = read_workspace_meta(staging)
         now = utc_now_iso()
         final_meta = TreeMeta(
@@ -565,59 +644,11 @@ def import_ftree_package_checked(
             union_count=union_count,
             relation_count=relation_count,
             checksum_algorithm=CHECKSUM_ALGORITHM,
-            checksums=final_checksums,
+            checksums={},
         )
-
-        # Atomically replace workspace contents with full rollback on error
-        workspace_dir.mkdir(parents=True, exist_ok=True)
-        prev_db_bytes = (workspace_dir / "family.db").read_bytes() if (workspace_dir / "family.db").is_file() else None
-        prev_meta_bytes = (workspace_dir / "meta.json").read_bytes() if (workspace_dir / "meta.json").is_file() else None
-
-        tmp_media_dir = Path(tempfile.mkdtemp(dir=str(workspace_dir), prefix=".tmp_media_"))
-        media_dest = workspace_dir / "media"
-        media_backup: Path | None = None
-        try:
-            shutil.copytree(staging / "media", tmp_media_dir, dirs_exist_ok=True)
-            if media_dest.exists():
-                media_backup = Path(
-                    tempfile.mkdtemp(dir=str(workspace_dir), prefix=".tmp_media_old_")
-                )
-                media_backup.rmdir()
-                media_dest.rename(media_backup)
-            tmp_media_dir.rename(media_dest)
-
-            for sidecar_name in ("family.db-wal", "family.db-shm"):
-                sidecar = workspace_dir / sidecar_name
-                if sidecar.is_file():
-                    sidecar.unlink()
-
-            _atomic_write_bytes(workspace_dir / "family.db", db_bytes)
-            write_workspace_meta(workspace_dir, final_meta)
-
-            if media_backup is not None and media_backup.exists():
-                shutil.rmtree(media_backup, ignore_errors=True)
-        except Exception as exc:
-            logger.exception("Failed during atomic workspace replacement on import")
-            if prev_db_bytes is not None:
-                try:
-                    _atomic_write_bytes(workspace_dir / "family.db", prev_db_bytes)
-                except OSError:
-                    pass
-            if prev_meta_bytes is not None:
-                try:
-                    _atomic_write_bytes(workspace_dir / "meta.json", prev_meta_bytes)
-                except OSError:
-                    pass
-            if media_backup is not None and media_backup.exists():
-                if media_dest.exists():
-                    shutil.rmtree(media_dest, ignore_errors=True)
-                media_backup.rename(media_dest)
-            if tmp_media_dir.exists():
-                shutil.rmtree(tmp_media_dir, ignore_errors=True)
-            raise PackageError(
-                "A családfa betöltése közben fájlrendszeri hiba történt, az eredeti állapot változatlan maradt.",
-                code="PACKAGE_IMPORT_ERROR",
-            ) from exc
+        write_workspace_meta(staging, final_meta)
+        final_meta = finalize_workspace(staging)
+        replace_workspace(workspace_dir, staging)
 
     return final_meta, legacy_warning
 

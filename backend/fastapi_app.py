@@ -14,7 +14,7 @@ from typing import Any
 
 from fastapi import Body, FastAPI, File, Query, Request, UploadFile
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import FileResponse, JSONResponse, Response
+from fastapi.responses import JSONResponse, Response
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from .db import CURRENT_SCHEMA_VERSION
@@ -22,6 +22,7 @@ from .media import CONTENT_TYPES, PILLOW_AVAILABLE, resolve_media_path
 from .models import BackendError, PackageError, format_error_payload
 from .service import FamilyTreeService
 from .version import BACKEND_VERSION
+from .workspace import workspace_operation
 
 logger = logging.getLogger(__name__)
 
@@ -282,7 +283,11 @@ def undo_action() -> dict[str, Any]:
 
 
 @app.get("/media/{rel_path:path}")
-def serve_media(rel_path: str) -> FileResponse:
-    target = resolve_media_path(service.workspace_dir, f"media/{rel_path}")
-    ctype = CONTENT_TYPES.get(target.suffix.lower(), "application/octet-stream")
-    return FileResponse(path=target, media_type=ctype)
+def serve_media(rel_path: str) -> Response:
+    with workspace_operation(service.workspace_dir):
+        target = resolve_media_path(service.workspace_dir, f"media/{rel_path}")
+        if not target.is_file():
+            raise StarletteHTTPException(status_code=404)
+        ctype = CONTENT_TYPES.get(target.suffix.lower(), "application/octet-stream")
+        content = target.read_bytes()
+    return Response(content=content, media_type=ctype)

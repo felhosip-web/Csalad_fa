@@ -11,6 +11,9 @@ Alapértelmezett helyi cím: `http://127.0.0.1:8001` (vagy a Vite/Express proxy-
 - `POST /api/package/import` — `.ftree` fájl feltöltése (`multipart/form-data` vagy bináris törzs), validálása és betöltése.
 - `POST /api/package/new` — `{ "tree_name": "..." }` — Üres családfa létrehozása.
 - `POST /api/package/seed-sample` — Több házasságot és féltestvért bemutató minta családfa betöltése.
+- `POST /api/gedcom/import` — GEDCOM 5.5/5.5.1, LINEAGE-LINKED, UTF-8 fájl feltöltése. A kötelező `HEAD`/`SOUR`/`GEDC`/`CHAR` és `TRLR` szerkezet, az egyedi INDI/FAM/SOUR/SUBM XREF-ek és a feloldható személy-, család-, forrás- és opcionális beküldőhivatkozások szükségesek. A beküldőadatok nem részei a családfa-adatmodellnek. Az import ellenőrzi a kölcsönös családi tagságot, a dátumokat és a támogatott kapcsolati értékeket; hibás sorokat és a nem támogatott felső vagy beágyazott rekordokat (például médiaobjektumokat és hivatkozott jegyzeteket) elutasít.
+
+A GEDCOM, `.ftree`, üresfa- és mintaadat-csere teljes DB/metaadat/média-generációt készít elő és ellenőriz, mielőtt aktiválja. A tartós cserejournal szükség esetén induláskor a teljes régi generációt állítja vissza vagy a már ellenőrzött új generációt tartja meg; a helyreállítási hiba nem engedi a workspace használatát.
 
 ## Személyek (`persons`)
 

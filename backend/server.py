@@ -25,6 +25,7 @@ from .media import CONTENT_TYPES, PILLOW_AVAILABLE, resolve_media_path
 from .models import BackendError, PackageError, ValidationError, format_error_payload
 from .service import FamilyTreeService
 from .version import BACKEND_VERSION
+from .workspace import workspace_operation
 
 logger = logging.getLogger(__name__)
 
@@ -261,12 +262,14 @@ class FamilyTreeRequestHandler(BaseHTTPRequestHandler):
 
         if parts and parts[0] == "media":
             rel_path = "/".join(unquote(p) for p in parts)
-            target = resolve_media_path(self.service.workspace_dir, rel_path)
-            if not target.is_file():
-                self._send_json(404, format_error_payload("not_found", "A kért kép nem található."))
-                return
-            ctype = CONTENT_TYPES.get(target.suffix.lower(), "application/octet-stream")
-            self._send_bytes(200, target.read_bytes(), content_type=ctype)
+            with workspace_operation(self.service.workspace_dir):
+                target = resolve_media_path(self.service.workspace_dir, rel_path)
+                if not target.is_file():
+                    self._send_json(404, format_error_payload("not_found", "A kért kép nem található."))
+                    return
+                ctype = CONTENT_TYPES.get(target.suffix.lower(), "application/octet-stream")
+                data = target.read_bytes()
+            self._send_bytes(200, data, content_type=ctype)
             return
 
         if self.static_dir is not None and not path.startswith("/api/") and path != "/api":
