@@ -28,8 +28,10 @@ jobs:
         with:
           python-version: "3.11"
 
-      - name: Pillow képkezelő telepítése
-        run: python -m pip install --upgrade pip && python -m pip install pillow
+      - name: Backend tesztfüggőségek telepítése
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install "pillow>=10.4.0" "fastapi>=0.115.0" "python-multipart>=0.0.12"
 
       - name: Python backend tesztek futtatása (Linux)
         if: runner.os == 'Linux'

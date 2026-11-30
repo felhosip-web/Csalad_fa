@@ -6,7 +6,9 @@ import sqlite3
 import sys
 from dataclasses import dataclass
 from pathlib import Path
+import threading
 from typing import Callable
+import weakref
 
 from .validators import utc_now_iso
 
@@ -26,6 +28,23 @@ def _resolve_schema_sql_path() -> Path:
 
 
 SCHEMA_SQL_PATH = _resolve_schema_sql_path()
+
+_connection_registry_lock = threading.Lock()
+_open_connections: dict[str, weakref.WeakSet[sqlite3.Connection]] = {}
+
+
+class _TrackedConnection(sqlite3.Connection):
+    """Track connection lifetime so workspace replacement can reject live handles."""
+
+    def close(self) -> None:
+        super().close()
+        self._workspace_closed = True
+        db_key = getattr(self, "_workspace_db_key", None)
+        if db_key is not None:
+            with _connection_registry_lock:
+                connections = _open_connections.get(db_key)
+                if connections is not None:
+                    connections.discard(self)
 
 
 @dataclass(frozen=True)
@@ -89,10 +108,38 @@ def connect_sqlite(db_path: str | Path) -> sqlite3.Connection:
     """Open a SQLite connection configured with foreign keys and safe concurrency."""
     path = Path(db_path)
     path.parent.mkdir(parents=True, exist_ok=True)
-    conn = sqlite3.connect(str(path), timeout=10.0, check_same_thread=False)
-    conn.row_factory = sqlite3.Row
-    configure_connection(conn)
+    conn = sqlite3.connect(
+        str(path),
+        timeout=10.0,
+        check_same_thread=False,
+        factory=_TrackedConnection,
+    )
+    db_key = str(path.resolve())
+    conn._workspace_db_key = db_key
+    conn._workspace_closed = False
+    with _connection_registry_lock:
+        _open_connections.setdefault(db_key, weakref.WeakSet()).add(conn)
+    try:
+        conn.row_factory = sqlite3.Row
+        configure_connection(conn)
+    except BaseException as setup_error:
+        try:
+            conn.close()
+        except BaseException as cleanup_error:
+            setup_error.add_note(f"SQLite connection cleanup also failed: {cleanup_error!r}")
+        raise
     return conn
+
+
+def assert_no_open_sqlite_connections(db_path: str | Path) -> None:
+    """Reject replacement while a connection opened by this process is still live."""
+    db_key = str(Path(db_path).resolve())
+    with _connection_registry_lock:
+        connections = tuple(_open_connections.get(db_key, ()))
+        if any(not getattr(conn, "_workspace_closed", True) for conn in connections):
+            raise sqlite3.OperationalError(
+                f"Cannot replace SQLite database while a connection is open: {db_key}"
+            )
 
 
 def configure_connection(conn: sqlite3.Connection) -> None:

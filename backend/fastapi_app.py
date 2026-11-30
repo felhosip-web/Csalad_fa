@@ -9,16 +9,19 @@ from __future__ import annotations
 import logging
 import os
 import tempfile
+from email.utils import formatdate, parsedate_to_datetime
 from pathlib import Path
 from typing import Any
 
+import anyio
 from fastapi import Body, FastAPI, File, Query, Request, UploadFile
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import FileResponse, JSONResponse, Response
+from fastapi.responses import JSONResponse, Response, StreamingResponse
+from starlette.concurrency import run_in_threadpool
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from .db import CURRENT_SCHEMA_VERSION
-from .media import CONTENT_TYPES, PILLOW_AVAILABLE, resolve_media_path
+from .media import CONTENT_TYPES, PILLOW_AVAILABLE, snapshot_media_file
 from .models import BackendError, PackageError, format_error_payload
 from .service import FamilyTreeService
 from .version import BACKEND_VERSION
@@ -282,7 +285,76 @@ def undo_action() -> dict[str, Any]:
 
 
 @app.get("/media/{rel_path:path}")
-def serve_media(rel_path: str) -> FileResponse:
-    target = resolve_media_path(service.workspace_dir, f"media/{rel_path}")
-    ctype = CONTENT_TYPES.get(target.suffix.lower(), "application/octet-stream")
-    return FileResponse(path=target, media_type=ctype)
+async def serve_media(rel_path: str, request: Request) -> Response:
+    snapshot = await run_in_threadpool(
+        snapshot_media_file,
+        service.workspace_dir,
+        f"media/{rel_path}",
+    )
+    if snapshot is None:
+        raise StarletteHTTPException(status_code=404)
+
+    async def close_snapshot() -> None:
+        with anyio.CancelScope(shield=True):
+            await run_in_threadpool(snapshot.close)
+
+    try:
+        etag = f'W/"{snapshot.mtime_ns:x}-{snapshot.size:x}"'
+        last_modified = formatdate(snapshot.mtime, usegmt=True)
+        headers = {"ETag": etag, "Last-Modified": last_modified}
+
+        if_none_match = request.headers.get("if-none-match")
+        not_modified = False
+        if if_none_match is not None:
+            expected = etag.removeprefix("W/")
+            not_modified = any(
+                candidate.strip() == "*"
+                or candidate.strip().removeprefix("W/") == expected
+                for candidate in if_none_match.split(",")
+            )
+        else:
+            if_modified_since = request.headers.get("if-modified-since")
+            if if_modified_since:
+                try:
+                    modified_since = parsedate_to_datetime(if_modified_since).timestamp()
+                except (TypeError, ValueError, OverflowError):
+                    pass
+                else:
+                    not_modified = int(snapshot.mtime) <= int(modified_since)
+
+        if not_modified:
+            await close_snapshot()
+            return Response(status_code=304, headers=headers)
+
+        ctype = CONTENT_TYPES.get(snapshot.suffix, "application/octet-stream")
+        headers["Content-Length"] = str(snapshot.size)
+
+        async def chunks():
+            try:
+                while True:
+                    chunk = await run_in_threadpool(snapshot.stream.read, 64 * 1024)
+                    if not chunk:
+                        break
+                    yield chunk
+            finally:
+                await close_snapshot()
+
+        class MediaSnapshotStreamingResponse(StreamingResponse):
+            async def __call__(self, scope, receive, send) -> None:
+                try:
+                    await super().__call__(scope, receive, send)
+                finally:
+                    try:
+                        close_iterator = getattr(self.body_iterator, "aclose", None)
+                        if close_iterator is not None:
+                            await close_iterator()
+                    finally:
+                        await close_snapshot()
+
+        return MediaSnapshotStreamingResponse(chunks(), media_type=ctype, headers=headers)
+    except BaseException as exc:
+        try:
+            await close_snapshot()
+        except BaseException as cleanup_error:
+            exc.add_note(f"Media snapshot cleanup also failed: {cleanup_error!r}")
+        raise
