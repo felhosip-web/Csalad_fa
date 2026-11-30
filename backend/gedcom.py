@@ -33,6 +33,17 @@ _GEDCOM_POINTER_RE = re.compile(r"^@[^@\s]+@$")
 _GEDCOM_RELATION_ALIASES = {"birth": "biological", "adopted": "adoptive"}
 
 
+def _normalize_gedcom_relation(value: str, field: str) -> str:
+    normalized = value.strip().lower()
+    relation_type = _GEDCOM_RELATION_ALIASES.get(normalized, normalized)
+    if relation_type not in ALLOWED_RELATION_TYPES:
+        raise PackageError(
+            f"A GEDCOM {field} mező érvénytelen gyermekkapcsolatot tartalmaz: {value!r}.",
+            code="INVALID_GEDCOM_FAMILY",
+        )
+    return relation_type
+
+
 @dataclass
 class _GedNode:
     level: int
@@ -653,13 +664,8 @@ def _validate_record_references(roots: list[_GedNode]) -> None:
                     code="INVALID_GEDCOM_FAMILY",
                 )
             custom_pedi = single_values(child_node, "_PEDI")
-            if custom_pedi and custom_pedi[0].value.strip().lower() not in (
-                ALLOWED_RELATION_TYPES | {"birth", "adopted"}
-            ):
-                raise PackageError(
-                    f"A GEDCOM {family.xref} rekord ismeretlen CHIL/_PEDI kapcsolatot tartalmaz.",
-                    code="INVALID_GEDCOM_FAMILY",
-                )
+            if custom_pedi:
+                _normalize_gedcom_relation(custom_pedi[0].value, "CHIL/_PEDI")
             children.add(child_ref)
         fam_members[str(family.xref)] = members
         fam_children[str(family.xref)] = children
@@ -704,13 +710,8 @@ def _validate_record_references(roots: list[_GedNode]) -> None:
                     )
                 if tag == "FAMC":
                     pedi_nodes = single_values(membership, "PEDI")
-                    if pedi_nodes and pedi_nodes[0].value.strip().lower() not in (
-                        ALLOWED_RELATION_TYPES | {"birth", "adopted"}
-                    ):
-                        raise PackageError(
-                            f"A GEDCOM {person.xref} rekord ismeretlen FAMC/PEDI kapcsolatot tartalmaz.",
-                            code="INVALID_GEDCOM_FAMILY",
-                        )
+                    if pedi_nodes:
+                        _normalize_gedcom_relation(pedi_nodes[0].value, "FAMC/PEDI")
 
         for source_node in cmap.get("SOUR", []):
             value = source_node.value.strip()
@@ -839,9 +840,8 @@ def parse_gedcom_bytes(raw_bytes: bytes, *, override_tree_name: str | None = Non
             fam_xref = famc_node.value.strip()
             f_sub = _child_map(famc_node)
             if fam_xref and "PEDI" in f_sub:
-                pedi_raw = f_sub["PEDI"][0].value.strip().lower()
-                mapped_pedi = _GEDCOM_RELATION_ALIASES.get(
-                    pedi_raw, pedi_raw if pedi_raw in ALLOWED_RELATION_TYPES else "biological"
+                mapped_pedi = _normalize_gedcom_relation(
+                    f_sub["PEDI"][0].value, "FAMC/PEDI"
                 )
                 indi_famc_pedi[(fam_xref, pid)] = mapped_pedi
 
@@ -957,11 +957,11 @@ def parse_gedcom_bytes(raw_bytes: bytes, *, override_tree_name: str | None = Non
             if not child_id:
                 continue
             c_sub = _child_map(chil_node)
-            pedi_custom = c_sub["_PEDI"][0].value.strip().lower() if "_PEDI" in c_sub else ""
-            if pedi_custom in _GEDCOM_RELATION_ALIASES:
-                rel_type = _GEDCOM_RELATION_ALIASES[pedi_custom]
-            elif pedi_custom in ALLOWED_RELATION_TYPES:
-                rel_type = pedi_custom
+            pedi_nodes = c_sub.get("_PEDI", [])
+            if pedi_nodes:
+                rel_type = _normalize_gedcom_relation(
+                    pedi_nodes[0].value, "CHIL/_PEDI"
+                )
             else:
                 rel_type = indi_famc_pedi.get((fam_xref, child_id), "biological")
 

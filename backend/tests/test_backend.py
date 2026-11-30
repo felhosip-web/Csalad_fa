@@ -1044,6 +1044,66 @@ class SchemaAndServiceTests(unittest.TestCase):
         }
         self.assertEqual(roundtrip_relations, {"adoptive", "biological", "foster"})
 
+    def _gedcom_with_famc_pedi(self, pedi_values: list[str]) -> bytes:
+        lines = [
+            GEDCOM_HEADER,
+            "0 @I1@ INDI\n1 NAME /Szülő/ Éva\n",
+        ]
+        child_xrefs = []
+        for index, value in enumerate(pedi_values, start=2):
+            xref = f"@I{index}@"
+            child_xrefs.append(xref)
+            pedi_line = f"2 PEDI {value}\n" if value else "2 PEDI\n"
+            lines.append(
+                f"0 {xref} INDI\n"
+                f"1 NAME /Gyermek{index}/ Teszt\n"
+                "1 FAMC @F1@\n"
+                f"{pedi_line}"
+            )
+        lines.extend(
+            [
+                "0 @F1@ FAM\n1 HUSB @I1@\n",
+                *(f"1 CHIL {xref}\n" for xref in child_xrefs),
+                "0 TRLR\n",
+            ]
+        )
+        return "".join(lines).encode("utf-8")
+
+    def test_famc_pedi_aliases_internal_types_and_roundtrip(self) -> None:
+        cases = [
+            ("birth", "biological"),
+            ("adopted", "adoptive"),
+            ("biological", "biological"),
+            ("adoptive", "adoptive"),
+            ("step", "step"),
+            ("foster", "foster"),
+            ("guardian", "guardian"),
+        ]
+        raw_gedcom = self._gedcom_with_famc_pedi([value for value, _ in cases])
+        parsed = parse_gedcom_bytes(raw_gedcom)
+        expected = [relation_type for _, relation_type in cases]
+        self.assertEqual(
+            [relation["relation_type"] for relation in parsed.relations],
+            expected,
+        )
+
+        imported = FamilyTreeService(Path(self.tmp.name) / "famc-pedi")
+        imported.import_gedcom(raw_gedcom)
+        roundtrip = parse_gedcom_bytes(imported.export_gedcom().encode("utf-8"))
+        self.assertEqual(
+            [relation["relation_type"] for relation in roundtrip.relations],
+            expected,
+        )
+
+    def test_invalid_famc_pedi_is_rejected_without_changing_workspace(self) -> None:
+        before = self.service.get_tree_snapshot()
+        for value in ("unknown", ""):
+            with self.subTest(value=value):
+                with self.assertRaises(PackageError) as ctx:
+                    self.service.import_gedcom(self._gedcom_with_famc_pedi([value]))
+                self.assertEqual(ctx.exception.code, "INVALID_GEDCOM_FAMILY")
+                self.assertEqual(self.service.get_tree_snapshot(), before)
+
     def test_gedcom_nested_validation_is_iterative_and_rejects_bad_levels(self) -> None:
         deeply_nested = (
             GEDCOM_HEADER
