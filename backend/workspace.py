@@ -13,7 +13,7 @@ import sqlite3
 import tempfile
 import threading
 import uuid
-from typing import Iterator
+from typing import BinaryIO, Iterator
 
 from .db import assert_no_open_sqlite_connections
 from .models import WorkspaceRecoveryError, WorkspaceSwapError
@@ -42,7 +42,15 @@ def _lock_depths() -> dict[str, int]:
     return depths
 
 
-def _acquire_process_lock(root: Path):
+def _process_lock_handles() -> dict[str, BinaryIO]:
+    handles = getattr(_thread_state, "process_lock_handles", None)
+    if handles is None:
+        handles = {}
+        _thread_state.process_lock_handles = handles
+    return handles
+
+
+def _acquire_process_lock(root: Path) -> BinaryIO:
     lock_path = root / _LOCK_NAME
     handle = lock_path.open("a+b")
     try:
@@ -69,7 +77,7 @@ def _acquire_process_lock(root: Path):
     return handle
 
 
-def _release_process_lock(handle) -> None:
+def _release_process_lock(handle: BinaryIO) -> None:
     handle.seek(0)
     if os.name == "nt":
         import msvcrt
@@ -91,6 +99,7 @@ def workspace_operation(workspace_dir: str | Path) -> Iterator[None]:
     local_lock = _lock_for(root)
     with local_lock:
         depths = _lock_depths()
+        handles = _process_lock_handles()
         depth = depths.get(key, 0)
         process_handle = None
         if depth == 0:
@@ -104,12 +113,17 @@ def workspace_operation(workspace_dir: str | Path) -> Iterator[None]:
         try:
             yield
         finally:
-            if depth:
-                depths[key] = depth
+            remaining = depths[key] - 1
+            if remaining:
+                depths[key] = remaining
+                if process_handle is not None:
+                    handles[key] = process_handle
             else:
                 depths.pop(key, None)
-                if process_handle is not None:
-                    _release_process_lock(process_handle)
+                stored_handle = handles.pop(key, None)
+                active_handle = process_handle if process_handle is not None else stored_handle
+                if active_handle is not None:
+                    _release_process_lock(active_handle)
 
 
 def _fsync_directory(path: Path) -> None:
@@ -546,6 +560,16 @@ def _recover_workspace_locked(root: Path) -> None:
             journal = manifests[0]
     if journal is not None:
         transaction = _transaction_root(root, journal)
+        transaction_journal_path = transaction / _TRANSACTION_JOURNAL_NAME
+        if transaction_journal_path.is_file():
+            transaction_journal = _read_journal_file(transaction_journal_path)
+            if transaction_journal["transaction_id"] != journal["transaction_id"]:
+                raise WorkspaceRecoveryError("A workspace-tranzakció journal azonosítója nem egyezik.")
+            if (
+                transaction_journal["phase"] == journal["phase"]
+                and transaction_journal.get("rollback_complete")
+            ):
+                journal["rollback_complete"] = True
         if journal["phase"] == "committed":
             if not journal.get("rollback_complete"):
                 try:
@@ -658,6 +682,10 @@ def replace_workspace(workspace_dir: str | Path, prepared_workspace: str | Path)
             except BaseException as exc:
                 active_changed = install_started and _transaction_changed_live_files(transaction)
                 if not active_changed:
+                    journal["rollback_complete"] = True
+                    _write_transaction_journal(transaction, journal)
+                    if (root / _JOURNAL_NAME).is_file():
+                        _write_json_durable(root / _JOURNAL_NAME, journal)
                     _cleanup_transaction(root, journal)
                     raise WorkspaceSwapError(
                         "A workspace-csere biztonságosan elutasítva; az aktív workspace változatlan maradt."

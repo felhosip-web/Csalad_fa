@@ -13,17 +13,18 @@ from email.utils import formatdate, parsedate_to_datetime
 from pathlib import Path
 from typing import Any
 
+import anyio
 from fastapi import Body, FastAPI, File, Query, Request, UploadFile
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse, Response, StreamingResponse
+from starlette.concurrency import run_in_threadpool
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from .db import CURRENT_SCHEMA_VERSION
-from .media import CONTENT_TYPES, PILLOW_AVAILABLE, resolve_media_path
+from .media import CONTENT_TYPES, PILLOW_AVAILABLE, snapshot_media_file
 from .models import BackendError, PackageError, format_error_payload
 from .service import FamilyTreeService
 from .version import BACKEND_VERSION
-from .workspace import workspace_operation
 
 logger = logging.getLogger(__name__)
 
@@ -285,30 +286,21 @@ def undo_action() -> dict[str, Any]:
 
 @app.get("/media/{rel_path:path}")
 async def serve_media(rel_path: str, request: Request) -> Response:
-    lock = workspace_operation(service.workspace_dir)
-    lock.__enter__()
-    media_file = None
-    released = False
+    snapshot = await run_in_threadpool(
+        snapshot_media_file,
+        service.workspace_dir,
+        f"media/{rel_path}",
+    )
+    if snapshot is None:
+        raise StarletteHTTPException(status_code=404)
 
-    async def release() -> None:
-        nonlocal released
-        if released:
-            return
-        released = True
-        try:
-            if media_file is not None:
-                media_file.close()
-        finally:
-            lock.__exit__(None, None, None)
+    async def close_snapshot() -> None:
+        with anyio.CancelScope(shield=True):
+            await run_in_threadpool(snapshot.close)
 
     try:
-        target = resolve_media_path(service.workspace_dir, f"media/{rel_path}")
-        if not target.is_file():
-            raise StarletteHTTPException(status_code=404)
-        media_file = target.open("rb")
-        stat = os.fstat(media_file.fileno())
-        etag = f'W/"{stat.st_mtime_ns:x}-{stat.st_size:x}"'
-        last_modified = formatdate(stat.st_mtime, usegmt=True)
+        etag = f'W/"{snapshot.mtime_ns:x}-{snapshot.size:x}"'
+        last_modified = formatdate(snapshot.mtime, usegmt=True)
         headers = {"ETag": etag, "Last-Modified": last_modified}
 
         if_none_match = request.headers.get("if-none-match")
@@ -328,36 +320,41 @@ async def serve_media(rel_path: str, request: Request) -> Response:
                 except (TypeError, ValueError, OverflowError):
                     pass
                 else:
-                    not_modified = int(stat.st_mtime) <= int(modified_since)
+                    not_modified = int(snapshot.mtime) <= int(modified_since)
 
         if not_modified:
-            await release()
+            await close_snapshot()
             return Response(status_code=304, headers=headers)
 
-        ctype = CONTENT_TYPES.get(target.suffix.lower(), "application/octet-stream")
-        headers["Content-Length"] = str(stat.st_size)
+        ctype = CONTENT_TYPES.get(snapshot.suffix, "application/octet-stream")
+        headers["Content-Length"] = str(snapshot.size)
 
         async def chunks():
             try:
                 while True:
-                    chunk = media_file.read(64 * 1024)
+                    chunk = await run_in_threadpool(snapshot.stream.read, 64 * 1024)
                     if not chunk:
                         break
                     yield chunk
             finally:
-                await release()
+                await close_snapshot()
 
-        class WorkspaceLockedStreamingResponse(StreamingResponse):
+        class MediaSnapshotStreamingResponse(StreamingResponse):
             async def __call__(self, scope, receive, send) -> None:
                 try:
                     await super().__call__(scope, receive, send)
                 finally:
-                    await release()
+                    try:
+                        close_iterator = getattr(self.body_iterator, "aclose", None)
+                        if close_iterator is not None:
+                            await close_iterator()
+                    finally:
+                        await close_snapshot()
 
-        return WorkspaceLockedStreamingResponse(chunks(), media_type=ctype, headers=headers)
-    except BaseException:
+        return MediaSnapshotStreamingResponse(chunks(), media_type=ctype, headers=headers)
+    except BaseException as exc:
         try:
-            await release()
-        except BaseException:
-            logger.exception("Failed to release a streamed media response")
+            await close_snapshot()
+        except BaseException as cleanup_error:
+            exc.add_note(f"Media snapshot cleanup also failed: {cleanup_error!r}")
         raise

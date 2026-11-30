@@ -167,6 +167,14 @@ def _clean_gedcom_name(raw_name: str) -> str:
     return " ".join(raw_name.replace("/", " ").split()).strip()
 
 
+def _escape_gedcom_text(text: str) -> str:
+    return text.replace("@", "@@")
+
+
+def _unescape_gedcom_text(text: str) -> str:
+    return text.replace("@@", "@")
+
+
 def _emit_multiline(lines: list[str], level: int, tag: str, text: str) -> None:
     clean = (text or "").replace("\r\n", "\n").replace("\r", "\n")
     rows = clean.split("\n")
@@ -290,7 +298,7 @@ def export_gedcom_text(
             lines.append("1 DEAT Y")
 
         if p.notes.strip():
-            _emit_multiline(lines, 1, "NOTE", p.notes)
+            _emit_multiline(lines, 1, "NOTE", _escape_gedcom_text(p.notes))
 
         for fam_xref, rel_type in person_famc.get(p.id, []):
             lines.append(f"1 FAMC {fam_xref}")
@@ -308,7 +316,7 @@ def export_gedcom_text(
         for link in sources_by_person.get(p.id, []):
             lines.append(f"1 SOUR {source_xref[link.source_id]}")
             if link.citation_note.strip():
-                lines.append(f"2 PAGE {link.citation_note.strip()}")
+                _emit_multiline(lines, 2, "PAGE", link.citation_note.strip())
 
     for fam in families:
         lines.append(f"0 {fam['xref']} FAM")
@@ -343,7 +351,7 @@ def export_gedcom_text(
                 lines.append(f"2 DATE {_format_gedcom_date(fam['end_date'])}")
 
         if fam["notes"].strip():
-            _emit_multiline(lines, 1, "NOTE", fam["notes"])
+            _emit_multiline(lines, 1, "NOTE", _escape_gedcom_text(fam["notes"]))
 
         for child_id, rel_type in fam["children"]:
             if child_id in person_xref:
@@ -359,7 +367,7 @@ def export_gedcom_text(
             _emit_multiline(lines, 1, "PUBL", s.reference)
         lines.append(f"1 _TYPE {s.source_type}")
         if s.notes.strip():
-            _emit_multiline(lines, 1, "NOTE", s.notes)
+            _emit_multiline(lines, 1, "NOTE", _escape_gedcom_text(s.notes))
 
     lines.append("0 TRLR")
     return "\n".join(lines) + "\n"
@@ -556,6 +564,7 @@ def _validate_record_references(roots: list[_GedNode]) -> None:
     submitters = {node.xref for node in roots if node.tag == "SUBM"}
 
     stack = [(node, None, node.tag) for node in reversed(roots)]
+    unsupported_citations: list[tuple[str, str]] = []
     while stack:
         node, parent_tag, root_tag = stack.pop()
         if node.tag == "OBJE":
@@ -563,17 +572,24 @@ def _validate_record_references(roots: list[_GedNode]) -> None:
                 "A GEDCOM médiaobjektumait ez az import nem tudja biztonságosan feldolgozni.",
                 code="UNSUPPORTED_GEDCOM_RECORD",
             )
-        is_tree_name = root_tag == "HEAD" and parent_tag == "HEAD"
-        if (
-            node.tag == "NOTE"
-            and not is_tree_name
-            and _GEDCOM_POINTER_RE.fullmatch(node.value.strip())
+        if node.tag == "SOUR" and parent_tag is not None and not (
+            root_tag == "HEAD" and parent_tag == "HEAD"
         ):
-            raise PackageError(
-                "A GEDCOM hivatkozott jegyzeteit ez az import nem tudja biztonságosan feldolgozni.",
-                code="UNSUPPORTED_GEDCOM_RECORD",
-            )
+            source_ref = node.value.strip()
+            if _GEDCOM_POINTER_RE.fullmatch(source_ref) and source_ref not in sources:
+                raise PackageError(
+                    f"A GEDCOM rekord feloldhatatlan forráshivatkozást tartalmaz: {source_ref}.",
+                    code="UNRESOLVED_GEDCOM_REFERENCE",
+                )
+            if not (root_tag == "INDI" and parent_tag == "INDI"):
+                unsupported_citations.append((root_tag, parent_tag))
         stack.extend((child, node.tag, root_tag) for child in reversed(node.children))
+    if unsupported_citations:
+        root_tag, parent_tag = unsupported_citations[0]
+        raise PackageError(
+            f"A GEDCOM {root_tag}/{parent_tag}/SOUR forráshivatkozásait ez az import nem tudja megőrizni.",
+            code="UNSUPPORTED_GEDCOM_RECORD",
+        )
 
     def pointer(value: str, label: str) -> str:
         clean = value.strip()
@@ -713,17 +729,6 @@ def _validate_record_references(roots: list[_GedNode]) -> None:
                     if pedi_nodes:
                         _normalize_gedcom_relation(pedi_nodes[0].value, "FAMC/PEDI")
 
-        for source_node in cmap.get("SOUR", []):
-            value = source_node.value.strip()
-            if _GEDCOM_POINTER_RE.fullmatch(value):
-                source_ref = pointer(value, "SOUR")
-                if source_ref not in sources:
-                    raise PackageError(
-                        f"A GEDCOM {person.xref} rekord feloldhatatlan forráshivatkozást tartalmaz: {source_ref}.",
-                        code="UNRESOLVED_GEDCOM_REFERENCE",
-                    )
-
-
 def parse_gedcom_bytes(raw_bytes: bytes, *, override_tree_name: str | None = None) -> ParsedGedcomData:
     """Parse GEDCOM 5.5.1 bytes into normalized persons, unions, parent-child links, and sources."""
     text = _decode_gedcom_bytes(raw_bytes)
@@ -747,7 +752,10 @@ def parse_gedcom_bytes(raw_bytes: bytes, *, override_tree_name: str | None = Non
             cmap = _child_map(node)
             tree_tag = cmap.get("_TREE") or cmap.get("NOTE")
             if tree_tag and tree_tag[0].value.strip():
-                tree_name = tree_tag[0].value.strip()[:120]
+                tree_name_value = tree_tag[0].value.strip()
+                if tree_tag[0].tag == "NOTE":
+                    tree_name_value = _unescape_gedcom_text(tree_name_value)
+                tree_name = tree_name_value[:120]
 
         elif node.tag == "SOUR" and node.xref:
             cmap = _child_map(node)
@@ -758,7 +766,11 @@ def parse_gedcom_bytes(raw_bytes: bytes, *, override_tree_name: str | None = Non
             ref_node = (cmap.get("PUBL") or cmap.get("AUTH") or cmap.get("REPO") or [None])[0]
             ref_val = ref_node.value.strip() if ref_node else ""
             raw_type = cmap["_TYPE"][0].value if "_TYPE" in cmap else ""
-            note_val = "\n".join(n.value for n in cmap.get("NOTE", []) if n.value.strip())
+            note_val = "\n".join(
+                _unescape_gedcom_text(n.value)
+                for n in cmap.get("NOTE", [])
+                if n.value.strip()
+            )
             sid = f"ged_src_{len(sources) + 1}"
             source_xref_to_id[node.xref] = sid
             sources.append(
@@ -818,7 +830,11 @@ def parse_gedcom_bytes(raw_bytes: bytes, *, override_tree_name: str | None = Non
             if "DATE" in d_sub:
                 death_date = _parse_gedcom_date(d_sub["DATE"][0].value)
 
-        notes = "\n".join(n.value for n in cmap.get("NOTE", []) if n.value.strip())[:5000]
+        notes = "\n".join(
+            _unescape_gedcom_text(n.value)
+            for n in cmap.get("NOTE", [])
+            if n.value.strip()
+        )[:5000]
         pid = f"ged_ind_{len(persons) + 1}"
         if node.xref:
             indi_xref_to_id[node.xref] = pid
@@ -932,7 +948,11 @@ def parse_gedcom_bytes(raw_bytes: bytes, *, override_tree_name: str | None = Non
         else:
             status = "partner" if p2_id else "unknown"
 
-        notes = "\n".join(n.value for n in cmap.get("NOTE", []) if n.value.strip())[:2000]
+        notes = "\n".join(
+            _unescape_gedcom_text(n.value)
+            for n in cmap.get("NOTE", [])
+            if n.value.strip()
+        )[:2000]
 
         has_union_event = "MARR" in cmap or "DIV" in cmap or bool(raw_ustat) or bool(notes)
         union_id: str | None = None

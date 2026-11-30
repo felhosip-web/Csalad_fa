@@ -21,11 +21,10 @@ from typing import Any
 from urllib.parse import parse_qs, unquote, urlparse
 
 from .db import CURRENT_SCHEMA_VERSION
-from .media import CONTENT_TYPES, PILLOW_AVAILABLE, resolve_media_path
+from .media import CONTENT_TYPES, PILLOW_AVAILABLE, snapshot_media_file
 from .models import BackendError, PackageError, ValidationError, format_error_payload
 from .service import FamilyTreeService
 from .version import BACKEND_VERSION
-from .workspace import workspace_operation
 
 logger = logging.getLogger(__name__)
 
@@ -262,30 +261,28 @@ class FamilyTreeRequestHandler(BaseHTTPRequestHandler):
 
         if parts and parts[0] == "media":
             rel_path = "/".join(unquote(p) for p in parts)
-            missing = False
-            with workspace_operation(self.service.workspace_dir):
-                target = resolve_media_path(self.service.workspace_dir, rel_path)
-                if not target.is_file():
-                    missing = True
-                else:
-                    ctype = CONTENT_TYPES.get(target.suffix.lower(), "application/octet-stream")
-                    with target.open("rb") as media_file:
-                        size = os.fstat(media_file.fileno()).st_size
-                        self.send_response(200)
-                        self.send_header("Content-Type", ctype)
-                        self.send_header("Content-Length", str(size))
-                        self.send_header("Cache-Control", "no-store")
-                        if self.close_connection:
-                            self.send_header("Connection", "close")
-                        self.end_headers()
-                        try:
-                            while chunk := media_file.read(64 * 1024):
-                                self.wfile.write(chunk)
-                            self.wfile.flush()
-                        except (BrokenPipeError, ConnectionResetError):
-                            return
-            if missing:
+            snapshot = snapshot_media_file(self.service.workspace_dir, rel_path)
+            if snapshot is None:
                 self._send_json(404, format_error_payload("not_found", "A kért kép nem található."))
+                return
+
+            try:
+                ctype = CONTENT_TYPES.get(snapshot.suffix, "application/octet-stream")
+                self.send_response(200)
+                self.send_header("Content-Type", ctype)
+                self.send_header("Content-Length", str(snapshot.size))
+                self.send_header("Cache-Control", "no-store")
+                if self.close_connection:
+                    self.send_header("Connection", "close")
+                self.end_headers()
+                try:
+                    while chunk := snapshot.stream.read(64 * 1024):
+                        self.wfile.write(chunk)
+                    self.wfile.flush()
+                except (BrokenPipeError, ConnectionResetError):
+                    return
+            finally:
+                snapshot.close()
             return
 
         if self.static_dir is not None and not path.startswith("/api/") and path != "/api":
