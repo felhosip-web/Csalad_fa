@@ -149,20 +149,31 @@ def initialize_workspace(workspace_dir: Path, *, tree_name: str = "Új családfa
 def _snapshot_sqlite(source_db: Path, dest_db: Path) -> None:
     """Use SQLite's online backup API to create a clean, single-file snapshot."""
     src_conn = connect_sqlite(source_db)
+    dst_conn: sqlite3.Connection | None = None
+    operation_error: BaseException | None = None
     try:
         dst_conn = sqlite3.connect(str(dest_db))
-        try:
-            src_conn.backup(dst_conn)
-            dst_conn.commit()
-        finally:
-            dst_conn.close()
-        checkpoint = src_conn.execute("PRAGMA wal_checkpoint(TRUNCATE);").fetchone()
-        if checkpoint is not None:
-            busy, log_frames, checkpointed_frames = map(int, checkpoint)
-            if busy or (log_frames >= 0 and log_frames != checkpointed_frames):
-                raise sqlite3.OperationalError("Active SQLite WAL could not be checkpointed")
+        src_conn.backup(dst_conn)
+        dst_conn.commit()
+    except BaseException as exc:
+        operation_error = exc
+        raise
     finally:
-        src_conn.close()
+        cleanup_error: BaseException | None = None
+        for connection in (dst_conn, src_conn):
+            if connection is None:
+                continue
+            try:
+                connection.close()
+            except BaseException as exc:
+                if cleanup_error is None:
+                    cleanup_error = exc
+                else:
+                    cleanup_error.add_note(f"Additional SQLite close failure: {exc!r}")
+        if operation_error is not None and cleanup_error is not None:
+            operation_error.add_note(f"SQLite snapshot cleanup also failed: {cleanup_error!r}")
+        elif cleanup_error is not None:
+            raise cleanup_error
 
 
 def finalize_workspace(workspace_dir: Path) -> TreeMeta:

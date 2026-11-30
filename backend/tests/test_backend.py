@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 import os
@@ -18,6 +19,7 @@ import zipfile
 from pathlib import Path
 
 import backend.db as db_module
+from backend.gedcom import parse_gedcom_bytes
 from backend.db import CURRENT_SCHEMA_VERSION, connect_sqlite, ensure_schema, get_schema_version
 from backend.media import MAX_UPLOAD_BYTES
 from backend.models import (
@@ -109,6 +111,60 @@ class SQLiteConnectionTests(unittest.TestCase):
 
         with self.assertRaises(sqlite3.ProgrammingError):
             conn.execute("SELECT 1;")
+
+    def test_workspace_lock_file_closes_when_initialization_fails(self) -> None:
+        root = Path(tempfile.mkdtemp())
+        try:
+            handle = (root / ".workspace.lock").open("a+b")
+            with mock.patch.object(Path, "open", return_value=handle), mock.patch.object(
+                workspace_ops.os, "fsync", side_effect=OSError("injected fsync failure")
+            ):
+                with self.assertRaisesRegex(OSError, "injected fsync failure"):
+                    workspace_ops._acquire_process_lock(root)
+            self.assertTrue(handle.closed)
+        finally:
+            import shutil
+
+            shutil.rmtree(root)
+
+    def test_sqlite_backup_closes_source_when_destination_open_fails(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            source = Path(tmp_dir) / "source.db"
+            destination = Path(tmp_dir) / "backup.db"
+            original_connect = sqlite3.connect
+            opened: list[sqlite3.Connection] = []
+
+            def connect(path: str, **kwargs):
+                if opened:
+                    raise sqlite3.OperationalError("injected destination open failure")
+                connection = original_connect(path, **kwargs)
+                opened.append(connection)
+                return connection
+
+            with mock.patch.object(workspace_ops.sqlite3, "connect", side_effect=connect):
+                with self.assertRaisesRegex(
+                    sqlite3.OperationalError, "destination open failure"
+                ):
+                    workspace_ops._backup_sqlite(source, destination)
+            with self.assertRaises(sqlite3.ProgrammingError):
+                opened[0].execute("SELECT 1;")
+
+    @unittest.skipUnless(os.name == "nt", "Windows file-sharing semantics only")
+    def test_windows_open_wal_sidecar_blocks_workspace_preflight(self) -> None:
+            with tempfile.TemporaryDirectory() as tmp_dir:
+                root = Path(tmp_dir)
+                db_path = root / "family.db"
+                connection = sqlite3.connect(db_path)
+                try:
+                    connection.execute("PRAGMA journal_mode=WAL;")
+                    connection.execute("CREATE TABLE sample (value TEXT);")
+                    connection.commit()
+                    sidecars = (root / "family.db-wal", root / "family.db-shm")
+                    self.assertTrue(any(path.is_file() for path in sidecars))
+                    with self.assertRaises(sqlite3.OperationalError):
+                        workspace_ops._assert_windows_sqlite_files_unlocked(root)
+                finally:
+                    connection.close()
 
 
 class SchemaAndServiceTests(unittest.TestCase):
@@ -928,6 +984,81 @@ class SchemaAndServiceTests(unittest.TestCase):
         self.assertEqual(undone["tree"]["meta"]["person_count"], 1)
         self.assertEqual(undone["tree"]["persons"][0]["full_name"], "Meglévő Tag")
 
+    def test_gedcom_names_relationship_aliases_and_inline_sources_roundtrip(self) -> None:
+        tree_name = "Árvíz @Family@ & család"
+        named = FamilyTreeService(Path(self.tmp.name) / "named")
+        named.create_new_tree(tree_name)
+        named.create_person({"full_name": "Névteszt személy"})
+        first_export = named.export_gedcom()
+        self.assertEqual(
+            parse_gedcom_bytes(first_export.encode("utf-8")).tree_name,
+            tree_name,
+        )
+        imported = FamilyTreeService(Path(self.tmp.name) / "named-again")
+        imported.import_gedcom(first_export.encode("utf-8"))
+        self.assertEqual(
+            parse_gedcom_bytes(imported.export_gedcom().encode("utf-8")).tree_name,
+            tree_name,
+        )
+
+        gedcom = (
+            GEDCOM_HEADER
+            + "1 _TREE Családfa\n"
+            + "0 @S1@ SOUR\n1 TITL Anyakönyvi kivonat\n"
+            + "0 @I1@ INDI\n1 NAME /Szülő/ Éva\n"
+            + "0 @I2@ INDI\n1 NAME /Örökbefogadott/ Béla\n1 FAMC @F1@\n"
+            + "1 SOUR Contact @\n2 PAGE Szóbeli közlés\n1 SOUR @S1@\n2 PAGE 12. oldal\n"
+            + "0 @I3@ INDI\n1 NAME /Vér szerinti/ Katalin\n1 FAMC @F1@\n"
+            + "0 @I4@ INDI\n1 NAME /Nevelt/ László\n1 FAMC @F1@\n"
+            + "0 @F1@ FAM\n1 HUSB @I1@\n"
+            + "1 CHIL @I2@\n2 _PEDI adopted\n"
+            + "1 CHIL @I3@\n2 _PEDI birth\n"
+            + "1 CHIL @I4@\n2 _PEDI foster\n"
+            + "0 TRLR\n"
+        ).encode("utf-8")
+        family = FamilyTreeService(Path(self.tmp.name) / "aliases")
+        family.import_gedcom(gedcom)
+        relations = {
+            person["full_name"]: {parent["relation_type"] for parent in family.get_person_bundle(person["id"])["parents"]}
+            for person in family.get_tree_snapshot()["persons"]
+            if person["full_name"] != "Szülő Éva"
+        }
+        self.assertEqual(relations["Örökbefogadott Béla"], {"adoptive"})
+        self.assertEqual(relations["Vér szerinti Katalin"], {"biological"})
+        self.assertEqual(relations["Nevelt László"], {"foster"})
+        bundle = next(
+            family.get_person_bundle(person["id"])
+            for person in family.get_tree_snapshot()["persons"]
+            if person["full_name"] == "Örökbefogadott Béla"
+        )
+        source_titles = {link["source"]["title"] for link in bundle["sources"]}
+        self.assertEqual(source_titles, {"Anyakönyvi kivonat", "Contact @"})
+
+        roundtrip = FamilyTreeService(Path(self.tmp.name) / "aliases-again")
+        roundtrip.import_gedcom(family.export_gedcom().encode("utf-8"))
+        roundtrip_relations = {
+            link["relation_type"]
+            for person in roundtrip.get_tree_snapshot()["persons"]
+            if person["full_name"] != "Szülő Éva"
+            for link in roundtrip.get_person_bundle(person["id"])["parents"]
+        }
+        self.assertEqual(roundtrip_relations, {"adoptive", "biological", "foster"})
+
+    def test_gedcom_nested_validation_is_iterative_and_rejects_bad_levels(self) -> None:
+        deeply_nested = (
+            GEDCOM_HEADER
+            + "0 @I1@ INDI\n1 NAME /Mély/ Teszt\n1 _EXT\n"
+            + "".join(f"{level} _NEST\n" for level in range(2, 1102))
+            + "0 TRLR\n"
+        )
+        parsed = parse_gedcom_bytes(deeply_nested.encode("utf-8"))
+        self.assertEqual(len(parsed.persons), 1)
+
+        malformed = GEDCOM_HEADER + "0 @I1@ INDI\n1 _EXT\n3 _SKIP\n0 TRLR\n"
+        with self.assertRaises(PackageError) as ctx:
+            parse_gedcom_bytes(malformed.encode("utf-8"))
+        self.assertEqual(ctx.exception.code, "INVALID_GEDCOM")
+
 
 class WorkspaceAtomicityTests(unittest.TestCase):
     def setUp(self) -> None:
@@ -975,6 +1106,19 @@ class WorkspaceAtomicityTests(unittest.TestCase):
 
     def _assert_checksums_match(self, service: FamilyTreeService) -> None:
         metadata = json.loads((service.workspace_dir / "meta.json").read_text(encoding="utf-8"))
+        checksums = metadata["checksums"]
+        self.assertIn("family.db", checksums)
+        conn = sqlite3.connect(service.workspace_dir / "family.db")
+        try:
+            referenced_media = {
+                str(row[0]).lstrip("/")
+                for row in conn.execute(
+                    "SELECT DISTINCT avatar_path FROM persons WHERE avatar_path != '';"
+                )
+            }
+        finally:
+            conn.close()
+        self.assertTrue(referenced_media.issubset(checksums))
         for relative, expected in metadata["checksums"].items():
             path = service.workspace_dir / relative
             self.assertEqual(
@@ -1180,6 +1324,260 @@ class WorkspaceAtomicityTests(unittest.TestCase):
         self.assertEqual(after, before)
         self.assertIn("WAL-ban commitolt adat", {row["full_name"] for row in after[0]})
 
+    def test_ftree_export_snapshots_committed_wal_without_mutating_source(self) -> None:
+        held_connection = connect_sqlite(self.root / "family.db")
+        FamilyRepository(held_connection).create_person(full_name="Exportált WAL-rekord")
+        wal_path = self.root / "family.db-wal"
+        wal_before = wal_path.read_bytes()
+        archive = Path(self.tmp.name) / "wal-snapshot.ftree"
+        try:
+            self.service.export_package(archive)
+            self.assertEqual(wal_path.read_bytes(), wal_before)
+        finally:
+            held_connection.close()
+
+        imported = FamilyTreeService(Path(self.tmp.name) / "wal-import")
+        imported.import_package(archive)
+        self.assertIn(
+            "Exportált WAL-rekord",
+            {person["full_name"] for person in imported.get_tree_snapshot()["persons"]},
+        )
+
+    def test_non_string_and_corrupt_journal_phases_are_rejected_without_cleanup(self) -> None:
+        for phase in (None, 42, [], {}, "unknown"):
+            with self.subTest(phase=phase), tempfile.TemporaryDirectory() as tmp_dir:
+                root = Path(tmp_dir) / "workspace"
+                root.mkdir()
+                journal = root / ".workspace-journal.json"
+                value = {
+                    "version": 1,
+                    "transaction_id": "1" * 32,
+                    "phase": phase,
+                    "old_present": {
+                        "family.db": False,
+                        "meta.json": False,
+                        "media": False,
+                    },
+                }
+                journal.write_text(json.dumps(value), encoding="utf-8")
+                with self.assertRaises(WorkspaceRecoveryError):
+                    FamilyTreeService(root)
+                self.assertTrue(journal.is_file())
+
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            root = Path(tmp_dir) / "workspace"
+            root.mkdir()
+            journal = root / ".workspace-journal.json"
+            journal.write_bytes(b"\xff")
+            with self.assertRaises(WorkspaceRecoveryError):
+                FamilyTreeService(root)
+            self.assertEqual(journal.read_bytes(), b"\xff")
+
+        for phase in ("prepared", "committed"):
+            with self.subTest(valid_phase=phase), tempfile.TemporaryDirectory() as tmp_dir:
+                root = Path(tmp_dir)
+                journal = root / ".workspace-journal.json"
+                journal.write_text(
+                    json.dumps({"version": 1, "transaction_id": "2" * 32, "phase": phase}),
+                    encoding="utf-8",
+                )
+                self.assertEqual(workspace_ops._read_journal(root)["phase"], phase)
+
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            root = Path(tmp_dir)
+            journal = root / ".workspace-journal.json"
+            journal.write_text(
+                json.dumps({"version": 1, "transaction_id": "3" * 32}),
+                encoding="utf-8",
+            )
+            with self.assertRaises(WorkspaceRecoveryError):
+                workspace_ops._read_journal(root)
+            self.assertTrue(journal.is_file())
+
+    def test_workspace_swap_preparation_failure_never_restores_live_files(self) -> None:
+        old_state = self._workspace_state()
+        staged = Path(self.tmp.name) / "preparation-failure"
+        incoming = FamilyTreeService(staged)
+        incoming.create_person({"full_name": "Előkészített generáció"})
+        finalize_workspace(staged)
+        write_journal = workspace_ops._write_json_durable
+
+        def fail_root_journal(path: Path, value: dict[str, object]) -> None:
+            if path.resolve() == (self.root / ".workspace-journal.json").resolve():
+                raise OSError("journal preparation failed")
+            write_journal(path, value)
+
+        with mock.patch.object(workspace_ops, "_write_json_durable", side_effect=fail_root_journal):
+            with self.assertRaises(WorkspaceSwapError):
+                workspace_ops.replace_workspace(self.root, staged)
+        self.assertEqual(self._workspace_state(), old_state)
+        self.assertFalse((self.root / ".workspace-journal.json").exists())
+
+    def test_cleanup_fsync_failure_keeps_manifest_and_undo_state_consistent(self) -> None:
+        before_undo = self.service.get_tree_snapshot()["undo"]["steps_available"]
+        original_fsync = workspace_ops._fsync_directory
+        failed = False
+
+        def fail_after_journal_unlink(path: Path) -> None:
+            nonlocal failed
+            if (
+                path.resolve() == self.root.resolve()
+                and not (self.root / ".workspace-journal.json").exists()
+                and not failed
+            ):
+                failed = True
+                raise OSError("injected journal directory fsync failure")
+            original_fsync(path)
+
+        with mock.patch.object(workspace_ops, "_fsync_directory", side_effect=fail_after_journal_unlink):
+            with self.assertRaises(WorkspaceSwapError) as ctx:
+                self.service.import_gedcom(self._valid_gedcom())
+        self.assertTrue(ctx.exception.committed)
+        self.assertEqual(len(self.service._undo_stack), before_undo + 1)
+        transactions = list(self.root.glob(".workspace-txn-*"))
+        self.assertEqual(len(transactions), 1)
+        self.assertTrue((transactions[0] / "old" / "family.db").is_file())
+        self.assertTrue((transactions[0] / "journal.json").is_file())
+
+        snapshot = self.service.get_tree_snapshot()
+        self.assertEqual(snapshot["persons"][0]["full_name"], "Új Személy")
+        self.assertFalse(list(self.root.glob(".workspace-txn-*")))
+        undone = self.service.undo_last_action()
+        self.assertEqual(undone["tree"]["persons"][0]["full_name"], "Régi családfa")
+
+    def test_recovery_manifest_survives_process_crash_after_journal_unlink(self) -> None:
+        repo_root = Path(__file__).resolve().parents[2]
+        root = Path(self.tmp.name) / "crash-cleanup"
+        old = FamilyTreeService(root)
+        old.create_person({"full_name": "Régi cleanup"})
+        staged = Path(self.tmp.name) / "cleanup-new"
+        incoming = FamilyTreeService(staged)
+        incoming.create_person({"full_name": "Új cleanup"})
+        finalize_workspace(staged)
+        script = """
+import os
+import sys
+from pathlib import Path
+import backend.workspace as workspace
+root, prepared = Path(sys.argv[1]).resolve(), Path(sys.argv[2]).resolve()
+fsync = workspace._fsync_directory
+def crash_after_unlink(path):
+    if path.resolve() == root and not (root / ".workspace-journal.json").exists():
+        os._exit(79)
+    fsync(path)
+workspace._fsync_directory = crash_after_unlink
+workspace.replace_workspace(root, prepared)
+"""
+        crashed = subprocess.run(
+            [sys.executable, "-c", script, str(root), str(staged)],
+            cwd=repo_root,
+            check=False,
+        )
+        self.assertEqual(crashed.returncode, 79)
+        self.assertFalse((root / ".workspace-journal.json").exists())
+        self.assertTrue(list(root.glob(".workspace-txn-*/journal.json")))
+
+        recovered = FamilyTreeService(root)
+        self.assertEqual(
+            [person["full_name"] for person in recovered.get_tree_snapshot()["persons"]],
+            ["Új cleanup"],
+        )
+        self.assertFalse(list(root.glob(".workspace-txn-*")))
+
+    def test_journal_unlink_failure_keeps_backup_until_recovery(self) -> None:
+        staged = Path(self.tmp.name) / "unlink-failure-new"
+        incoming = FamilyTreeService(staged)
+        incoming.create_person({"full_name": "Új unlink-failure"})
+        finalize_workspace(staged)
+        original_unlink = Path.unlink
+        journal_path = (self.root / ".workspace-journal.json").resolve()
+
+        def fail_journal_unlink(path: Path, *args, **kwargs) -> None:
+            if path.resolve() == journal_path:
+                raise PermissionError("injected journal unlink failure")
+            original_unlink(path, *args, **kwargs)
+
+        with mock.patch.object(Path, "unlink", fail_journal_unlink):
+            with self.assertRaises(WorkspaceSwapError) as ctx:
+                workspace_ops.replace_workspace(self.root, staged)
+        self.assertTrue(ctx.exception.committed)
+        self.assertTrue(journal_path.is_file())
+        transactions = list(self.root.glob(".workspace-txn-*"))
+        self.assertEqual(len(transactions), 1)
+        self.assertTrue((transactions[0] / "old" / "family.db").is_file())
+
+        recovered = FamilyTreeService(self.root)
+        self.assertEqual(
+            [person["full_name"] for person in recovered.get_tree_snapshot()["persons"]],
+            ["Új unlink-failure"],
+        )
+        self.assertFalse(list(self.root.glob(".workspace-txn-*")))
+
+    def test_cleanup_backup_deletion_failure_recovers_committed_generation(self) -> None:
+        staged = Path(self.tmp.name) / "backup-delete-new"
+        incoming = FamilyTreeService(staged)
+        incoming.create_person({"full_name": "Új backup-delete"})
+        finalize_workspace(staged)
+        original_rmtree = workspace_ops.shutil.rmtree
+        failed = False
+
+        def fail_during_transaction_delete(path: Path, *args, **kwargs) -> None:
+            nonlocal failed
+            if path.name.startswith(".workspace-txn-") and not failed:
+                failed = True
+                backup_db = path / "old" / "family.db"
+                backup_db.unlink()
+                raise OSError("injected partial backup deletion")
+            original_rmtree(path, *args, **kwargs)
+
+        with mock.patch.object(workspace_ops.shutil, "rmtree", side_effect=fail_during_transaction_delete):
+            with self.assertRaises(WorkspaceSwapError) as ctx:
+                workspace_ops.replace_workspace(self.root, staged)
+        self.assertTrue(ctx.exception.committed)
+        transactions = list(self.root.glob(".workspace-txn-*"))
+        self.assertEqual(len(transactions), 1)
+        self.assertTrue((transactions[0] / "journal.json").is_file())
+
+        recovered = FamilyTreeService(self.root)
+        self.assertEqual(
+            [person["full_name"] for person in recovered.get_tree_snapshot()["persons"]],
+            ["Új backup-delete"],
+        )
+        self.assertFalse(list(self.root.glob(".workspace-txn-*")))
+
+    def test_final_cleanup_fsync_failure_keeps_committed_generation(self) -> None:
+        staged = Path(self.tmp.name) / "final-fsync-new"
+        incoming = FamilyTreeService(staged)
+        incoming.create_person({"full_name": "Új final-fsync"})
+        finalize_workspace(staged)
+        original_fsync = workspace_ops._fsync_directory
+        root_fsync_after_removal = 0
+
+        def fail_last_sync(path: Path) -> None:
+            nonlocal root_fsync_after_removal
+            if (
+                path.resolve() == self.root.resolve()
+                and not (self.root / ".workspace-journal.json").exists()
+                and not list(self.root.glob(".workspace-txn-*"))
+            ):
+                root_fsync_after_removal += 1
+                raise OSError("injected final transaction-directory fsync failure")
+            original_fsync(path)
+
+        with mock.patch.object(workspace_ops, "_fsync_directory", side_effect=fail_last_sync):
+            with self.assertRaises(WorkspaceSwapError) as ctx:
+                workspace_ops.replace_workspace(self.root, staged)
+        self.assertTrue(ctx.exception.committed)
+        self.assertEqual(root_fsync_after_removal, 1)
+        self.assertFalse((self.root / ".workspace-journal.json").exists())
+        self.assertFalse(list(self.root.glob(".workspace-txn-*")))
+
+        recovered = FamilyTreeService(self.root)
+        self.assertEqual(
+            [person["full_name"] for person in recovered.get_tree_snapshot()["persons"]],
+            ["Új final-fsync"],
+        )
+
     def test_ftree_invalid_database_and_foreign_keys_are_rejected(self) -> None:
         source = FamilyTreeService(Path(self.tmp.name) / "invalid-source")
         existing = source.create_person({"full_name": "Érvényes sor"})
@@ -1280,17 +1678,10 @@ class WorkspaceAtomicityTests(unittest.TestCase):
                 self.service.seed_sample_family()
         self.assertEqual(self._workspace_state(), original_state)
 
-        finalize = __import__("backend.service", fromlist=["finalize_workspace"]).finalize_workspace
-        finalize_calls = 0
-
-        def fail_sample_finalize(path: Path):
-            nonlocal finalize_calls
-            finalize_calls += 1
-            if finalize_calls == 2:
-                raise OSError("sample media/final validation failed")
-            return finalize(path)
-
-        with mock.patch("backend.service.finalize_workspace", side_effect=fail_sample_finalize):
+        with mock.patch(
+            "backend.service.finalize_workspace",
+            side_effect=OSError("sample media/final validation failed"),
+        ):
             with self.assertRaises(OSError):
                 self.service.seed_sample_family()
         self.assertEqual(self._workspace_state(), original_state)
@@ -1381,7 +1772,7 @@ root, prepared = Path(sys.argv[1]), Path(sys.argv[2])
 write_journal = workspace._write_json_durable
 def crash_after_commit(path, value):
     write_journal(path, value)
-    if value.get("phase") == "committed":
+    if path.name == ".workspace-journal.json" and value.get("phase") == "committed":
         os._exit(74)
 workspace._write_json_durable = crash_after_commit
 workspace.replace_workspace(root, prepared)
@@ -1401,6 +1792,86 @@ workspace.replace_workspace(root, prepared)
         self.assertFalse((root / ".workspace-journal.json").exists())
         self.assertFalse(any(path.name.startswith(".workspace-txn-") for path in root.iterdir()))
         self._assert_checksums_match(recovered)
+
+
+class FastAPIMediaTests(unittest.TestCase):
+    def test_media_stream_is_bounded_and_keeps_http_validators(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            root = Path(tmp_dir) / "workspace"
+            service = FamilyTreeService(root)
+            media = root / "media" / "large.bin"
+            payload = bytes(range(256)) * 1024
+            media.write_bytes(payload)
+
+            with mock.patch.dict(
+                os.environ, {"FTREE_DATA_DIR": str(Path(tmp_dir) / "module-workspace")}
+            ):
+                from backend import fastapi_app
+            from starlette.requests import Request
+
+            def request(headers: dict[str, str] | None = None) -> Request:
+                scope = {
+                    "type": "http",
+                    "asgi": {"version": "3.0"},
+                    "http_version": "1.1",
+                    "method": "GET",
+                    "scheme": "http",
+                    "path": "/media/large.bin",
+                    "raw_path": b"/media/large.bin",
+                    "query_string": b"",
+                    "headers": [
+                        (key.lower().encode("ascii"), value.encode("ascii"))
+                        for key, value in (headers or {}).items()
+                    ],
+                    "client": ("127.0.0.1", 1),
+                    "server": ("127.0.0.1", 8000),
+                }
+                return Request(scope)
+
+            with mock.patch.object(fastapi_app, "service", service):
+                response = asyncio.run(fastapi_app.serve_media("large.bin", request()))
+                self.assertEqual(response.status_code, 200)
+                self.assertEqual(response.headers["content-length"], str(len(payload)))
+                etag = response.headers["etag"]
+                last_modified = response.headers["last-modified"]
+
+                async def collect_chunks(iterator) -> list[bytes]:
+                    return [chunk async for chunk in iterator]
+
+                chunks = asyncio.run(collect_chunks(response.body_iterator))
+                self.assertEqual(b"".join(chunks), payload)
+                self.assertLessEqual(max(map(len, chunks)), 64 * 1024)
+
+                not_modified = asyncio.run(
+                    fastapi_app.serve_media(
+                        "large.bin",
+                        request({"If-None-Match": etag}),
+                    )
+                )
+                self.assertEqual(not_modified.status_code, 304)
+                self.assertEqual(not_modified.body, b"")
+                self.assertEqual(not_modified.headers["etag"], etag)
+
+                since_response = asyncio.run(
+                    fastapi_app.serve_media(
+                        "large.bin",
+                        request({"If-Modified-Since": last_modified}),
+                    )
+                )
+                self.assertEqual(since_response.status_code, 304)
+
+                interrupted = asyncio.run(fastapi_app.serve_media("large.bin", request()))
+
+                async def cancel_after_one_chunk(iterator) -> bytes:
+                    first_chunk = await iterator.__anext__()
+                    await iterator.aclose()
+                    return first_chunk
+
+                first_chunk = asyncio.run(cancel_after_one_chunk(interrupted.body_iterator))
+                self.assertEqual(first_chunk, payload[: 64 * 1024])
+
+            with workspace_ops.workspace_operation(root):
+                self.assertTrue(media.is_file())
 
 
 class HTTPServerIntegrationTests(unittest.TestCase):
@@ -1447,6 +1918,12 @@ class HTTPServerIntegrationTests(unittest.TestCase):
             return err.code, json.loads(err.read().decode("utf-8"))
 
     def test_rest_api_flow_and_hungarian_errors(self) -> None:
+        status, missing_media = self._req("GET", "/media/not-found.png")
+        self.assertEqual(status, 404)
+        self.assertEqual(missing_media["error"]["code"], "not_found")
+        with workspace_ops.workspace_operation(self.service.workspace_dir):
+            pass
+
         status, health = self._req("GET", "/api/health")
         self.assertEqual(status, 200)
         self.assertEqual(health["status"], "ok")
@@ -1580,6 +2057,17 @@ class HTTPServerIntegrationTests(unittest.TestCase):
         del_status, del_res = self._req("DELETE", f"/api/persons/{imp_pid}/sources/{imp_sid}")
         self.assertEqual(del_status, 200)
         self.assertEqual(del_res["sources"], [])
+
+    def test_media_download_stream_returns_exact_file_content(self) -> None:
+        person = self.service.create_person({"full_name": "Média teszt"})
+        media_path = self.service.upload_person_avatar(person["id"], TINY_PNG)["person"][
+            "avatar_path"
+        ]
+        with urllib.request.urlopen(
+            f"http://127.0.0.1:{self.port}/{media_path}"
+        ) as response:
+            self.assertEqual(response.status, 200)
+            self.assertEqual(response.read(), (self.service.workspace_dir / media_path).read_bytes())
 
     def test_static_spa_serving_and_traversal_protection(self) -> None:
         static_root = Path(self.tmp.name) / "static_dist"

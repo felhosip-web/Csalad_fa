@@ -9,12 +9,13 @@ from __future__ import annotations
 import logging
 import os
 import tempfile
+from email.utils import formatdate, parsedate_to_datetime
 from pathlib import Path
 from typing import Any
 
 from fastapi import Body, FastAPI, File, Query, Request, UploadFile
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import JSONResponse, Response
+from fastapi.responses import JSONResponse, Response, StreamingResponse
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from .db import CURRENT_SCHEMA_VERSION
@@ -283,11 +284,80 @@ def undo_action() -> dict[str, Any]:
 
 
 @app.get("/media/{rel_path:path}")
-def serve_media(rel_path: str) -> Response:
-    with workspace_operation(service.workspace_dir):
+async def serve_media(rel_path: str, request: Request) -> Response:
+    lock = workspace_operation(service.workspace_dir)
+    lock.__enter__()
+    media_file = None
+    released = False
+
+    async def release() -> None:
+        nonlocal released
+        if released:
+            return
+        released = True
+        try:
+            if media_file is not None:
+                media_file.close()
+        finally:
+            lock.__exit__(None, None, None)
+
+    try:
         target = resolve_media_path(service.workspace_dir, f"media/{rel_path}")
         if not target.is_file():
             raise StarletteHTTPException(status_code=404)
+        media_file = target.open("rb")
+        stat = os.fstat(media_file.fileno())
+        etag = f'W/"{stat.st_mtime_ns:x}-{stat.st_size:x}"'
+        last_modified = formatdate(stat.st_mtime, usegmt=True)
+        headers = {"ETag": etag, "Last-Modified": last_modified}
+
+        if_none_match = request.headers.get("if-none-match")
+        not_modified = False
+        if if_none_match is not None:
+            expected = etag.removeprefix("W/")
+            not_modified = any(
+                candidate.strip() == "*"
+                or candidate.strip().removeprefix("W/") == expected
+                for candidate in if_none_match.split(",")
+            )
+        else:
+            if_modified_since = request.headers.get("if-modified-since")
+            if if_modified_since:
+                try:
+                    modified_since = parsedate_to_datetime(if_modified_since).timestamp()
+                except (TypeError, ValueError, OverflowError):
+                    pass
+                else:
+                    not_modified = int(stat.st_mtime) <= int(modified_since)
+
+        if not_modified:
+            await release()
+            return Response(status_code=304, headers=headers)
+
         ctype = CONTENT_TYPES.get(target.suffix.lower(), "application/octet-stream")
-        content = target.read_bytes()
-    return Response(content=content, media_type=ctype)
+        headers["Content-Length"] = str(stat.st_size)
+
+        async def chunks():
+            try:
+                while True:
+                    chunk = media_file.read(64 * 1024)
+                    if not chunk:
+                        break
+                    yield chunk
+            finally:
+                await release()
+
+        class WorkspaceLockedStreamingResponse(StreamingResponse):
+            async def __call__(self, scope, receive, send) -> None:
+                try:
+                    await super().__call__(scope, receive, send)
+                finally:
+                    await release()
+
+        return WorkspaceLockedStreamingResponse(chunks(), media_type=ctype, headers=headers)
+    except BaseException:
+        try:
+            await release()
+        except BaseException:
+            logger.exception("Failed to release a streamed media response")
+        raise

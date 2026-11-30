@@ -30,6 +30,7 @@ _MONTH_GED_TO_NUM = {v: k for k, v in _MONTH_NUM_TO_GED.items()}
 _GED_LINE_RE = re.compile(r"^(\d+)\s+(?:(@[^@\s]+@)\s+)?([A-Za-z0-9_]+)(?:\s(.*))?$")
 _ISO_DATE_RE = re.compile(r"^(~?)(\d{4})(?:-(\d{2})(?:-(\d{2}))?)?$")
 _GEDCOM_POINTER_RE = re.compile(r"^@[^@\s]+@$")
+_GEDCOM_RELATION_ALIASES = {"birth": "biological", "adopted": "adoptive"}
 
 
 @dataclass
@@ -543,21 +544,25 @@ def _validate_record_references(roots: list[_GedNode]) -> None:
     sources = {node.xref for node in roots if node.tag == "SOUR"}
     submitters = {node.xref for node in roots if node.tag == "SUBM"}
 
-    def validate_supported_nodes(nodes: list[_GedNode]) -> None:
-        for node in nodes:
-            if node.tag == "OBJE":
-                raise PackageError(
-                    "A GEDCOM médiaobjektumait ez az import nem tudja biztonságosan feldolgozni.",
-                    code="UNSUPPORTED_GEDCOM_RECORD",
-                )
-            if node.tag == "NOTE" and _GEDCOM_POINTER_RE.fullmatch(node.value.strip()):
-                raise PackageError(
-                    "A GEDCOM hivatkozott jegyzeteit ez az import nem tudja biztonságosan feldolgozni.",
-                    code="UNSUPPORTED_GEDCOM_RECORD",
-                )
-            validate_supported_nodes(node.children)
-
-    validate_supported_nodes(roots)
+    stack = [(node, None, node.tag) for node in reversed(roots)]
+    while stack:
+        node, parent_tag, root_tag = stack.pop()
+        if node.tag == "OBJE":
+            raise PackageError(
+                "A GEDCOM médiaobjektumait ez az import nem tudja biztonságosan feldolgozni.",
+                code="UNSUPPORTED_GEDCOM_RECORD",
+            )
+        is_tree_name = root_tag == "HEAD" and parent_tag == "HEAD"
+        if (
+            node.tag == "NOTE"
+            and not is_tree_name
+            and _GEDCOM_POINTER_RE.fullmatch(node.value.strip())
+        ):
+            raise PackageError(
+                "A GEDCOM hivatkozott jegyzeteit ez az import nem tudja biztonságosan feldolgozni.",
+                code="UNSUPPORTED_GEDCOM_RECORD",
+            )
+        stack.extend((child, node.tag, root_tag) for child in reversed(node.children))
 
     def pointer(value: str, label: str) -> str:
         clean = value.strip()
@@ -709,7 +714,7 @@ def _validate_record_references(roots: list[_GedNode]) -> None:
 
         for source_node in cmap.get("SOUR", []):
             value = source_node.value.strip()
-            if value.startswith("@") or value.endswith("@"):
+            if _GEDCOM_POINTER_RE.fullmatch(value):
                 source_ref = pointer(value, "SOUR")
                 if source_ref not in sources:
                     raise PackageError(
@@ -835,11 +840,9 @@ def parse_gedcom_bytes(raw_bytes: bytes, *, override_tree_name: str | None = Non
             f_sub = _child_map(famc_node)
             if fam_xref and "PEDI" in f_sub:
                 pedi_raw = f_sub["PEDI"][0].value.strip().lower()
-                mapped_pedi = {
-                    "birth": "biological",
-                    "adopted": "adoptive",
-                    "foster": "foster",
-                }.get(pedi_raw, pedi_raw if pedi_raw in ALLOWED_RELATION_TYPES else "biological")
+                mapped_pedi = _GEDCOM_RELATION_ALIASES.get(
+                    pedi_raw, pedi_raw if pedi_raw in ALLOWED_RELATION_TYPES else "biological"
+                )
                 indi_famc_pedi[(fam_xref, pid)] = mapped_pedi
 
         for s_node in cmap.get("SOUR", []):
@@ -848,7 +851,7 @@ def parse_gedcom_bytes(raw_bytes: bytes, *, override_tree_name: str | None = Non
             cit_node = (s_sub.get("PAGE") or s_sub.get("TEXT") or [None])[0]
             citation_note = cit_node.value.strip()[:500] if cit_node else ""
             sid: str | None = None
-            if s_val.startswith("@") and s_val.endswith("@") and s_val in source_xref_to_id:
+            if _GEDCOM_POINTER_RE.fullmatch(s_val) and s_val in source_xref_to_id:
                 sid = source_xref_to_id[s_val]
             elif s_val:
                 key = ("document", s_val[:200])
@@ -955,7 +958,9 @@ def parse_gedcom_bytes(raw_bytes: bytes, *, override_tree_name: str | None = Non
                 continue
             c_sub = _child_map(chil_node)
             pedi_custom = c_sub["_PEDI"][0].value.strip().lower() if "_PEDI" in c_sub else ""
-            if pedi_custom in ALLOWED_RELATION_TYPES:
+            if pedi_custom in _GEDCOM_RELATION_ALIASES:
+                rel_type = _GEDCOM_RELATION_ALIASES[pedi_custom]
+            elif pedi_custom in ALLOWED_RELATION_TYPES:
                 rel_type = pedi_custom
             else:
                 rel_type = indi_famc_pedi.get((fam_xref, child_id), "biological")

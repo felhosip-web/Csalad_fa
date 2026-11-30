@@ -81,6 +81,18 @@ class WorkspaceSwapError(BackendError):
     code = "workspace_swap_failed"
     default_message = "A workspace cseréje nem fejeződött be."
 
+    def __init__(
+        self,
+        message: str | None = None,
+        *,
+        committed: bool = False,
+        code: str | None = None,
+        status_code: int | None = None,
+        hint: str | None = None,
+    ) -> None:
+        super().__init__(message, code=code, status_code=status_code, hint=hint)
+        self.committed = committed
+
 
 class WorkspaceRecoveryError(BackendError):
     status_code = 500

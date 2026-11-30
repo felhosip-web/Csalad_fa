@@ -262,14 +262,30 @@ class FamilyTreeRequestHandler(BaseHTTPRequestHandler):
 
         if parts and parts[0] == "media":
             rel_path = "/".join(unquote(p) for p in parts)
+            missing = False
             with workspace_operation(self.service.workspace_dir):
                 target = resolve_media_path(self.service.workspace_dir, rel_path)
                 if not target.is_file():
-                    self._send_json(404, format_error_payload("not_found", "A kért kép nem található."))
-                    return
-                ctype = CONTENT_TYPES.get(target.suffix.lower(), "application/octet-stream")
-                data = target.read_bytes()
-            self._send_bytes(200, data, content_type=ctype)
+                    missing = True
+                else:
+                    ctype = CONTENT_TYPES.get(target.suffix.lower(), "application/octet-stream")
+                    with target.open("rb") as media_file:
+                        size = os.fstat(media_file.fileno()).st_size
+                        self.send_response(200)
+                        self.send_header("Content-Type", ctype)
+                        self.send_header("Content-Length", str(size))
+                        self.send_header("Cache-Control", "no-store")
+                        if self.close_connection:
+                            self.send_header("Connection", "close")
+                        self.end_headers()
+                        try:
+                            while chunk := media_file.read(64 * 1024):
+                                self.wfile.write(chunk)
+                            self.wfile.flush()
+                        except (BrokenPipeError, ConnectionResetError):
+                            return
+            if missing:
+                self._send_json(404, format_error_payload("not_found", "A kért kép nem található."))
             return
 
         if self.static_dir is not None and not path.startswith("/api/") and path != "/api":

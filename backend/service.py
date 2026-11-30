@@ -17,7 +17,16 @@ from .media import (
     resolve_media_path,
     save_portrait_image,
 )
-from .models import ConflictError, NotFoundError, PackageError, ParentChild, Person, UnionRecord, ValidationError
+from .models import (
+    ConflictError,
+    NotFoundError,
+    PackageError,
+    ParentChild,
+    Person,
+    UnionRecord,
+    ValidationError,
+    WorkspaceSwapError,
+)
 from .package import (
     export_ftree_package,
     finalize_workspace,
@@ -137,7 +146,12 @@ class FamilyTreeService:
                 target.parent.mkdir(parents=True, exist_ok=True)
                 target.write_bytes(data)
             finalize_workspace(staged)
-            replace_workspace(self.workspace_dir, staged)
+            try:
+                replace_workspace(self.workspace_dir, staged)
+            except WorkspaceSwapError as exc:
+                if exc.committed:
+                    self._undo_stack.pop()
+                raise
 
         self._undo_stack.pop()
 
@@ -198,7 +212,13 @@ class FamilyTreeService:
             initialize_workspace(staged, tree_name=clean_name)
             (staged / "media" / "avatars").mkdir(parents=True, exist_ok=True)
             finalize_workspace(staged)
-            replace_workspace(self.workspace_dir, staged)
+            try:
+                replace_workspace(self.workspace_dir, staged)
+            except WorkspaceSwapError as exc:
+                if exc.committed:
+                    self.db_path = self.workspace_dir / "family.db"
+                    self._undo_stack.clear()
+                raise
         self.db_path = self.workspace_dir / "family.db"
         self._undo_stack.clear()
         return self.get_tree_snapshot()
@@ -830,7 +850,12 @@ class FamilyTreeService:
 
     @_workspace_synchronized
     def import_package(self, archive_path: str | Path) -> dict[str, Any]:
-        meta, warning = import_ftree_package_checked(Path(archive_path), self.workspace_dir)
+        try:
+            meta, warning = import_ftree_package_checked(Path(archive_path), self.workspace_dir)
+        except WorkspaceSwapError as exc:
+            if exc.committed:
+                self._undo_stack.clear()
+            raise
         self._undo_stack.clear()
         return {
             "meta": meta.to_dict(),
@@ -929,7 +954,14 @@ class FamilyTreeService:
             undo_snapshot = self._make_undo_snapshot(
                 "GEDCOM importálás", media_paths=existing_media
             )
-            replace_workspace(self.workspace_dir, tmp_ws)
+            try:
+                replace_workspace(self.workspace_dir, tmp_ws)
+            except WorkspaceSwapError as exc:
+                if exc.committed:
+                    self._undo_stack.append(undo_snapshot)
+                    if len(self._undo_stack) > MAX_UNDO_STEPS:
+                        self._undo_stack.pop(0)
+                raise
 
         self._undo_stack.append(undo_snapshot)
         if len(self._undo_stack) > MAX_UNDO_STEPS:
@@ -953,15 +985,20 @@ class FamilyTreeService:
         """Reset workspace with a realistic Hungarian multi-marriage sample family."""
         with tempfile.TemporaryDirectory(prefix="ftree_sample_") as tmp_dir:
             staged = Path(tmp_dir) / "workspace"
-            service = FamilyTreeService(staged)
-            service.create_new_tree("Kovács–Nagy családfa")
-            conn, repo = service._repo()
+            staged_db = initialize_workspace(staged, tree_name="Kovács–Nagy családfa")
+            conn = connect_sqlite(staged_db)
             try:
-                self._populate_sample_family(repo)
+                self._populate_sample_family(FamilyRepository(conn))
             finally:
                 conn.close()
             finalize_workspace(staged)
-            replace_workspace(self.workspace_dir, staged)
+            try:
+                replace_workspace(self.workspace_dir, staged)
+            except WorkspaceSwapError as exc:
+                if exc.committed:
+                    self.db_path = self.workspace_dir / "family.db"
+                    self._undo_stack.clear()
+                raise
         self.db_path = self.workspace_dir / "family.db"
         self._undo_stack.clear()
         return self.get_tree_snapshot()

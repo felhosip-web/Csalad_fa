@@ -122,11 +122,11 @@ def connect_sqlite(db_path: str | Path) -> sqlite3.Connection:
     try:
         conn.row_factory = sqlite3.Row
         configure_connection(conn)
-    except BaseException:
+    except BaseException as setup_error:
         try:
             conn.close()
-        except BaseException:
-            pass
+        except BaseException as cleanup_error:
+            setup_error.add_note(f"SQLite connection cleanup also failed: {cleanup_error!r}")
         raise
     return conn
 

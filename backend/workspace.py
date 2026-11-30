@@ -19,6 +19,7 @@ from .db import assert_no_open_sqlite_connections
 from .models import WorkspaceRecoveryError, WorkspaceSwapError
 
 _JOURNAL_NAME = ".workspace-journal.json"
+_TRANSACTION_JOURNAL_NAME = "journal.json"
 _LOCK_NAME = ".workspace.lock"
 _TRANSACTION_PREFIX = ".workspace-txn-"
 _TRANSACTION_ID_RE = re.compile(r"^[0-9a-f]{32}$")
@@ -44,13 +45,13 @@ def _lock_depths() -> dict[str, int]:
 def _acquire_process_lock(root: Path):
     lock_path = root / _LOCK_NAME
     handle = lock_path.open("a+b")
-    handle.seek(0, os.SEEK_END)
-    if handle.tell() == 0:
-        handle.write(b"\0")
-        handle.flush()
-        os.fsync(handle.fileno())
-    handle.seek(0)
     try:
+        handle.seek(0, os.SEEK_END)
+        if handle.tell() == 0:
+            handle.write(b"\0")
+            handle.flush()
+            os.fsync(handle.fileno())
+        handle.seek(0)
         if os.name == "nt":
             import msvcrt
 
@@ -59,8 +60,11 @@ def _acquire_process_lock(root: Path):
             import fcntl
 
             fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
-    except BaseException:
-        handle.close()
+    except BaseException as lock_error:
+        try:
+            handle.close()
+        except BaseException as cleanup_error:
+            lock_error.add_note(f"Workspace lock cleanup also failed: {cleanup_error!r}")
         raise
     return handle
 
@@ -110,6 +114,53 @@ def workspace_operation(workspace_dir: str | Path) -> Iterator[None]:
 
 def _fsync_directory(path: Path) -> None:
     if os.name == "nt":
+        import ctypes
+        from ctypes import wintypes
+
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        create_file = kernel32.CreateFileW
+        create_file.argtypes = (
+            wintypes.LPCWSTR,
+            wintypes.DWORD,
+            wintypes.DWORD,
+            wintypes.LPVOID,
+            wintypes.DWORD,
+            wintypes.DWORD,
+            wintypes.HANDLE,
+        )
+        create_file.restype = wintypes.HANDLE
+        flush_file_buffers = kernel32.FlushFileBuffers
+        flush_file_buffers.argtypes = (wintypes.HANDLE,)
+        flush_file_buffers.restype = wintypes.BOOL
+        close_handle = kernel32.CloseHandle
+        close_handle.argtypes = (wintypes.HANDLE,)
+        close_handle.restype = wintypes.BOOL
+
+        handle = create_file(
+            str(path),
+            0x40000000,
+            0x00000001 | 0x00000002 | 0x00000004,
+            None,
+            3,
+            0x02000000,
+            None,
+        )
+        if handle == wintypes.HANDLE(-1).value:
+            raise ctypes.WinError(ctypes.get_last_error())
+        flush_error: BaseException | None = None
+        try:
+            if not flush_file_buffers(handle):
+                flush_error = ctypes.WinError(ctypes.get_last_error())
+        except BaseException as exc:
+            flush_error = exc
+        if not close_handle(handle):
+            close_error = ctypes.WinError(ctypes.get_last_error())
+            if flush_error is not None:
+                flush_error.add_note(f"Directory handle cleanup also failed: {close_error!r}")
+            else:
+                raise close_error
+        if flush_error is not None:
+            raise flush_error
         return
     fd = os.open(path, os.O_RDONLY)
     try:
@@ -165,22 +216,35 @@ def _copy_tree_durable(source: Path, destination: Path) -> None:
 def _backup_sqlite(source: Path, destination: Path) -> None:
     destination.parent.mkdir(parents=True, exist_ok=True)
     source_conn = sqlite3.connect(str(source), timeout=10.0)
-    destination_conn = sqlite3.connect(str(destination), timeout=10.0)
+    destination_conn: sqlite3.Connection | None = None
+    operation_error: BaseException | None = None
     try:
+        destination_conn = sqlite3.connect(str(destination), timeout=10.0)
         source_conn.backup(destination_conn)
         destination_conn.commit()
         integrity = destination_conn.execute("PRAGMA integrity_check;").fetchone()[0]
         fk_errors = destination_conn.execute("PRAGMA foreign_key_check;").fetchall()
         if integrity != "ok" or fk_errors:
             raise sqlite3.DatabaseError("SQLite backup did not pass integrity checks")
-        checkpoint = source_conn.execute("PRAGMA wal_checkpoint(TRUNCATE);").fetchone()
-        if checkpoint is not None:
-            busy, log_frames, checkpointed_frames = map(int, checkpoint)
-            if busy or (log_frames >= 0 and log_frames != checkpointed_frames):
-                raise sqlite3.OperationalError("Active SQLite WAL could not be checkpointed")
+    except BaseException as exc:
+        operation_error = exc
+        raise
     finally:
-        destination_conn.close()
-        source_conn.close()
+        cleanup_error: BaseException | None = None
+        for connection in (destination_conn, source_conn):
+            if connection is None:
+                continue
+            try:
+                connection.close()
+            except BaseException as exc:
+                if cleanup_error is None:
+                    cleanup_error = exc
+                else:
+                    cleanup_error.add_note(f"Additional SQLite close failure: {exc!r}")
+        if operation_error is not None and cleanup_error is not None:
+            operation_error.add_note(f"SQLite backup cleanup also failed: {cleanup_error!r}")
+        elif cleanup_error is not None:
+            raise cleanup_error
     with destination.open("r+b") as stream:
         os.fsync(stream.fileno())
 
@@ -278,16 +342,26 @@ def _read_journal(root: Path) -> dict[str, object] | None:
     journal_path = root / _JOURNAL_NAME
     if not journal_path.exists():
         return None
+    return _read_journal_file(journal_path)
+
+
+def _read_journal_file(journal_path: Path) -> dict[str, object]:
     try:
         value = json.loads(journal_path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as exc:
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
         raise WorkspaceRecoveryError(
             "A workspace-csere journal sérült; a program nem nyitja meg a bizonytalan állapotú adatokat."
         ) from exc
+    phase = value.get("phase") if isinstance(value, dict) else None
     if (
         not isinstance(value, dict)
         or value.get("version") != 1
-        or value.get("phase") not in {"prepared", "committed"}
+        or not isinstance(phase, str)
+        or phase not in {"prepared", "committed"}
+        or (
+            "rollback_complete" in value
+            and type(value["rollback_complete"]) is not bool
+        )
         or not isinstance(value.get("transaction_id"), str)
         or not _TRANSACTION_ID_RE.fullmatch(value["transaction_id"])
     ):
@@ -302,9 +376,16 @@ def _transaction_root(root: Path, journal: dict[str, object]) -> Path:
 def _restore_old_workspace(root: Path, transaction: Path, journal: dict[str, object]) -> None:
     try:
         assert_no_open_sqlite_connections(root / "family.db")
+        _assert_windows_sqlite_files_unlocked(root)
     except sqlite3.OperationalError as exc:
         raise WorkspaceRecoveryError(
             "A workspace nem állítható vissza, amíg SQLite-kapcsolat használja az adatbázist."
+        ) from exc
+    try:
+        _checkpoint_workspace_wal(root)
+    except sqlite3.Error as exc:
+        raise WorkspaceRecoveryError(
+            "A workspace nem állítható vissza, amíg a SQLite WAL/SHM fájljai használatban vannak."
         ) from exc
 
     old_dir = transaction / "old"
@@ -371,17 +452,114 @@ def _cleanup_transaction(root: Path, journal: dict[str, object]) -> None:
     _fsync_directory(root)
 
 
+def _transaction_changed_live_files(transaction: Path) -> bool:
+    new_dir = transaction / "new"
+    previous_dir = transaction / "previous-live"
+    return any(
+        (previous_dir / name).exists() or not (new_dir / name).exists()
+        for name in ("family.db", "media", "meta.json")
+    )
+
+
+def _write_transaction_journal(transaction: Path, journal: dict[str, object]) -> None:
+    _write_json_durable(transaction / _TRANSACTION_JOURNAL_NAME, journal)
+
+
+def _checkpoint_workspace_wal(root: Path) -> None:
+    """Checkpoint committed WAL data before replacing files or restoring a backup."""
+    db_path = root / "family.db"
+    sidecars = (root / "family.db-wal", root / "family.db-shm")
+    if not db_path.is_file():
+        if any(path.exists() for path in sidecars):
+            raise sqlite3.OperationalError("SQLite sidecars exist without their database")
+        return
+    if not any(path.exists() for path in sidecars):
+        return
+    conn = sqlite3.connect(str(db_path), timeout=0.0)
+    try:
+        result = conn.execute("PRAGMA wal_checkpoint(TRUNCATE);").fetchone()
+        if result is not None:
+            busy, log_frames, checkpointed_frames = map(int, result)
+            if busy or (log_frames >= 0 and log_frames != checkpointed_frames):
+                raise sqlite3.OperationalError("SQLite sidecar files are still in use")
+    finally:
+        conn.close()
+    if any(path.exists() for path in sidecars):
+        raise sqlite3.OperationalError("SQLite sidecar files could not be released")
+
+
+def _assert_windows_sqlite_files_unlocked(root: Path) -> None:
+    if os.name != "nt":
+        return
+
+    import ctypes
+    from ctypes import wintypes
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    create_file = kernel32.CreateFileW
+    create_file.argtypes = (
+        wintypes.LPCWSTR,
+        wintypes.DWORD,
+        wintypes.DWORD,
+        wintypes.LPVOID,
+        wintypes.DWORD,
+        wintypes.DWORD,
+        wintypes.HANDLE,
+    )
+    create_file.restype = wintypes.HANDLE
+    close_handle = kernel32.CloseHandle
+    close_handle.argtypes = (wintypes.HANDLE,)
+    close_handle.restype = wintypes.BOOL
+    invalid_handle = wintypes.HANDLE(-1).value
+
+    for path in (
+        root / "family.db-wal",
+        root / "family.db-shm",
+        root / "family.db",
+    ):
+        if not path.exists():
+            continue
+        handle = create_file(str(path), 0x80000000, 0, None, 3, 0x00000080, None)
+        if handle == invalid_handle:
+            raise sqlite3.OperationalError(
+                f"SQLite file is still in use and cannot be replaced: {path}"
+            )
+        close_handle(handle)
+
+
 def _recover_workspace_locked(root: Path) -> None:
     journal = _read_journal(root)
+    if journal is None:
+        manifests: list[dict[str, object]] = []
+        for candidate in root.glob(f"{_TRANSACTION_PREFIX}*"):
+            manifest = candidate / _TRANSACTION_JOURNAL_NAME
+            if manifest.is_file():
+                value = _read_journal_file(manifest)
+                if candidate.name != f"{_TRANSACTION_PREFIX}{value['transaction_id']}":
+                    raise WorkspaceRecoveryError("A workspace-csere journal útvonala érvénytelen.")
+                manifests.append(value)
+        if len(manifests) > 1:
+            raise WorkspaceRecoveryError(
+                "Több befejezetlen workspace-tranzakció található; automatikus helyreállítás nem biztonságos."
+            )
+        if manifests:
+            journal = manifests[0]
     if journal is not None:
         transaction = _transaction_root(root, journal)
         if journal["phase"] == "committed":
-            try:
-                _verify_workspace(root, check_checksums=True)
-            except (WorkspaceRecoveryError, OSError, sqlite3.Error):
-                _restore_old_workspace(root, transaction, journal)
-        else:
+            if not journal.get("rollback_complete"):
+                try:
+                    _verify_workspace(root, check_checksums=True)
+                except (WorkspaceRecoveryError, OSError, sqlite3.Error):
+                    _restore_old_workspace(root, transaction, journal)
+                    journal["rollback_complete"] = True
+                    _write_transaction_journal(transaction, journal)
+                    _write_json_durable(root / _JOURNAL_NAME, journal)
+        elif not journal.get("rollback_complete") and _transaction_changed_live_files(transaction):
             _restore_old_workspace(root, transaction, journal)
+            journal["rollback_complete"] = True
+            _write_transaction_journal(transaction, journal)
+            _write_json_durable(root / _JOURNAL_NAME, journal)
         _cleanup_transaction(root, journal)
 
     legacy_backups = list(root.glob(".tmp_media_old_*"))
@@ -416,6 +594,7 @@ def replace_workspace(workspace_dir: str | Path, prepared_workspace: str | Path)
         _verify_workspace(prepared, check_checksums=True)
         try:
             assert_no_open_sqlite_connections(root / "family.db")
+            _assert_windows_sqlite_files_unlocked(root)
         except sqlite3.OperationalError as exc:
             raise WorkspaceSwapError(
                 "A workspace nem cserélhető, amíg egy SQLite-kapcsolat nyitva tartja az adatbázist."
@@ -438,6 +617,12 @@ def replace_workspace(workspace_dir: str | Path, prepared_workspace: str | Path)
                 name: (root / name).exists()
                 for name in ("family.db", "meta.json", "media")
             }
+            try:
+                _checkpoint_workspace_wal(root)
+            except sqlite3.Error as exc:
+                raise WorkspaceSwapError(
+                    "A workspace nem cserélhető, amíg a SQLite WAL/SHM fájljai használatban vannak."
+                ) from exc
             if old_present["family.db"]:
                 _backup_sqlite(root / "family.db", old_dir / "family.db")
             if old_present["meta.json"]:
@@ -459,19 +644,19 @@ def replace_workspace(workspace_dir: str | Path, prepared_workspace: str | Path)
                 "phase": "prepared",
                 "old_present": old_present,
             }
+            install_started = False
             try:
+                _write_transaction_journal(transaction, journal)
                 _write_json_durable(root / _JOURNAL_NAME, journal)
                 for name in ("family.db", "media", "meta.json"):
+                    install_started = True
                     _install_path(new_dir / name, root / name, previous_dir / name)
                 _verify_workspace(root, check_checksums=True)
                 journal["phase"] = "committed"
+                _write_transaction_journal(transaction, journal)
                 _write_json_durable(root / _JOURNAL_NAME, journal)
             except BaseException as exc:
-                active_changed = any(
-                    (previous_dir / name).exists()
-                    or not (new_dir / name).exists()
-                    for name in ("family.db", "meta.json", "media")
-                )
+                active_changed = install_started and _transaction_changed_live_files(transaction)
                 if not active_changed:
                     _cleanup_transaction(root, journal)
                     raise WorkspaceSwapError(
@@ -479,6 +664,9 @@ def replace_workspace(workspace_dir: str | Path, prepared_workspace: str | Path)
                     ) from exc
                 try:
                     _restore_old_workspace(root, transaction, journal)
+                    journal["rollback_complete"] = True
+                    _write_transaction_journal(transaction, journal)
+                    _write_json_durable(root / _JOURNAL_NAME, journal)
                     _cleanup_transaction(root, journal)
                 except BaseException as recovery_exc:
                     raise WorkspaceRecoveryError(
@@ -492,17 +680,16 @@ def replace_workspace(workspace_dir: str | Path, prepared_workspace: str | Path)
             try:
                 _cleanup_transaction(root, journal)
             except OSError as exc:
-                try:
-                    _recover_workspace_locked(root)
-                except BaseException as recovery_exc:
-                    raise WorkspaceRecoveryError(
-                        "Az új workspace elkészült, de a cserejournal/mentés takarítása sikertelen; "
-                        "indításkor helyreállítás szükséges."
-                    ) from recovery_exc
                 raise WorkspaceSwapError(
-                    "Az új workspace érvényes és aktív, de a csere utáni takarítás hibát jelzett."
+                    "Az új workspace érvényes és aktív, de a takarítás nem fejeződött be; "
+                    "a helyreállítási journal és backup megmaradt.",
+                    committed=True,
                 ) from exc
         except BaseException:
-            if transaction.exists() and not (root / _JOURNAL_NAME).exists():
+            if (
+                transaction.exists()
+                and not (root / _JOURNAL_NAME).exists()
+                and not (transaction / _TRANSACTION_JOURNAL_NAME).exists()
+            ):
                 shutil.rmtree(transaction)
             raise
