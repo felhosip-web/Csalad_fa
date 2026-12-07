@@ -71,3 +71,13 @@ npm run dev
 A GitHub Releases oldaláról letölthető Linux és Windows csomagok indításához olvasd el a részletes magyar útmutatót:
 [Linux és Windows használati és telepítési útmutató](docs/terjesztes-linux-windows.md).
 
+
+## Railway / hálózati konfiguráció
+
+| Változó | Alapérték | Leírás |
+|---|---|---|
+| `PORT` | `3000` | Az Express webszerver portja (Railway automatikusan beállítja). |
+| `FTREE_WEB_HOST` | `127.0.0.1` helyben, `0.0.0.0` Railway-en | Az Express által használt hálózati interfész. Railway-t a `RAILWAY_ENVIRONMENT_ID` jelzi. |
+| `FTREE_PORT` | `8001` | A belső Python backend portja; a backend mindig `127.0.0.1`-en figyel. |
+
+A Python 3.12 runtime a `railpack.json` alapján települ a Node mellé. Host-választási tesztek: `npm test`.

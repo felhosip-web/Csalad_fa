@@ -3,11 +3,11 @@ import http from 'node:http';
 import path from 'node:path';
 import express from 'express';
 import { createServer as createViteServer } from 'vite';
+import { PYTHON_HOST, resolvePythonPort, resolveWebHost, resolveWebPort } from './serverConfig.ts';
 
-const PORT = Number(process.env.PORT || 3000);
-const PYTHON_PORT = Number(process.env.FTREE_PORT || 8001);
-const HOST = '127.0.0.1';
-const PYTHON_HOST = '127.0.0.1';
+const PORT = resolveWebPort(process.env);
+const PYTHON_PORT = resolvePythonPort(process.env);
+const HOST = resolveWebHost(process.env);
 const DATA_DIR = path.resolve(process.cwd(), 'data', 'workspace');
 
 function startPythonBackend(): ChildProcess {
