@@ -27,8 +27,21 @@ _MONTH_NUM_TO_GED = {
 }
 _MONTH_GED_TO_NUM = {v: k for k, v in _MONTH_NUM_TO_GED.items()}
 
-_GED_LINE_RE = re.compile(r"^\s*(\d+)\s+(?:(@[^@]+@)\s+)?([A-Za-z0-9_]+)(?:\s(.*))?$")
+_GED_LINE_RE = re.compile(r"^(\d+)\s+(?:(@[^@\s]+@)\s+)?([A-Za-z0-9_]+)(?:\s(.*))?$")
 _ISO_DATE_RE = re.compile(r"^(~?)(\d{4})(?:-(\d{2})(?:-(\d{2}))?)?$")
+_GEDCOM_POINTER_RE = re.compile(r"^@[^@\s]+@$")
+_GEDCOM_RELATION_ALIASES = {"birth": "biological", "adopted": "adoptive"}
+
+
+def _normalize_gedcom_relation(value: str, field: str) -> str:
+    normalized = value.strip().lower()
+    relation_type = _GEDCOM_RELATION_ALIASES.get(normalized, normalized)
+    if relation_type not in ALLOWED_RELATION_TYPES:
+        raise PackageError(
+            f"A GEDCOM {field} mező érvénytelen gyermekkapcsolatot tartalmaz: {value!r}.",
+            code="INVALID_GEDCOM_FAMILY",
+        )
+    return relation_type
 
 
 @dataclass
@@ -108,6 +121,7 @@ def _parse_gedcom_date(raw_value: str) -> str:
             max_day = calendar.monthrange(year, month)[1]
             if 1 <= day <= max_day:
                 return f"{'~' if approx else ''}{year:04d}-{month:02d}-{day:02d}"
+        return ""
 
     # MON YYYY
     m_my = re.match(r"^([A-Z]{3})\s+(\d{4})$", upper)
@@ -116,6 +130,7 @@ def _parse_gedcom_date(raw_value: str) -> str:
         year = int(m_my.group(2))
         if month and 1 <= year <= 2999:
             return f"{'~' if approx else ''}{year:04d}-{month:02d}"
+        return ""
 
     # YYYY-MM-DD or YYYY.MM.DD
     m_iso = re.match(r"^(\d{4})[-./](\d{1,2})(?:[-./](\d{1,2}))?\.?$", raw)
@@ -129,6 +144,7 @@ def _parse_gedcom_date(raw_value: str) -> str:
             max_day = calendar.monthrange(year, month)[1]
             if 1 <= day <= max_day:
                 return f"{'~' if approx else ''}{year:04d}-{month:02d}-{day:02d}"
+        return ""
 
     # Plain 4-digit year fallback
     m_year = re.search(r"\b(\d{4})\b", raw)
@@ -149,6 +165,14 @@ def _format_gedcom_name(full_name: str) -> str:
 
 def _clean_gedcom_name(raw_name: str) -> str:
     return " ".join(raw_name.replace("/", " ").split()).strip()
+
+
+def _escape_gedcom_text(text: str) -> str:
+    return text.replace("@", "@@")
+
+
+def _unescape_gedcom_text(text: str) -> str:
+    return text.replace("@@", "@")
 
 
 def _emit_multiline(lines: list[str], level: int, tag: str, text: str) -> None:
@@ -274,7 +298,7 @@ def export_gedcom_text(
             lines.append("1 DEAT Y")
 
         if p.notes.strip():
-            _emit_multiline(lines, 1, "NOTE", p.notes)
+            _emit_multiline(lines, 1, "NOTE", _escape_gedcom_text(p.notes))
 
         for fam_xref, rel_type in person_famc.get(p.id, []):
             lines.append(f"1 FAMC {fam_xref}")
@@ -292,7 +316,7 @@ def export_gedcom_text(
         for link in sources_by_person.get(p.id, []):
             lines.append(f"1 SOUR {source_xref[link.source_id]}")
             if link.citation_note.strip():
-                lines.append(f"2 PAGE {link.citation_note.strip()}")
+                _emit_multiline(lines, 2, "PAGE", link.citation_note.strip())
 
     for fam in families:
         lines.append(f"0 {fam['xref']} FAM")
@@ -327,7 +351,7 @@ def export_gedcom_text(
                 lines.append(f"2 DATE {_format_gedcom_date(fam['end_date'])}")
 
         if fam["notes"].strip():
-            _emit_multiline(lines, 1, "NOTE", fam["notes"])
+            _emit_multiline(lines, 1, "NOTE", _escape_gedcom_text(fam["notes"]))
 
         for child_id, rel_type in fam["children"]:
             if child_id in person_xref:
@@ -343,7 +367,7 @@ def export_gedcom_text(
             _emit_multiline(lines, 1, "PUBL", s.reference)
         lines.append(f"1 _TYPE {s.source_type}")
         if s.notes.strip():
-            _emit_multiline(lines, 1, "NOTE", s.notes)
+            _emit_multiline(lines, 1, "NOTE", _escape_gedcom_text(s.notes))
 
     lines.append("0 TRLR")
     return "\n".join(lines) + "\n"
@@ -362,42 +386,65 @@ def _decode_gedcom_bytes(raw_bytes: bytes) -> str:
             code="INVALID_GEDCOM",
             hint="Ellenőrizd, hogy nem sérült-e a fájl, vagy valóban .ged fájlt választottál-e ki.",
         )
-    for encoding in ("utf-8-sig", "utf-8", "cp1250", "latin-1"):
-        try:
-            return raw_bytes.decode(encoding)
-        except UnicodeDecodeError:
-            continue
-    raise PackageError(
-        "A GEDCOM fájl karakterkódolása nem értelmezhető.",
-        code="INVALID_GEDCOM_ENCODING",
-        hint="Mentsd el a GEDCOM fájlt UTF-8 kódolással, majd próbáld meg újra.",
-    )
+    try:
+        return raw_bytes.decode("utf-8-sig")
+    except UnicodeDecodeError as exc:
+        raise PackageError(
+            "A GEDCOM fájl karakterkódolása nem UTF-8.",
+            code="INVALID_GEDCOM_ENCODING",
+            hint="Mentsd el a GEDCOM fájlt UTF-8 kódolással, majd próbáld meg újra.",
+        ) from exc
 
 
 def _parse_gedcom_tree(text: str) -> list[_GedNode]:
     roots: list[_GedNode] = []
     stack: list[_GedNode] = []
+    trailer_seen = False
 
-    for raw_line in text.splitlines():
+    for line_number, raw_line in enumerate(text.splitlines(), start=1):
         if not raw_line.strip():
             continue
         match = _GED_LINE_RE.match(raw_line)
         if not match:
-            continue
+            raise PackageError(
+                f"A GEDCOM fájl hibás sort tartalmaz ({line_number}. sor).",
+                code="INVALID_GEDCOM",
+            )
+        if trailer_seen:
+            raise PackageError(
+                "A GEDCOM lezáró TRLR rekord után további adat található.",
+                code="INVALID_GEDCOM",
+            )
         level = int(match.group(1))
         xref = match.group(2)
         tag = match.group(3).upper()
         value = (match.group(4) or "").rstrip("\r\n")
 
-        if tag == "CONT" and stack:
-            stack[-1].value = f"{stack[-1].value}\n{value}".lstrip("\n") if stack[-1].value else value
-            continue
-        if tag == "CONC" and stack:
-            stack[-1].value = f"{stack[-1].value}{value}"
+        if level > 0 and stack and level > stack[-1].level + 1:
+            raise PackageError(
+                f"A GEDCOM rekord szintje hibás ({line_number}. sor).",
+                code="INVALID_GEDCOM",
+            )
+        if tag in ("CONT", "CONC"):
+            if not stack or level != stack[-1].level + 1:
+                raise PackageError(
+                    f"A GEDCOM CONT/CONC sorhoz nem tartozik szöveges mező ({line_number}. sor).",
+                    code="INVALID_GEDCOM",
+                )
+            if tag == "CONT":
+                stack[-1].value = (
+                    f"{stack[-1].value}\n{value}".lstrip("\n")
+                    if stack[-1].value
+                    else value
+                )
+            else:
+                stack[-1].value = f"{stack[-1].value}{value}"
             continue
 
         node = _GedNode(level=level, tag=tag, value=value, xref=xref)
         if level == 0:
+            if tag == "TRLR":
+                trailer_seen = True
             roots.append(node)
             stack = [node]
             continue
@@ -405,11 +452,86 @@ def _parse_gedcom_tree(text: str) -> list[_GedNode]:
         while stack and stack[-1].level >= level:
             stack.pop()
         if not stack:
-            roots.append(node)
-            stack = [node]
-        else:
-            stack[-1].children.append(node)
-            stack.append(node)
+            raise PackageError(
+                f"A GEDCOM rekordnak nincs szülőrekordja ({line_number}. sor).",
+                code="INVALID_GEDCOM",
+            )
+        stack[-1].children.append(node)
+        stack.append(node)
+
+    root_tags = [node.tag for node in roots]
+    if not root_tags or root_tags[0] != "HEAD" or root_tags[-1] != "TRLR":
+        raise PackageError(
+            "A GEDCOM fájlból hiányzik a kezdő HEAD vagy a lezáró TRLR rekord.",
+            code="INVALID_GEDCOM",
+        )
+    if root_tags.count("HEAD") != 1 or root_tags.count("TRLR") != 1:
+        raise PackageError(
+            "A GEDCOM fájl pontosan egy HEAD és egy TRLR rekordot tartalmazhat.",
+            code="INVALID_GEDCOM",
+        )
+
+    header = _child_map(roots[0])
+    for required_tag in ("SOUR", "GEDC", "CHAR"):
+        if len(header.get(required_tag, [])) != 1:
+            raise PackageError(
+                f"A GEDCOM HEAD rekordból hiányzik vagy ismétlődik a kötelező {required_tag} mező.",
+                code="INVALID_GEDCOM",
+            )
+    if not header["SOUR"][0].value.strip() or not header["CHAR"][0].value.strip():
+        raise PackageError(
+            "A GEDCOM HEAD rekord kötelező SOUR vagy CHAR mezője üres.",
+            code="INVALID_GEDCOM",
+        )
+    gedc = _child_map(header["GEDC"][0])
+    if len(gedc.get("VERS", [])) != 1 or len(gedc.get("FORM", [])) != 1:
+        raise PackageError(
+            "A GEDCOM HEAD/GEDC rekordból hiányzik a VERS vagy FORM mező.",
+            code="INVALID_GEDCOM",
+        )
+    if gedc["VERS"][0].value.strip() not in {"5.5", "5.5.1"}:
+        raise PackageError(
+            "A GEDCOM-verzió nem támogatott; csak az 5.5 és 5.5.1 formátum értelmezhető.",
+            code="UNSUPPORTED_GEDCOM_VERSION",
+        )
+    if gedc["FORM"][0].value.strip().upper() != "LINEAGE-LINKED":
+        raise PackageError(
+            "A GEDCOM fájl nem LINEAGE-LINKED formátumú.",
+            code="UNSUPPORTED_GEDCOM_FORMAT",
+        )
+    if header["CHAR"][0].value.strip().upper() != "UTF-8":
+        raise PackageError(
+            "A GEDCOM import jelenleg csak UTF-8 karakterkódolású fájlt tud biztonságosan feldolgozni.",
+            code="UNSUPPORTED_GEDCOM_ENCODING",
+        )
+
+    supported_roots = {"HEAD", "INDI", "FAM", "SOUR", "SUBM", "TRLR"}
+    for node in roots:
+        if node.tag not in supported_roots:
+            raise PackageError(
+                f"A GEDCOM {node.tag} felső szintű rekordját ez az import nem tudja biztonságosan feldolgozni.",
+                code="UNSUPPORTED_GEDCOM_RECORD",
+            )
+        if node.tag in {"INDI", "FAM", "SOUR", "SUBM"} and not node.xref:
+            raise PackageError(
+                f"A GEDCOM {node.tag} rekordból hiányzik a kötelező XREF azonosító.",
+                code="INVALID_GEDCOM",
+            )
+        if node.tag in {"HEAD", "TRLR"} and node.xref:
+            raise PackageError(
+                f"A GEDCOM {node.tag} rekord nem tartalmazhat XREF azonosítót.",
+                code="INVALID_GEDCOM",
+            )
+
+    xrefs: set[str] = set()
+    for node in roots:
+        if node.xref:
+            if node.xref in xrefs:
+                raise PackageError(
+                    f"A GEDCOM fájl duplikált XREF azonosítót tartalmaz: {node.xref}.",
+                    code="DUPLICATE_GEDCOM_XREF",
+                )
+            xrefs.add(node.xref)
 
     return roots
 
@@ -435,10 +557,192 @@ def _infer_source_type(title: str, raw_type: str = "") -> str:
     return "document"
 
 
+def _validate_record_references(roots: list[_GedNode]) -> None:
+    people = {node.xref: node for node in roots if node.tag == "INDI"}
+    families = {node.xref: node for node in roots if node.tag == "FAM"}
+    sources = {node.xref for node in roots if node.tag == "SOUR"}
+    submitters = {node.xref for node in roots if node.tag == "SUBM"}
+
+    stack = [(node, None, node.tag) for node in reversed(roots)]
+    unsupported_citations: list[tuple[str, str]] = []
+    while stack:
+        node, parent_tag, root_tag = stack.pop()
+        if (
+            node.tag == "NOTE"
+            and root_tag in {"INDI", "FAM", "SOUR"}
+            and _GEDCOM_POINTER_RE.fullmatch(node.value.strip())
+        ):
+            raise PackageError(
+                "A GEDCOM NOTE hivatkozásait ez az import nem tudja biztonságosan feldolgozni.",
+                code="UNSUPPORTED_GEDCOM_RECORD",
+            )
+        if node.tag == "OBJE":
+            raise PackageError(
+                "A GEDCOM médiaobjektumait ez az import nem tudja biztonságosan feldolgozni.",
+                code="UNSUPPORTED_GEDCOM_RECORD",
+            )
+        if node.tag == "SOUR" and parent_tag is not None and not (
+            root_tag == "HEAD" and parent_tag == "HEAD"
+        ):
+            source_ref = node.value.strip()
+            if _GEDCOM_POINTER_RE.fullmatch(source_ref) and source_ref not in sources:
+                raise PackageError(
+                    f"A GEDCOM rekord feloldhatatlan forráshivatkozást tartalmaz: {source_ref}.",
+                    code="UNRESOLVED_GEDCOM_REFERENCE",
+                )
+            if not (root_tag == "INDI" and parent_tag == "INDI"):
+                unsupported_citations.append((root_tag, parent_tag))
+        stack.extend((child, node.tag, root_tag) for child in reversed(node.children))
+    if unsupported_citations:
+        root_tag, parent_tag = unsupported_citations[0]
+        raise PackageError(
+            f"A GEDCOM {root_tag}/{parent_tag}/SOUR forráshivatkozásait ez az import nem tudja megőrizni.",
+            code="UNSUPPORTED_GEDCOM_RECORD",
+        )
+
+    def pointer(value: str, label: str) -> str:
+        clean = value.strip()
+        if not _GEDCOM_POINTER_RE.fullmatch(clean):
+            raise PackageError(
+                f"A GEDCOM {label} hivatkozás hibás formátumú: {value!r}.",
+                code="INVALID_GEDCOM_REFERENCE",
+            )
+        return clean
+
+    def single_values(node: _GedNode, tag: str) -> list[_GedNode]:
+        values = _child_map(node).get(tag, [])
+        if len(values) > 1:
+            raise PackageError(
+                f"A GEDCOM {node.tag} rekord ismétlődő {tag} mezőt tartalmaz.",
+                code="INVALID_GEDCOM",
+            )
+        return values
+
+    fam_members: dict[str, set[str]] = {}
+    fam_children: dict[str, set[str]] = {}
+    header_submitters = _child_map(roots[0]).get("SUBM", [])
+    if len(header_submitters) > 1:
+        raise PackageError("A GEDCOM HEAD rekord több SUBM hivatkozást tartalmaz.", code="INVALID_GEDCOM")
+    if header_submitters:
+        submitter_ref = pointer(header_submitters[0].value, "SUBM")
+        if submitter_ref not in submitters:
+            raise PackageError(
+                f"A GEDCOM HEAD rekord feloldhatatlan SUBM hivatkozást tartalmaz: {submitter_ref}.",
+                code="UNRESOLVED_GEDCOM_REFERENCE",
+            )
+
+    for family in families.values():
+        cmap = _child_map(family)
+        husbands = single_values(family, "HUSB")
+        wives = single_values(family, "WIFE")
+        for event_tag in ("MARR", "DIV"):
+            for event in single_values(family, event_tag):
+                dates = single_values(event, "DATE")
+                if dates and not _parse_gedcom_date(dates[0].value):
+                    raise PackageError(
+                        f"A GEDCOM {family.xref} rekord érvénytelen {event_tag}/DATE mezőt tartalmaz.",
+                        code="INVALID_GEDCOM_DATE",
+                    )
+        status_nodes = single_values(family, "_USTAT")
+        if status_nodes and status_nodes[0].value.strip().lower() not in ALLOWED_UNION_STATUSES:
+            raise PackageError(
+                f"A GEDCOM {family.xref} rekord ismeretlen union állapotot tartalmaz.",
+                code="INVALID_GEDCOM_FAMILY",
+            )
+        if not husbands and not wives:
+            raise PackageError(
+                f"A GEDCOM {family.xref} családi rekordja nem jelöl szülőt/partnert.",
+                code="INVALID_GEDCOM_FAMILY",
+            )
+        members: set[str] = set()
+        for role, records in (("HUSB", husbands), ("WIFE", wives)):
+            if not records:
+                continue
+            person_ref = pointer(records[0].value, role)
+            if person_ref not in people:
+                raise PackageError(
+                    f"A GEDCOM {family.xref} rekord feloldhatatlan {role} hivatkozást tartalmaz: {person_ref}.",
+                    code="UNRESOLVED_GEDCOM_REFERENCE",
+                )
+            members.add(person_ref)
+        if len(members) != int(bool(husbands)) + int(bool(wives)):
+            raise PackageError(
+                f"A GEDCOM {family.xref} családi rekord ugyanazt a személyt jelöli mindkét partnerként.",
+                code="INVALID_GEDCOM_FAMILY",
+            )
+        children: set[str] = set()
+        for child_node in cmap.get("CHIL", []):
+            child_ref = pointer(child_node.value, "CHIL")
+            if child_ref not in people:
+                raise PackageError(
+                    f"A GEDCOM {family.xref} rekord feloldhatatlan CHIL hivatkozást tartalmaz: {child_ref}.",
+                    code="UNRESOLVED_GEDCOM_REFERENCE",
+                )
+            if child_ref in children:
+                raise PackageError(
+                    f"A GEDCOM {family.xref} rekord ugyanazt a gyermeket többször sorolja fel.",
+                    code="INVALID_GEDCOM_FAMILY",
+                )
+            if child_ref in members:
+                raise PackageError(
+                    f"A GEDCOM {family.xref} rekord egy személyt egyszerre jelöl partnerként és gyermekként.",
+                    code="INVALID_GEDCOM_FAMILY",
+                )
+            custom_pedi = single_values(child_node, "_PEDI")
+            if custom_pedi:
+                _normalize_gedcom_relation(custom_pedi[0].value, "CHIL/_PEDI")
+            children.add(child_ref)
+        fam_members[str(family.xref)] = members
+        fam_children[str(family.xref)] = children
+
+    for person in people.values():
+        cmap = _child_map(person)
+        for tag in ("SEX", "BIRT", "DEAT"):
+            single_values(person, tag)
+        sex_nodes = cmap.get("SEX", [])
+        if sex_nodes and sex_nodes[0].value.strip().upper() not in {"M", "F", "X", "U"}:
+            raise PackageError(
+                f"A GEDCOM {person.xref} rekord ismeretlen SEX értéket tartalmaz.",
+                code="INVALID_GEDCOM_PERSON",
+            )
+        for event_tag in ("BIRT", "DEAT"):
+            for event in cmap.get(event_tag, []):
+                dates = single_values(event, "DATE")
+                if dates and not _parse_gedcom_date(dates[0].value):
+                    raise PackageError(
+                        f"A GEDCOM {person.xref} rekord érvénytelen {event_tag}/DATE mezőt tartalmaz.",
+                        code="INVALID_GEDCOM_DATE",
+                    )
+        for tag, memberships in (("FAMC", fam_children), ("FAMS", fam_members)):
+            seen: set[str] = set()
+            for membership in cmap.get(tag, []):
+                family_ref = pointer(membership.value, tag)
+                if family_ref not in families:
+                    raise PackageError(
+                        f"A GEDCOM {person.xref} rekord feloldhatatlan {tag} hivatkozást tartalmaz: {family_ref}.",
+                        code="UNRESOLVED_GEDCOM_REFERENCE",
+                    )
+                if family_ref in seen:
+                    raise PackageError(
+                        f"A GEDCOM {person.xref} rekord ismétlődő {tag} hivatkozást tartalmaz.",
+                        code="INVALID_GEDCOM_FAMILY",
+                    )
+                seen.add(family_ref)
+                if str(person.xref) not in memberships[family_ref]:
+                    raise PackageError(
+                        f"A GEDCOM {person.xref} és {family_ref} családi hivatkozásai ellentmondásosak.",
+                        code="INVALID_GEDCOM_FAMILY",
+                    )
+                if tag == "FAMC":
+                    pedi_nodes = single_values(membership, "PEDI")
+                    if pedi_nodes:
+                        _normalize_gedcom_relation(pedi_nodes[0].value, "FAMC/PEDI")
+
 def parse_gedcom_bytes(raw_bytes: bytes, *, override_tree_name: str | None = None) -> ParsedGedcomData:
     """Parse GEDCOM 5.5.1 bytes into normalized persons, unions, parent-child links, and sources."""
     text = _decode_gedcom_bytes(raw_bytes)
     roots = _parse_gedcom_tree(text)
+    _validate_record_references(roots)
     if not roots or not any(r.tag in ("HEAD", "INDI", "FAM", "SOUR") for r in roots):
         raise PackageError(
             "A kiválasztott fájl nem tartalmaz érvényes GEDCOM szerkezetet.",
@@ -457,7 +761,10 @@ def parse_gedcom_bytes(raw_bytes: bytes, *, override_tree_name: str | None = Non
             cmap = _child_map(node)
             tree_tag = cmap.get("_TREE") or cmap.get("NOTE")
             if tree_tag and tree_tag[0].value.strip():
-                tree_name = tree_tag[0].value.strip()[:120]
+                tree_name_value = tree_tag[0].value.strip()
+                if tree_tag[0].tag == "NOTE":
+                    tree_name_value = _unescape_gedcom_text(tree_name_value)
+                tree_name = tree_name_value[:120]
 
         elif node.tag == "SOUR" and node.xref:
             cmap = _child_map(node)
@@ -468,7 +775,11 @@ def parse_gedcom_bytes(raw_bytes: bytes, *, override_tree_name: str | None = Non
             ref_node = (cmap.get("PUBL") or cmap.get("AUTH") or cmap.get("REPO") or [None])[0]
             ref_val = ref_node.value.strip() if ref_node else ""
             raw_type = cmap["_TYPE"][0].value if "_TYPE" in cmap else ""
-            note_val = "\n".join(n.value for n in cmap.get("NOTE", []) if n.value.strip())
+            note_val = "\n".join(
+                _unescape_gedcom_text(n.value)
+                for n in cmap.get("NOTE", [])
+                if n.value.strip()
+            )
             sid = f"ged_src_{len(sources) + 1}"
             source_xref_to_id[node.xref] = sid
             sources.append(
@@ -528,7 +839,11 @@ def parse_gedcom_bytes(raw_bytes: bytes, *, override_tree_name: str | None = Non
             if "DATE" in d_sub:
                 death_date = _parse_gedcom_date(d_sub["DATE"][0].value)
 
-        notes = "\n".join(n.value for n in cmap.get("NOTE", []) if n.value.strip())[:5000]
+        notes = "\n".join(
+            _unescape_gedcom_text(n.value)
+            for n in cmap.get("NOTE", [])
+            if n.value.strip()
+        )[:5000]
         pid = f"ged_ind_{len(persons) + 1}"
         if node.xref:
             indi_xref_to_id[node.xref] = pid
@@ -550,12 +865,9 @@ def parse_gedcom_bytes(raw_bytes: bytes, *, override_tree_name: str | None = Non
             fam_xref = famc_node.value.strip()
             f_sub = _child_map(famc_node)
             if fam_xref and "PEDI" in f_sub:
-                pedi_raw = f_sub["PEDI"][0].value.strip().lower()
-                mapped_pedi = {
-                    "birth": "biological",
-                    "adopted": "adoptive",
-                    "foster": "foster",
-                }.get(pedi_raw, pedi_raw if pedi_raw in ALLOWED_RELATION_TYPES else "biological")
+                mapped_pedi = _normalize_gedcom_relation(
+                    f_sub["PEDI"][0].value, "FAMC/PEDI"
+                )
                 indi_famc_pedi[(fam_xref, pid)] = mapped_pedi
 
         for s_node in cmap.get("SOUR", []):
@@ -564,7 +876,7 @@ def parse_gedcom_bytes(raw_bytes: bytes, *, override_tree_name: str | None = Non
             cit_node = (s_sub.get("PAGE") or s_sub.get("TEXT") or [None])[0]
             citation_note = cit_node.value.strip()[:500] if cit_node else ""
             sid: str | None = None
-            if s_val.startswith("@") and s_val.endswith("@") and s_val in source_xref_to_id:
+            if _GEDCOM_POINTER_RE.fullmatch(s_val) and s_val in source_xref_to_id:
                 sid = source_xref_to_id[s_val]
             elif s_val:
                 key = ("document", s_val[:200])
@@ -608,6 +920,12 @@ def parse_gedcom_bytes(raw_bytes: bytes, *, override_tree_name: str | None = Non
         if node.tag != "FAM":
             continue
         cmap = _child_map(node)
+        for tag in ("MARR", "DIV", "_USTAT"):
+            if len(cmap.get(tag, [])) > 1:
+                raise PackageError(
+                    f"A GEDCOM {node.xref} rekord ismétlődő {tag} mezőt tartalmaz.",
+                    code="INVALID_GEDCOM_FAMILY",
+                )
         husb_xref = cmap["HUSB"][0].value.strip() if "HUSB" in cmap else ""
         wife_xref = cmap["WIFE"][0].value.strip() if "WIFE" in cmap else ""
         p1_id = indi_xref_to_id.get(husb_xref)
@@ -639,7 +957,11 @@ def parse_gedcom_bytes(raw_bytes: bytes, *, override_tree_name: str | None = Non
         else:
             status = "partner" if p2_id else "unknown"
 
-        notes = "\n".join(n.value for n in cmap.get("NOTE", []) if n.value.strip())[:2000]
+        notes = "\n".join(
+            _unescape_gedcom_text(n.value)
+            for n in cmap.get("NOTE", [])
+            if n.value.strip()
+        )[:2000]
 
         has_union_event = "MARR" in cmap or "DIV" in cmap or bool(raw_ustat) or bool(notes)
         union_id: str | None = None
@@ -664,9 +986,11 @@ def parse_gedcom_bytes(raw_bytes: bytes, *, override_tree_name: str | None = Non
             if not child_id:
                 continue
             c_sub = _child_map(chil_node)
-            pedi_custom = c_sub["_PEDI"][0].value.strip().lower() if "_PEDI" in c_sub else ""
-            if pedi_custom in ALLOWED_RELATION_TYPES:
-                rel_type = pedi_custom
+            pedi_nodes = c_sub.get("_PEDI", [])
+            if pedi_nodes:
+                rel_type = _normalize_gedcom_relation(
+                    pedi_nodes[0].value, "CHIL/_PEDI"
+                )
             else:
                 rel_type = indi_famc_pedi.get((fam_xref, child_id), "biological")
 

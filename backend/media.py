@@ -5,11 +5,15 @@ from __future__ import annotations
 import io
 import logging
 import os
+import stat
 import tempfile
 import uuid
+from dataclasses import dataclass
 from pathlib import Path
+from typing import BinaryIO
 
 from .models import ValidationError
+from .workspace import workspace_operation
 
 logger = logging.getLogger(__name__)
 
@@ -34,6 +38,72 @@ CONTENT_TYPES = {
     ".jpeg": "image/jpeg",
     ".png": "image/png",
 }
+
+
+@dataclass
+class MediaSnapshot:
+    stream: BinaryIO
+    size: int
+    mtime: float
+    mtime_ns: int
+    suffix: str
+
+    def close(self) -> None:
+        self.stream.close()
+
+
+def snapshot_media_file(workspace_dir: Path, relative_path: str) -> MediaSnapshot | None:
+    """Copy one media generation to a bounded-memory temporary stream under the workspace lock."""
+    root = Path(workspace_dir).resolve()
+    with workspace_operation(root):
+        target = resolve_media_path(root, relative_path)
+        try:
+            source = target.open("rb")
+        except FileNotFoundError:
+            return None
+
+        with source:
+            before = os.fstat(source.fileno())
+            if not stat.S_ISREG(before.st_mode):
+                raise OSError(f"Media target is not a regular file: {target}")
+
+            snapshot = tempfile.TemporaryFile(mode="w+b")
+            try:
+                while chunk := source.read(64 * 1024):
+                    snapshot.write(chunk)
+                after = os.fstat(source.fileno())
+                original_version = (
+                    before.st_dev,
+                    before.st_ino,
+                    before.st_size,
+                    before.st_mtime_ns,
+                    before.st_ctime_ns,
+                )
+                final_version = (
+                    after.st_dev,
+                    after.st_ino,
+                    after.st_size,
+                    after.st_mtime_ns,
+                    after.st_ctime_ns,
+                )
+                size = snapshot.tell()
+                if original_version != final_version or size != before.st_size:
+                    raise OSError(f"Media target changed while being snapshotted: {target}")
+                snapshot.flush()
+                snapshot.seek(0)
+                return MediaSnapshot(
+                    snapshot,
+                    size,
+                    before.st_mtime,
+                    before.st_mtime_ns,
+                    target.suffix.lower(),
+                )
+            except BaseException as exc:
+                try:
+                    snapshot.close()
+                except BaseException as cleanup_error:
+                    exc.add_note(f"Media snapshot cleanup also failed: {cleanup_error!r}")
+                raise
 
 
 def detect_image_extension(raw_bytes: bytes) -> str | None:
