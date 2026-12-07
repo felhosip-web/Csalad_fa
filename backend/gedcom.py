@@ -567,6 +567,15 @@ def _validate_record_references(roots: list[_GedNode]) -> None:
     unsupported_citations: list[tuple[str, str]] = []
     while stack:
         node, parent_tag, root_tag = stack.pop()
+        if (
+            node.tag == "NOTE"
+            and root_tag in {"INDI", "FAM", "SOUR"}
+            and _GEDCOM_POINTER_RE.fullmatch(node.value.strip())
+        ):
+            raise PackageError(
+                "A GEDCOM NOTE hivatkozásait ez az import nem tudja biztonságosan feldolgozni.",
+                code="UNSUPPORTED_GEDCOM_RECORD",
+            )
         if node.tag == "OBJE":
             raise PackageError(
                 "A GEDCOM médiaobjektumait ez az import nem tudja biztonságosan feldolgozni.",

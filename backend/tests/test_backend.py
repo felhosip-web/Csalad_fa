@@ -1083,10 +1083,10 @@ class SchemaAndServiceTests(unittest.TestCase):
             + "1 _TREE Családfa\n"
             + "0 @S1@ SOUR\n1 TITL Anyakönyvi kivonat\n"
             + "0 @I1@ INDI\n1 NAME /Szülő/ Éva\n"
-            + "0 @I2@ INDI\n1 NAME /Örökbefogadott/ Béla\n1 FAMC @F1@\n"
+            + "0 @I2@ INDI\n1 NAME /Örökbefogadott/ Béla\n1 NOTE roundtrip-child:adopted\n1 FAMC @F1@\n"
             + "1 SOUR Contact @\n2 PAGE Szóbeli közlés\n1 SOUR @S1@\n2 PAGE 12. oldal\n"
-            + "0 @I3@ INDI\n1 NAME /Vér szerinti/ Katalin\n1 FAMC @F1@\n"
-            + "0 @I4@ INDI\n1 NAME /Nevelt/ László\n1 FAMC @F1@\n"
+            + "0 @I3@ INDI\n1 NAME /Vér szerinti/ Katalin\n1 NOTE roundtrip-child:birth\n1 FAMC @F1@\n"
+            + "0 @I4@ INDI\n1 NAME /Nevelt/ László\n1 NOTE roundtrip-child:foster\n1 FAMC @F1@\n"
             + "0 @F1@ FAM\n1 HUSB @I1@\n"
             + "1 CHIL @I2@\n2 _PEDI adopted\n"
             + "1 CHIL @I3@\n2 _PEDI birth\n"
@@ -1103,6 +1103,13 @@ class SchemaAndServiceTests(unittest.TestCase):
         self.assertEqual(relations["Örökbefogadott Béla"], {"adoptive"})
         self.assertEqual(relations["Vér szerinti Katalin"], {"biological"})
         self.assertEqual(relations["Nevelt László"], {"foster"})
+        child_relations = {
+            person["notes"]: tuple(
+                sorted(link["relation_type"] for link in family.get_person_bundle(person["id"])["parents"])
+            )
+            for person in family.get_tree_snapshot()["persons"]
+            if person["notes"].startswith("roundtrip-child:")
+        }
         bundle = next(
             family.get_person_bundle(person["id"])
             for person in family.get_tree_snapshot()["persons"]
@@ -1114,20 +1121,28 @@ class SchemaAndServiceTests(unittest.TestCase):
         roundtrip = FamilyTreeService(Path(self.tmp.name) / "aliases-again")
         roundtrip.import_gedcom(family.export_gedcom().encode("utf-8"))
         roundtrip_relations = {
-            person["full_name"]: tuple(
+            person["notes"]: tuple(
                 sorted(
                     link["relation_type"]
                     for link in roundtrip.get_person_bundle(person["id"])["parents"]
                 )
             )
             for person in roundtrip.get_tree_snapshot()["persons"]
-            if person["full_name"] != "Szülő Éva"
+            if person["notes"].startswith("roundtrip-child:")
         }
         expected_relations = {
-            name: tuple(sorted(relation_types))
-            for name, relation_types in relations.items()
+            "roundtrip-child:adopted": ("adoptive",),
+            "roundtrip-child:birth": ("biological",),
+            "roundtrip-child:foster": ("foster",),
         }
+        self.assertEqual(child_relations, expected_relations)
         self.assertEqual(roundtrip_relations, expected_relations)
+        swapped_relations = dict(roundtrip_relations)
+        swapped_relations["roundtrip-child:adopted"], swapped_relations["roundtrip-child:birth"] = (
+            swapped_relations["roundtrip-child:birth"],
+            swapped_relations["roundtrip-child:adopted"],
+        )
+        self.assertNotEqual(swapped_relations, expected_relations)
 
     def test_gedcom_literal_note_text_and_multiline_citations_roundtrip(self) -> None:
         tree = FamilyTreeService(Path(self.tmp.name) / "literal-note")
@@ -1332,6 +1347,43 @@ class WorkspaceAtomicityTests(unittest.TestCase):
             media_files,
             snapshot["undo"],
         )
+
+    def test_gedcom_note_pointers_are_rejected_but_escaped_literals_are_importable(self) -> None:
+        original_state = self._workspace_state()
+        invalid_notes = {
+            "person": "0 @I1@ INDI\n1 NAME /Személy/ Teszt\n1 NOTE @N1@\n",
+            "family": (
+                "0 @I1@ INDI\n1 NAME /Személy/ Teszt\n"
+                "0 @F1@ FAM\n1 NOTE @N1@\n"
+            ),
+            "source": (
+                "0 @S1@ SOUR\n1 TITL Forrás\n1 NOTE @N1@\n"
+                "0 @I1@ INDI\n1 NAME /Személy/ Teszt\n"
+            ),
+        }
+        for label, records in invalid_notes.items():
+            with self.subTest(record=label):
+                with self.assertRaises(PackageError) as ctx:
+                    self.service.import_gedcom(
+                        f"{GEDCOM_HEADER}{records}0 TRLR\n".encode("utf-8")
+                    )
+                self.assertEqual(ctx.exception.code, "UNSUPPORTED_GEDCOM_RECORD")
+                self.assertEqual(self._workspace_state(), original_state)
+
+        tree_name = parse_gedcom_bytes(
+            (
+                f"{GEDCOM_HEADER}1 NOTE @Family@\n"
+                "0 @I1@ INDI\n1 NAME /Személy/ Teszt\n0 TRLR\n"
+            ).encode("utf-8")
+        ).tree_name
+        self.assertEqual(tree_name, "@Family@")
+        literal_note = parse_gedcom_bytes(
+            (
+                f"{GEDCOM_HEADER}"
+                "0 @I1@ INDI\n1 NAME /Személy/ Teszt\n1 NOTE @@Archive@@\n0 TRLR\n"
+            ).encode("utf-8")
+        )
+        self.assertEqual(literal_note.persons[0]["notes"], "@Archive@")
 
     def _valid_gedcom(self) -> bytes:
         return (
