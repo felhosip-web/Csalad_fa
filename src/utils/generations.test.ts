@@ -60,6 +60,29 @@ test('keeps G0 and an attached branch stable when another branch forms a cycle',
   assert.deepEqual(result.leaf, { level: -1, conflict: false });
 });
 
+test('marks every person on an unequal-length alternate-path cycle', () => {
+  const result = computeRelativeGenerations(
+    ['root', 'a', 'b', 'x', 'c', 'leaf'].map(person),
+    [
+      relation('root', 'a'),
+      relation('a', 'b'),
+      relation('b', 'x'),
+      relation('root', 'c'),
+      relation('c', 'x'),
+      relation('root', 'leaf'),
+    ],
+    [],
+    'root',
+  );
+
+  for (const id of ['a', 'b', 'c', 'x']) {
+    assert.equal(result[id].conflict, true, id);
+    assert.equal(result[id].level, null, id);
+  }
+  assert.deepEqual(result.root, { level: 0, conflict: false });
+  assert.deepEqual(result.leaf, { level: -1, conflict: false });
+});
+
 test('handles prototype-like person IDs without inherited object-key collisions', () => {
   const result = computeRelativeGenerations(
     ['root', 'constructor', '__proto__'].map(person),
