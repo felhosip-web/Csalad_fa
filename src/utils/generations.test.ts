@@ -80,5 +80,9 @@ test('accepts year and month precision but does not guess approximate or invalid
   assert.equal(classifyBirthGeneration('~1872-05-14'), null);
   assert.equal(classifyBirthGeneration(''), null);
   assert.equal(classifyBirthGeneration('not-a-date'), null);
+  assert.equal(classifyBirthGeneration('1872-13'), null);
+  assert.equal(classifyBirthGeneration('1872-02-30'), null);
+  assert.equal(classifyBirthGeneration('1900-02-29'), null);
+  assert.equal(classifyBirthGeneration('2000-02-29')?.id, 'z');
   assert.equal(classifyBirthGeneration('0000'), null);
 });
