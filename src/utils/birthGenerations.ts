@@ -32,11 +32,22 @@ export function classifyBirthGeneration(birthDate: string): BirthGeneration | nu
   const raw = (birthDate || '').trim();
   if (!raw || raw.startsWith('~')) return null;
 
-  const match = raw.match(/^(\\d{4})(?:-\\d{2}(?:-\\d{2})?)?$/);
+  const match = raw.match(/^(\\d{4})(?:-(\\d{2})(?:-(\\d{2}))?)?$/);
   if (!match) return null;
 
   const year = Number(match[1]);
   if (!Number.isInteger(year) || year < 1 || year > 9999) return null;
+
+  if (match[2]) {
+    const month = Number(match[2]);
+    if (month < 1 || month > 12) return null;
+    if (match[3]) {
+      const day = Number(match[3]);
+      const leapYear = year % 4 === 0 && (year % 100 !== 0 || year % 400 === 0);
+      const daysInMonth = [31, leapYear ? 29 : 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31][month - 1];
+      if (day < 1 || day > daysInMonth) return null;
+    }
+  }
 
   const generation = GENERATIONS.find((item) => year >= item.start && year <= item.end);
   if (!generation) return null;
