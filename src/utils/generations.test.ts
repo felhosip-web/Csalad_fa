@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { computeRelativeGenerations, formatGeneration } from './generations';
+import { computeGenerationBandSegments, computeRelativeGenerations, formatGeneration } from './generations';
 import { classifyBirthGeneration } from './birthGenerations';
 
 const person = (id: string) => ({ id } as never);
@@ -81,6 +81,58 @@ test('marks every person on an unequal-length alternate-path cycle', () => {
   }
   assert.deepEqual(result.root, { level: 0, conflict: false });
   assert.deepEqual(result.leaf, { level: -1, conflict: false });
+});
+
+test('does not mark the LCA or its unrelated descendants when a lower branch forms a cycle', () => {
+  const result = computeRelativeGenerations(
+    ['root', 'a', 'b', 'c', 'd', 'leaf'].map(person),
+    [
+      relation('root', 'a'),
+      relation('a', 'b'),
+      relation('a', 'c'),
+      relation('b', 'c'),
+      relation('a', 'd'),
+      relation('b', 'leaf'),
+    ],
+    [],
+    'root',
+  );
+
+  assert.deepEqual(result.root, { level: 0, conflict: false });
+  assert.deepEqual(result.a, { level: -1, conflict: false });
+  assert.equal(result.b.conflict, true);
+  assert.equal(result.c.conflict, true);
+  assert.equal(result.leaf.conflict, true);
+  assert.deepEqual(result.d, { level: -2, conflict: false });
+});
+
+test('builds generation bands from relative levels and splits mixed visual rows', () => {
+  const nodes = [
+    { person: { id: 'g0' }, x: 100, y: 100 },
+    { person: { id: 'spouse' }, x: 350, y: 100 },
+    { person: { id: 'ancestor' }, x: 600, y: 100 },
+    { person: { id: 'child' }, x: 900, y: 100 },
+    { person: { id: 'grandchild' }, x: 100, y: 312 },
+  ];
+  const relative = {
+    g0: { level: 0, conflict: false },
+    spouse: { level: 0, conflict: false },
+    ancestor: { level: 1, conflict: false },
+    child: { level: -1, conflict: false },
+    grandchild: { level: -2, conflict: false },
+  };
+
+  const bands = computeGenerationBandSegments(nodes, relative, 228, 112);
+  assert.equal(bands.length, 4);
+  assert.deepEqual(
+    bands.map((band) => ({ label: band.label, left: band.left, width: band.width, top: band.top })),
+    [
+      { label: 'G0', left: 86, width: 506, top: 86 },
+      { label: 'G+1', left: 586, width: 256, top: 86 },
+      { label: 'G-1', left: 886, width: 256, top: 86 },
+      { label: 'G-2', left: 86, width: 256, top: 298 },
+    ],
+  );
 });
 
 test('handles prototype-like person IDs without inherited object-key collisions', () => {

@@ -141,8 +141,9 @@ export function computeRelativeGenerations(
     }
   }
 
-  // An inconsistent edge closes a non-zero-weight cycle. Every vertex on its
-  // spanning-tree path has two valid, differently weighted simple paths.
+  // An inconsistent edge closes a non-zero-weight cycle. Mark only the
+  // spanning-tree path below its LCA: the LCA itself still has its unique
+  // simple path from G0, and unrelated branches below it stay unambiguous.
   for (const [personId, edges] of adjacent) {
     const personLevel = levels.get(personId);
     if (personLevel === undefined) continue;
@@ -153,10 +154,6 @@ export function computeRelativeGenerations(
       const lca = lowestCommonAncestor(personId, edge.id);
       markPathToAncestor(personId, lca);
       markPathToAncestor(edge.id, lca);
-      if (lca !== referencePersonId && !conflicts.has(lca)) {
-        conflicts.add(lca);
-        skipParent.set(lca, findUnmarked(parents.get(lca)!));
-      }
     }
   }
 
@@ -183,4 +180,87 @@ export function computeRelativeGenerations(
 
 export function formatGeneration(level: number): string {
   return level > 0 ? `G+${level}` : level < 0 ? `G${level}` : 'G0';
+}
+
+
+export interface GenerationBandSegment {
+  id: string;
+  top: number;
+  height: number;
+  left: number;
+  width: number;
+  label: string;
+  kind: 'reference' | 'ancestor' | 'descendant' | 'conflict' | 'unknown';
+}
+
+/**
+ * Builds background segments from computed relative generations rather than
+ * the layout engine's independent row-generation numbers. Mixed visual rows
+ * are split into adjacent segments so one level never paints over another.
+ */
+export function computeGenerationBandSegments(
+  nodes: Array<{ person: { id: string }; x: number; y: number }>,
+  relativeGenerations: Record<string, RelativeGeneration>,
+  cardWidth: number,
+  cardHeight: number,
+  padding = 14,
+): GenerationBandSegment[] {
+  const rows = new Map<number, Array<{ id: string; x: number; kind: GenerationBandSegment['kind']; key: string; label: string }>>();
+
+  for (const node of nodes) {
+    const item = relativeGenerations[node.person.id];
+    let kind: GenerationBandSegment['kind'];
+    let key: string;
+    let label: string;
+
+    if (item?.conflict) {
+      kind = 'conflict';
+      key = 'conflict';
+      label = 'Eltérő útvonalak';
+    } else if (item?.level === null || item?.level === undefined) {
+      kind = 'unknown';
+      key = 'unknown';
+      label = 'Nem kapcsolódik G0-hoz';
+    } else {
+      kind = item.level === 0 ? 'reference' : item.level > 0 ? 'ancestor' : 'descendant';
+      key = `level:${item.level}`;
+      label = formatGeneration(item.level);
+    }
+
+    const row = rows.get(node.y) ?? [];
+    row.push({ id: node.person.id, x: node.x, kind, key, label });
+    rows.set(node.y, row);
+  }
+
+  const segments: GenerationBandSegment[] = [];
+  for (const [rowY, rowNodes] of rows) {
+    rowNodes.sort((a, b) => a.x - b.x);
+    let group: typeof rowNodes = [];
+
+    const flush = () => {
+      if (group.length === 0) return;
+      const first = group[0];
+      const last = group[group.length - 1];
+      const left = Math.max(0, first.x - padding);
+      const right = last.x + cardWidth + padding;
+      segments.push({
+        id: `${rowY}:${first.id}:${last.id}`,
+        top: rowY - padding,
+        height: cardHeight + padding * 2,
+        left,
+        width: right - left,
+        label: first.label,
+        kind: first.kind,
+      });
+      group = [];
+    };
+
+    for (const node of rowNodes) {
+      if (group.length > 0 && group[group.length - 1].key !== node.key) flush();
+      group.push(node);
+    }
+    flush();
+  }
+
+  return segments;
 }

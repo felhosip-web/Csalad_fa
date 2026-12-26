@@ -19,7 +19,7 @@ import {
 } from 'lucide-react';
 import type { ParentChild, Person, UndoState, UnionRecord } from '../types/family';
 import type { RelativeGeneration } from '../utils/generations';
-import { formatGeneration } from '../utils/generations';
+import { computeGenerationBandSegments, formatGeneration } from '../utils/generations';
 import { classifyBirthGeneration, type BirthGenerationTone } from '../utils/birthGenerations';
 import { GENDER_LABELS } from '../types/family';
 import { formatCardYears, getInitials } from '../utils/hungarian';
@@ -133,6 +133,11 @@ export function FamilyTreeCanvas({
   const layout = useMemo(
     () => computeFamilyTreeLayout(persons, unions, relations),
     [persons, unions, relations],
+  );
+
+  const generationBands = useMemo(
+    () => computeGenerationBandSegments(layout.nodes, relativeGenerations, CARD_WIDTH, CARD_HEIGHT),
+    [layout.nodes, relativeGenerations],
   );
 
   const activeFocusId = hoveredId ?? selectedId;
@@ -482,22 +487,28 @@ export function FamilyTreeCanvas({
           height: layout.height,
         }}
       >
-        {showGenerationBands && [...new Set(layout.nodes.map((node) => node.generation))].map((row) => {
-          const rowNodes = layout.nodes.filter((node) => node.generation === row);
-          const top = Math.min(...rowNodes.map((node) => node.y)) - 14;
-          const bottom = Math.max(...rowNodes.map((node) => node.y + CARD_HEIGHT)) + 14;
-          const levels = new Set(rowNodes.map((node) => {
-            const item = relativeGenerations[node.person.id];
-            return item?.conflict ? 'conflict' : item?.level === null || item?.level === undefined ? 'unknown' : String(item.level);
-          }));
-          const onlyLevel = levels.size === 1 ? [...levels][0] : 'mixed';
-          const numericLevel = Number(onlyLevel);
-          const hasNumericLevel = onlyLevel !== '' && Number.isInteger(numericLevel);
-          const bandClass = onlyLevel === '0' ? 'bg-slate-200/45 border-slate-300/50' :
-            hasNumericLevel && numericLevel > 0 ? 'bg-sky-100/45 border-sky-200/50' :
-            hasNumericLevel && numericLevel < 0 ? 'bg-emerald-100/40 border-emerald-200/50' : 'bg-slate-100/30 border-slate-200/40';
-          const bandLabel = hasNumericLevel ? formatGeneration(numericLevel) : onlyLevel === 'conflict' ? 'Eltérő útvonalak' : onlyLevel === 'unknown' ? 'Nem kapcsolódik G0-hoz' : 'Vegyes generációs szint';
-          return <div key={row} aria-hidden="true" className={`pointer-events-none absolute left-0 rounded-xl border ${bandClass}`} style={{ top, height: bottom - top, width: layout.width }}><span className="absolute left-2 top-1 rounded bg-white/80 px-1.5 py-0.5 text-[10px] font-medium text-slate-500">{bandLabel}</span></div>;
+        {showGenerationBands && generationBands.map((band) => {
+          const bandClass = band.kind === 'reference'
+            ? 'bg-slate-200/45 border-slate-300/50'
+            : band.kind === 'ancestor'
+              ? 'bg-sky-100/45 border-sky-200/50'
+              : band.kind === 'descendant'
+                ? 'bg-emerald-100/40 border-emerald-200/50'
+                : band.kind === 'conflict'
+                  ? 'bg-amber-100/35 border-amber-200/50'
+                  : 'bg-slate-100/30 border-slate-200/40';
+          return (
+            <div
+              key={band.id}
+              aria-hidden="true"
+              className={`pointer-events-none absolute rounded-xl border ${bandClass}`}
+              style={{ left: band.left, top: band.top, height: band.height, width: band.width }}
+            >
+              <span className="absolute left-2 top-1 rounded bg-white/80 px-1.5 py-0.5 text-[10px] font-medium text-slate-500">
+                {band.label}
+              </span>
+            </div>
+          );
         })}
 
         {/* Kapcsolati SVG réteg (gyűjtősínes vonalvezetés és kapcsolati középpontok) */}
