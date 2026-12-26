@@ -1,6 +1,7 @@
 import {
   useCallback,
   useEffect,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -46,6 +47,29 @@ interface FamilyTreeCanvasProps {
 
 const MIN_SCALE = 0.35;
 const MAX_SCALE = 1.75;
+const VIEWPORT_OVERSCAN = 240;
+
+interface ViewportBounds {
+  left: number;
+  top: number;
+  right: number;
+  bottom: number;
+}
+
+function overlapsViewport(
+  left: number,
+  top: number,
+  right: number,
+  bottom: number,
+  bounds: ViewportBounds,
+): boolean {
+  return (
+    right >= bounds.left &&
+    left <= bounds.right &&
+    bottom >= bounds.top &&
+    top <= bounds.bottom
+  );
+}
 
 function genderAvatarClasses(gender: Person['gender']): string {
   if (gender === 'female') {
@@ -99,6 +123,7 @@ export function FamilyTreeCanvas({
 }: FamilyTreeCanvasProps) {
   const viewportRef = useRef<HTMLDivElement | null>(null);
   const [transform, setTransform] = useState({ x: 40, y: 40, scale: 1 });
+  const [viewportSize, setViewportSize] = useState({ width: 0, height: 0 });
   const [isDragging, setIsDragging] = useState(false);
   const dragOriginRef = useRef<{
     startX: number;
@@ -137,6 +162,87 @@ export function FamilyTreeCanvas({
       };
     },
     [activeFocusId, layout, pedigreeCollapse],
+  );
+
+  useLayoutEffect(() => {
+    const element = viewportRef.current;
+    if (!element) return;
+
+    const updateSize = () => {
+      setViewportSize({ width: element.clientWidth, height: element.clientHeight });
+    };
+    updateSize();
+    const observer = new ResizeObserver(updateSize);
+    observer.observe(element);
+    return () => observer.disconnect();
+  }, []);
+
+  const viewportBounds = useMemo<ViewportBounds | null>(() => {
+    if (viewportSize.width <= 0 || viewportSize.height <= 0) return null;
+    const overscan = VIEWPORT_OVERSCAN / transform.scale;
+    return {
+      left: -transform.x / transform.scale - overscan,
+      top: -transform.y / transform.scale - overscan,
+      right: (viewportSize.width - transform.x) / transform.scale + overscan,
+      bottom: (viewportSize.height - transform.y) / transform.scale + overscan,
+    };
+  }, [transform, viewportSize]);
+
+  const visibleNodes = useMemo(
+    () =>
+      viewportBounds
+        ? layout.nodes.filter((node) =>
+            overlapsViewport(
+              node.x,
+              node.y,
+              node.x + CARD_WIDTH,
+              node.y + CARD_HEIGHT + (node.person.id === selectedId ? 52 : 0),
+              viewportBounds,
+            ),
+          )
+        : [],
+    [layout.nodes, selectedId, viewportBounds],
+  );
+
+  const visibleBuses = useMemo(
+    () =>
+      viewportBounds
+        ? layout.buses.filter((bus) => {
+            const bottom = bus.children.reduce(
+              (maxY, edge) => Math.max(maxY, edge.arrowY),
+              bus.busY,
+            );
+            return overlapsViewport(
+              bus.minX,
+              Math.min(bus.anchorY, bus.busY),
+              bus.maxX,
+              bottom,
+              viewportBounds,
+            );
+          })
+        : [],
+    [layout.buses, viewportBounds],
+  );
+
+  const visibleUnions = useMemo(
+    () =>
+      viewportBounds
+        ? layout.unions.filter((union) => {
+            if (!union.p2 || !union.svgPath) return false;
+            const x1 = union.p1.x + CARD_WIDTH / 2;
+            const x2 = union.p2.x + CARD_WIDTH / 2;
+            const y1 = union.p1.y + CARD_HEIGHT;
+            const y2 = union.p2.y + CARD_HEIGHT;
+            return overlapsViewport(
+              Math.min(x1, x2),
+              Math.min(y1, y2, union.anchorY) - 24,
+              Math.max(x1, x2),
+              Math.max(y1, y2, union.anchorY) + 24,
+              viewportBounds,
+            );
+          })
+        : [],
+    [layout.unions, viewportBounds],
   );
 
   const fitToView = useCallback(() => {
@@ -296,6 +402,28 @@ export function FamilyTreeCanvas({
   }, [persons, searchQuery]);
 
   const personById = useMemo(() => new Map(persons.map((p) => [p.id, p])), [persons]);
+
+  const unionsByPerson = useMemo(() => {
+    const byPerson = new Map<string, Array<UnionRecord & { partnerName: string | null }>>();
+    for (const union of unions) {
+      const partner1 = personById.get(union.partner1_id);
+      if (partner1) {
+        const partner = union.partner2_id ? personById.get(union.partner2_id) : undefined;
+        const items = byPerson.get(partner1.id) ?? [];
+        items.push({ ...union, partnerName: partner?.full_name ?? null });
+        byPerson.set(partner1.id, items);
+      }
+
+      const partner2 = union.partner2_id ? personById.get(union.partner2_id) : undefined;
+      if (partner2) {
+        const partner = personById.get(union.partner1_id);
+        const items = byPerson.get(partner2.id) ?? [];
+        items.push({ ...union, partnerName: partner?.full_name ?? null });
+        byPerson.set(partner2.id, items);
+      }
+    }
+    return byPerson;
+  }, [personById, unions]);
 
   if (persons.length === 0) {
     return (
@@ -486,7 +614,7 @@ export function FamilyTreeCanvas({
           className="pointer-events-none absolute inset-0 overflow-visible"
         >
           {/* 1. Leszármazási gyűjtősínek (gerinc + vízszintes gyűjtősín + gyermek ágak és nyilak) */}
-          {[...layout.buses]
+          {[...visibleBuses]
             .sort(
               (a, b) =>
                 Number(Boolean(!focusSet || focusSet.busIds.has(a.id))) -
@@ -494,6 +622,15 @@ export function FamilyTreeCanvas({
             )
             .map((bus) => {
             const isStemHighlighted = !focusSet || focusSet.busIds.has(bus.id);
+            const isStemVisible =
+              !viewportBounds ||
+              overlapsViewport(
+                bus.anchorX,
+                Math.min(bus.anchorY, bus.busY),
+                bus.anchorX,
+                Math.max(bus.anchorY, bus.busY),
+                viewportBounds,
+              );
             const stemColor =
               focusSet && isStemHighlighted
                 ? '#0f766e'
@@ -505,7 +642,7 @@ export function FamilyTreeCanvas({
             return (
               <g key={bus.id}>
                 {/* Kapcsolati középpont jelölő egyedülálló szülői ágnál (ha nincs párkapcsolati kör) */}
-                {!bus.unionId && (
+                {!bus.unionId && isStemVisible && (
                   <circle
                     cx={bus.anchorX}
                     cy={bus.anchorY}
@@ -522,28 +659,38 @@ export function FamilyTreeCanvas({
                 )}
 
                 {/* Közös függőleges leszármazási gerinc a középponttól a gyűjtősínig */}
-                <path
-                  d={bus.stemPath}
-                  fill="none"
-                  stroke={stemColor}
-                  strokeWidth={focusSet && isStemHighlighted ? 2.2 : 1.75}
-                  strokeOpacity={stemOpacity}
-                  strokeDasharray={bus.stemIsBiological ? undefined : '6 4'}
-                  strokeLinecap="round"
-                  className="transition-opacity duration-150"
-                />
-                <path
-                  d={bus.stemPath}
-                  fill="none"
-                  stroke="transparent"
-                  strokeWidth={14}
-                  style={{ pointerEvents: 'stroke' }}
-                >
-                  <title>{bus.stemTooltip}</title>
-                </path>
+                {isStemVisible && (
+                  <>
+                    <path
+                      d={bus.stemPath}
+                      fill="none"
+                      stroke={stemColor}
+                      strokeWidth={focusSet && isStemHighlighted ? 2.2 : 1.75}
+                      strokeOpacity={stemOpacity}
+                      strokeDasharray={bus.stemIsBiological ? undefined : '6 4'}
+                      strokeLinecap="round"
+                      className="transition-opacity duration-150"
+                    />
+                    <path
+                      d={bus.stemPath}
+                      fill="none"
+                      stroke="transparent"
+                      strokeWidth={14}
+                      style={{ pointerEvents: 'stroke' }}
+                    >
+                      <title>{bus.stemTooltip}</title>
+                    </path>
+                  </>
+                )}
 
                 {/* Vízszintes gyűjtősín szakaszai a gyermekek felé */}
-                {bus.segments.map((seg) => {
+                {bus.segments
+                  .filter(
+                    (seg) =>
+                      !viewportBounds ||
+                      overlapsViewport(seg.x1, seg.y, seg.x2, seg.y, viewportBounds),
+                  )
+                  .map((seg) => {
                   const isSegHighlighted =
                     !focusSet || seg.edgeIds.some((eid) => focusSet.edgeIds.has(eid));
                   const segColor =
@@ -579,7 +726,15 @@ export function FamilyTreeCanvas({
                 })}
 
                 {/* Elágazási csomópont a gerinc és a vízszintes gyűjtősín találkozásánál */}
-                {bus.segments.length > 0 && (
+                {bus.segments.length > 0 &&
+                  (!viewportBounds ||
+                    overlapsViewport(
+                      bus.anchorX,
+                      bus.busY,
+                      bus.anchorX,
+                      bus.busY,
+                      viewportBounds,
+                    )) && (
                   <circle
                     cx={bus.anchorX}
                     cy={bus.busY}
@@ -594,7 +749,19 @@ export function FamilyTreeCanvas({
                 )}
 
                 {/* Gyermekekhez leágazó függőleges vonalak és nyílhegyek */}
-                {bus.children.map((edge) => {
+                {bus.children
+                  .filter(
+                    (edge) =>
+                      !viewportBounds ||
+                      overlapsViewport(
+                        edge.arrowX,
+                        Math.min(bus.busY, edge.arrowY),
+                        edge.arrowX,
+                        Math.max(bus.busY, edge.arrowY),
+                        viewportBounds,
+                      ),
+                  )
+                  .map((edge) => {
                   const isHighlighted = !focusSet || focusSet.edgeIds.has(edge.id);
                   const edgeColor =
                     focusSet && isHighlighted
@@ -639,7 +806,7 @@ export function FamilyTreeCanvas({
           })}
 
           {/* 2. Házastársi / élettársi kapcsolatok és kapcsolati középpontok */}
-          {[...layout.unions]
+          {[...visibleUnions]
             .sort(
               (a, b) =>
                 Number(Boolean(!focusSet || focusSet.unionIds.has(a.union.id))) -
@@ -683,7 +850,7 @@ export function FamilyTreeCanvas({
         </svg>
 
         {/* Kapcsolati állapotfeliratok (pl. Elváltak, Házasok) */}
-        {layout.unions.map((lu) => {
+        {visibleUnions.map((lu) => {
           if (!lu.p2 || !lu.label) return null;
           const isHighlighted = !focusSet || focusSet.unionIds.has(lu.union.id);
           const isBroken = lu.status === 'divorced' || lu.status === 'separated';
@@ -710,7 +877,7 @@ export function FamilyTreeCanvas({
         })}
 
         {/* Személykártyák */}
-        {layout.nodes.map((node) => {
+        {visibleNodes.map((node) => {
           const { person } = node;
           const isSelected = person.id === selectedId;
           const isFocusedTarget = person.id === activeFocusId;
@@ -721,17 +888,7 @@ export function FamilyTreeCanvas({
           const pedigreePathLabel =
             pedigreePathCount >= 1000 ? '1000+ út' : `${pedigreePathCount} út`;
           const years = formatCardYears(person);
-          const personUnions = unions
-            .filter((u) => u.partner1_id === person.id || u.partner2_id === person.id)
-            .map((u) => {
-              const partnerId =
-                u.partner1_id === person.id ? u.partner2_id : u.partner1_id;
-              const partner = partnerId ? personById.get(partnerId) : undefined;
-              return {
-                ...u,
-                partnerName: partner ? partner.full_name : null,
-              };
-            });
+          const personUnions = unionsByPerson.get(person.id) ?? [];
 
           return (
             <div
