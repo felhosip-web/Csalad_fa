@@ -8,8 +8,11 @@ export interface RelativeGeneration {
 /**
  * Computes signed generation distance from a selected G0 person.
  * Parents are +1, children are -1; partners remain on the same level (0).
- * Every reachable path is considered (bounded by the number of people) so
- * pedigree collapse / inconsistent paths are surfaced instead of guessed.
+ *
+ * A breadth-first spanning tree assigns one stable level per reachable person.
+ * Non-tree edges are then checked for inconsistent alternate paths. Conflicts
+ * propagate only down the spanning tree, so a cycle cannot be walked repeatedly
+ * to manufacture new levels for otherwise separate branches.
  */
 export function computeRelativeGenerations(
   persons: Person[],
@@ -17,9 +20,14 @@ export function computeRelativeGenerations(
   unions: UnionRecord[],
   referencePersonId: string | null,
 ): Record<string, RelativeGeneration> {
-  const result: Record<string, RelativeGeneration> = {};
+  const result = Object.create(null) as Record<string, RelativeGeneration>;
   for (const person of persons) result[person.id] = { level: null, conflict: false };
-  if (!referencePersonId || !result[referencePersonId]) return result;
+  if (
+    !referencePersonId ||
+    !Object.prototype.hasOwnProperty.call(result, referencePersonId)
+  ) {
+    return result;
+  }
 
   const adjacent = new Map<string, Array<{ id: string; delta: number }>>();
   for (const person of persons) adjacent.set(person.id, []);
@@ -35,29 +43,56 @@ export function computeRelativeGenerations(
     adjacent.get(union.partner2_id)!.push({ id: union.partner1_id, delta: 0 });
   }
 
-  const levels = new Map<string, Set<number>>();
-  for (const person of persons) levels.set(person.id, new Set());
-  const queue: Array<{ id: string; level: number }> = [{ id: referencePersonId, level: 0 }];
-  const visited = new Set<string>();
-  const limit = Math.max(1, persons.length);
+  const levels = new Map<string, number>();
+  const treeChildren = new Map<string, string[]>();
+  for (const person of persons) treeChildren.set(person.id, []);
 
-  while (queue.length) {
-    const current = queue.shift()!;
-    const stateKey = current.id + ':' + current.level;
-    if (visited.has(stateKey) || Math.abs(current.level) > limit) continue;
-    visited.add(stateKey);
-    levels.get(current.id)!.add(current.level);
-    for (const edge of adjacent.get(current.id) ?? []) {
-      const next = current.level + edge.delta;
-      if (Math.abs(next) <= limit) queue.push({ id: edge.id, level: next });
+  // Assign exactly one level to each person; never revisit a node at another level.
+  const queue = [referencePersonId];
+  levels.set(referencePersonId, 0);
+  for (let cursor = 0; cursor < queue.length; cursor += 1) {
+    const currentId = queue[cursor];
+    const currentLevel = levels.get(currentId)!;
+    for (const edge of adjacent.get(currentId) ?? []) {
+      if (levels.has(edge.id)) continue;
+      levels.set(edge.id, currentLevel + edge.delta);
+      treeChildren.get(currentId)!.push(edge.id);
+      queue.push(edge.id);
+    }
+  }
+
+  // Any inconsistent non-tree edge closes a cycle with a different signed
+  // distance. G0 is always authoritative and is never marked as conflicted.
+  const conflicts = new Set<string>();
+  for (const [personId, edges] of adjacent) {
+    const personLevel = levels.get(personId);
+    if (personLevel === undefined) continue;
+    for (const edge of edges) {
+      const neighborLevel = levels.get(edge.id);
+      if (neighborLevel === undefined || personLevel + edge.delta === neighborLevel) continue;
+      if (personId !== referencePersonId) conflicts.add(personId);
+      if (edge.id !== referencePersonId) conflicts.add(edge.id);
+    }
+  }
+
+  // If a person has two valid levels, every branch attached below that person
+  // through the spanning tree inherits the same ambiguity. Other G0 branches
+  // remain untouched.
+  const conflictQueue = [...conflicts];
+  for (let cursor = 0; cursor < conflictQueue.length; cursor += 1) {
+    const currentId = conflictQueue[cursor];
+    for (const childId of treeChildren.get(currentId) ?? []) {
+      if (childId === referencePersonId || conflicts.has(childId)) continue;
+      conflicts.add(childId);
+      conflictQueue.push(childId);
     }
   }
 
   for (const person of persons) {
-    const found = levels.get(person.id)!;
-    result[person.id] = found.size === 1
-      ? { level: [...found][0], conflict: false }
-      : { level: null, conflict: found.size > 1 };
+    const level = levels.get(person.id);
+    result[person.id] = conflicts.has(person.id)
+      ? { level: null, conflict: true }
+      : { level: level ?? null, conflict: false };
   }
   return result;
 }
