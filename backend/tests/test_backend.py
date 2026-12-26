@@ -827,7 +827,8 @@ class SchemaAndServiceTests(unittest.TestCase):
 
         ged_text = self.service.export_gedcom()
         self.assertIn("0 HEAD", ged_text)
-        self.assertIn("1 CHAR UTF-8", ged_text)
+        self.assertIn("2 VERS 7.0.0", ged_text)
+        self.assertNotIn("1 CHAR", ged_text)
         self.assertIn("Kovács–Nagy családfa", ged_text)
         self.assertIn("Nagymama visszaemlékezése", ged_text)
         self.assertIn("2 PEDI adopted", ged_text)
@@ -883,6 +884,98 @@ class SchemaAndServiceTests(unittest.TestCase):
         undone = other_svc.undo_last_action()
         self.assertEqual(undone["tree"]["meta"]["person_count"], 1)
         self.assertEqual(undone["tree"]["persons"][0]["full_name"], "Meglévő Tag")
+
+    def test_gedcom7_roundtrip_preserves_extensions_dates_and_legacy_ansi_import(self) -> None:
+        gedcom7 = (
+            "\ufeff0 HEAD\n"
+            "1 SOUR InteropTest\n"
+            "1 GEDC\n"
+            "2 VERS 7.0.0\n"
+            "1 SCHMA\n"
+            "2 TAG _TREE https://example.test/tree-name\n"
+            "0 @I1@ INDI\n"
+            "1 NAME Jane /Doe/\n"
+            "2 GIVN Jane\n"
+            "2 SURN Doe\n"
+            "1 SEX F\n"
+            "1 FAMS @F1@\n"
+            "2 NOTE spouse family link\n"
+            "1 BIRT\n"
+            "2 DATE ABT 12 FEB 1900\n"
+            "2 PLAC Szeged, Hungary\n"
+            "1 NOTE @@starts with at-sign\n"
+            "2 CONT @@continued at-sign\n"
+            "1 _OCC Historian\n"
+            "0 @I2@ INDI\n"
+            "1 NAME John /Doe/\n"
+            "1 SEX M\n"
+            "0 @I3@ INDI\n"
+            "1 NAME Child /Doe/\n"
+            "1 FAMC @F1@\n"
+            "2 PEDI birth\n"
+            "2 NOTE parent family link\n"
+            "1 SOUR @S1@\n"
+            "2 PAGE Registry book 4\n"
+            "2 DATA Citation detail\n"
+            "0 @F1@ FAM\n"
+            "1 HUSB @I1@\n"
+            "1 WIFE @I2@\n"
+            "1 CHIL @I3@\n"
+            "1 MARR Y\n"
+            "2 DATE BET 1 JAN 1900 AND 31 DEC 1900\n"
+            "2 PLAC Budapest, Hungary\n"
+            "0 @S1@ SOUR\n"
+            "1 TITL Birth register\n"
+            "1 AUTH County archive\n"
+            "1 DATA\n"
+            "2 DATE 1901\n"
+            "0 @R1@ REPO\n"
+            "1 NAME Local archive\n"
+            "0 TRLR\n"
+        ).encode("utf-8")
+        svc = FamilyTreeService(Path(self.tmp.name) / "ws_ged7")
+        imported = svc.import_gedcom(gedcom7)
+
+        by_name = {person["full_name"]: person for person in imported["tree"]["persons"]}
+        self.assertIn("Jane Doe", by_name)
+        jane = svc.get_person_bundle(by_name["Jane Doe"]["id"])
+        self.assertEqual(jane["person"]["birth_date"], "~1900-02-12")
+        child = svc.get_person_bundle(by_name["Child Doe"]["id"])
+        self.assertEqual(len(child["sources"]), 1)
+
+        exported = svc.export_gedcom()
+        self.assertIn("2 DATE ABT 12 FEB 1900", exported)
+        self.assertIn("2 DATE BET 1 JAN 1900 AND 31 DEC 1900", exported)
+        self.assertIn("2 PLAC Szeged, Hungary", exported)
+        self.assertIn("1 _OCC Historian", exported)
+        self.assertIn("2 NOTE spouse family link", exported)
+        self.assertIn("2 NOTE parent family link", exported)
+        self.assertIn("1 NOTE @@starts with at-sign", exported)
+        self.assertIn("2 CONT @@continued at-sign", exported)
+        self.assertIn("0 @R1@ REPO", exported)
+        self.assertIn("1 AUTH County archive", exported)
+        self.assertIn("2 DATA Citation detail", exported)
+
+        legacy_ansi = (
+            "0 HEAD\n"
+            "1 CHAR ANSI\n"
+            "1 GEDC\n"
+            "2 VERS 5.5.1\n"
+            "0 @I1@ INDI\n"
+            "1 NAME /Kovács/ Béla\n"
+            "0 TRLR\n"
+        ).encode("cp1250")
+        ansi_service = FamilyTreeService(Path(self.tmp.name) / "ws_ansi")
+        ansi_result = ansi_service.import_gedcom(legacy_ansi)
+        self.assertEqual(ansi_result["tree"]["persons"][0]["full_name"], "Kovács Béla")
+
+        invalid_v7_encoding = (
+            "0 HEAD\n1 GEDC\n2 VERS 7.0.0\n"
+            "0 @I1@ INDI\n1 NAME /Kovács/ Béla\n0 TRLR\n"
+        ).encode("cp1250")
+        with self.assertRaises(PackageError) as encoding_ctx:
+            ansi_service.import_gedcom(invalid_v7_encoding)
+        self.assertEqual(encoding_ctx.exception.code, "INVALID_GEDCOM_ENCODING")
 
 
 class HTTPServerIntegrationTests(unittest.TestCase):

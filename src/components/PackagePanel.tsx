@@ -282,7 +282,7 @@ export function PackagePanel({ meta, onRefresh, onError }: PackagePanelProps) {
         <div className="space-y-3 rounded-xl border border-slate-200 bg-white p-5">
           <h2 className="text-sm font-semibold text-slate-900">Exportálás GEDCOM (.ged) formátumba</h2>
           <p className="text-xs leading-relaxed text-slate-600">
-            Szabványos UTF-8 szöveges <span className="font-mono">.ged</span> fájlt készít a személyekről, kapcsolatokról és forrásokról, amelyet más családfakutató programok is be tudnak olvasni.
+            GEDCOM 7.0 szabványú, UTF-8 kódolású <span className="font-mono">.ged</span> fájlt készít. A megőrizhető extra GEDCOM-adatok is bekerülnek az exportba.
           </p>
           <button
             type="button"
@@ -299,7 +299,7 @@ export function PackagePanel({ meta, onRefresh, onError }: PackagePanelProps) {
         <div className="space-y-3 rounded-xl border border-slate-200 bg-white p-5">
           <h2 className="text-sm font-semibold text-slate-900">Importálás GEDCOM (.ged) fájlból</h2>
           <p className="text-xs leading-relaxed text-slate-600">
-            Beolvassa más családfa-szoftverből származó <span className="font-mono">.ged</span> fájl személyeit, családjait és forrásait. A betöltés után a Visszavonás gombbal visszaállíthatod az előző állapotot.
+            GEDCOM 7.0 és 5.5.1 fájlokból olvas be személyeket, családokat és forrásokat; a régi ANSI kódolású 5.5.1 fájlokat is kezeli. A betöltés után a Visszavonás gombbal visszaállíthatod az előző állapotot.
           </p>
           <label
             title="Szabványos GEDCOM (.ged) fájl kiválasztása és betöltése"
