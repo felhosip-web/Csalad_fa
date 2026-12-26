@@ -52,6 +52,11 @@ export function classifyBirthGeneration(birthDate: string): BirthGeneration | nu
   const generation = GENERATIONS.find((item) => year >= item.start && year <= item.end);
   if (!generation) return null;
 
-  const { start: _start, end: _end, ...result } = generation;
-  return result;
+  return {
+    id: generation.id,
+    label: generation.label,
+    shortLabel: generation.shortLabel,
+    range: generation.range,
+    tone: generation.tone,
+  };
 }
