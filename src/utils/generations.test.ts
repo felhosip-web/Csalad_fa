@@ -127,10 +127,10 @@ test('builds generation bands from relative levels and splits mixed visual rows'
   assert.deepEqual(
     bands.map((band) => ({ label: band.label, left: band.left, width: band.width, top: band.top })),
     [
-      { label: 'G0', left: 86, width: 506, top: 86 },
-      { label: 'G+1', left: 586, width: 256, top: 86 },
-      { label: 'G-1', left: 886, width: 256, top: 86 },
-      { label: 'G-2', left: 86, width: 256, top: 298 },
+      { label: 'G0', left: 86, width: 506, top: 76 },
+      { label: 'G+1', left: 586, width: 256, top: 76 },
+      { label: 'G-1', left: 886, width: 256, top: 76 },
+      { label: 'G-2', left: 86, width: 256, top: 288 },
     ],
   );
 });
@@ -212,4 +212,56 @@ test('accepts year and month precision but does not guess approximate or invalid
   assert.equal(classifyBirthGeneration('1900-02-29'), null);
   assert.equal(classifyBirthGeneration('2000-02-29')?.id, 'z');
   assert.equal(classifyBirthGeneration('0000'), null);
+});
+
+test('marks every ambiguous member of an overlapping cycle block independent of edge order', () => {
+  const ids = ['root', 'a', 'b', 'x', 'c', 'leaf', 'below-x'];
+  const edges = [
+    relation('root', 'a'),
+    relation('root', 'b'),
+    relation('a', 'x'),
+    relation('b', 'x'),
+    relation('a', 'c'),
+    relation('c', 'x'),
+    relation('root', 'leaf'),
+    relation('x', 'below-x'),
+  ];
+  const permutations = [
+    edges,
+    [...edges].reverse(),
+    [edges[3], edges[5], edges[0], edges[6], edges[2], edges[7], edges[1], edges[4]],
+  ];
+
+  for (const orderedEdges of permutations) {
+    const result = computeRelativeGenerations(ids.map(person), orderedEdges, [], 'root');
+    assert.deepEqual(result.root, { level: 0, conflict: false });
+    for (const id of ['a', 'b', 'c', 'x', 'below-x']) {
+      assert.equal(result[id].conflict, true, id);
+      assert.equal(result[id].level, null, id);
+    }
+    assert.deepEqual(result.leaf, { level: -1, conflict: false });
+  }
+});
+
+test('preserves the entry articulation and unrelated branches below an inconsistent block', () => {
+  const result = computeRelativeGenerations(
+    ['root', 'entry', 'b', 'c', 'unrelated', 'attached'].map(person),
+    [
+      relation('root', 'entry'),
+      relation('entry', 'b'),
+      relation('entry', 'c'),
+      relation('b', 'c'),
+      relation('entry', 'unrelated'),
+      relation('b', 'attached'),
+    ],
+    [],
+    'root',
+  );
+
+  assert.deepEqual(result.root, { level: 0, conflict: false });
+  assert.deepEqual(result.entry, { level: -1, conflict: false });
+  assert.equal(result.b.conflict, true);
+  assert.equal(result.c.conflict, true);
+  assert.equal(result.attached.conflict, true);
+  assert.deepEqual(result.unrelated, { level: -2, conflict: false });
 });

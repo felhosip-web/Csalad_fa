@@ -76,8 +76,8 @@ export default function App() {
     status: 'loading',
   });
   const relativeGenerations = useMemo(
-    () => computeRelativeGenerations(snapshot?.persons ?? [], snapshot?.parent_child ?? [], snapshot?.unions ?? [], referencePersonId),
-    [snapshot?.persons, snapshot?.parent_child, snapshot?.unions, referencePersonId],
+    () => computeRelativeGenerations(allPersons, snapshot?.parent_child ?? [], snapshot?.unions ?? [], referencePersonId),
+    [allPersons, snapshot?.parent_child, snapshot?.unions, referencePersonId],
   );
 
   useEffect(() => {
@@ -105,6 +105,7 @@ export default function App() {
   }, [referencePersonId]);
 
   const focusSeqRef = useRef(0);
+  const snapshotRequestSeqRef = useRef(0);
   const listEditorRef = useRef<HTMLElement | null>(null);
 
   const showToast = useCallback((message: string) => {
@@ -196,45 +197,53 @@ export default function App() {
 
   const loadSnapshot = useCallback(
     async (preferPersonId?: string, feedbackMessage?: string, query = search) => {
+      const requestId = ++snapshotRequestSeqRef.current;
       try {
         setModalError(null);
-        const snap = await familyApi.getTree(query);
+        const [snap, fullSnap] = await Promise.all([
+          familyApi.getTree(query),
+          query.trim() && feedbackMessage ? familyApi.getTree('') : Promise.resolve(null),
+        ]);
+        if (requestId !== snapshotRequestSeqRef.current) return;
+
         setSnapshot(snap);
         if (!query.trim()) setAllPersons(snap.persons);
+        else if (fullSnap) setAllPersons(fullSnap.persons);
 
         if (backendVersionState.status !== 'ready') {
           void loadBackendVersion();
         }
 
+        const peopleForSelection = fullSnap?.persons ?? (query.trim() ? allPersons : snap.persons);
         const candidateId =
-          preferPersonId && snap.persons.some((p) => p.id === preferPersonId)
+          preferPersonId && peopleForSelection.some((person) => person.id === preferPersonId)
             ? preferPersonId
-            : selectedId && snap.persons.some((p) => p.id === selectedId)
+            : selectedId && snap.persons.some((person) => person.id === selectedId)
               ? selectedId
               : snap.persons[0]?.id ?? null;
 
         setSelectedId(candidateId);
         if (candidateId) {
           const personBundle = await familyApi.getPersonBundle(candidateId);
+          if (requestId !== snapshotRequestSeqRef.current) return;
           setBundle(personBundle);
         } else {
           setBundle(null);
           setEditorOpen(false);
         }
 
-        if (feedbackMessage) {
-          showToast(feedbackMessage);
-        }
+        if (feedbackMessage) showToast(feedbackMessage);
       } catch (err) {
+        if (requestId !== snapshotRequestSeqRef.current) return;
         showError(err, {
           title: 'Betöltési hiba',
           onRetry: () => loadSnapshot(preferPersonId, feedbackMessage, query),
         });
       } finally {
-        setLoading(false);
+        if (requestId === snapshotRequestSeqRef.current) setLoading(false);
       }
     },
-    [backendVersionState.status, loadBackendVersion, search, selectedId, showError, showToast],
+    [allPersons, backendVersionState.status, loadBackendVersion, search, selectedId, showError, showToast],
   );
 
   useEffect(() => {
@@ -324,7 +333,7 @@ export default function App() {
         !e.altKey &&
         e.key.toLowerCase() === 'z';
       if (!isUndoCombo) return;
-      if (quickAdd || pendingNav || modalError) return;
+      if (quickAdd || pendingNav || modalError || settingsOpen) return;
       if (isEditableTarget(e.target)) return;
       if (!snapshot?.undo?.can_undo || undoBusy) return;
 
@@ -333,7 +342,7 @@ export default function App() {
     }
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [handleUndo, modalError, pendingNav, quickAdd, snapshot?.undo?.can_undo, undoBusy]);
+  }, [handleUndo, modalError, pendingNav, quickAdd, settingsOpen, snapshot?.undo?.can_undo, undoBusy]);
 
   async function handleSeedSample() {
     setModalError(null);
@@ -678,6 +687,7 @@ export default function App() {
       {settingsOpen && snapshot && (
         <GenerationSettingsDialog
           persons={allPersons}
+          isTopmost={!modalError}
           referencePersonId={referencePersonId}
           showBands={showGenerationBands}
           showBirthGenerations={showBirthGenerationLabels}

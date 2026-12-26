@@ -5,14 +5,29 @@ export interface RelativeGeneration {
   conflict: boolean;
 }
 
+interface RelationshipEdge {
+  id: number;
+  from: string;
+  to: string;
+  delta: number;
+}
+
+interface AdjacentEdge {
+  id: string;
+  delta: number;
+  edgeId: number;
+}
+
 /**
  * Computes signed generation distance from a selected G0 person.
  * Parents are +1, children are -1; partners remain on the same level (0).
  *
- * A breadth-first spanning tree assigns one stable level per reachable person.
- * Inconsistent non-tree edges identify alternate paths with different levels.
- * Binary-lifting LCA lookup and ancestor skipping mark each affected tree path
- * at most once, avoiding repeated walks around relationship cycles.
+ * A BFS assigns one potential to each reachable person. Tarjan's iterative
+ * vertex-biconnected-component algorithm then finds the blocks containing
+ * inconsistent weighted cycles. Every person in such a block except its
+ * entry articulation has an alternate path with a different generation
+ * distance. Ambiguity propagates through the BFS tree to attached branches.
+ * The work is O(V + E), independent of the number of repeated graph walks.
  */
 export function computeRelativeGenerations(
   persons: Person[],
@@ -29,136 +44,198 @@ export function computeRelativeGenerations(
     return result;
   }
 
-  const adjacent = new Map<string, Array<{ id: string; delta: number }>>();
+  const adjacent = new Map<string, AdjacentEdge[]>();
   for (const person of persons) adjacent.set(person.id, []);
-  for (const relation of relations) {
-    if (!adjacent.has(relation.parent_id) || !adjacent.has(relation.child_id)) continue;
-    adjacent.get(relation.parent_id)!.push({ id: relation.child_id, delta: -1 });
-    adjacent.get(relation.child_id)!.push({ id: relation.parent_id, delta: 1 });
+
+  const relationshipEdges: RelationshipEdge[] = [];
+  function addEdge(from: string, to: string, delta: number): void {
+    if (!adjacent.has(from) || !adjacent.has(to)) return;
+    const id = relationshipEdges.length;
+    relationshipEdges.push({ id, from, to, delta });
+    adjacent.get(from)!.push({ id: to, delta, edgeId: id });
+    adjacent.get(to)!.push({ id: from, delta: -delta, edgeId: id });
   }
 
+  for (const relation of relations) {
+    addEdge(relation.parent_id, relation.child_id, -1);
+  }
   for (const union of unions) {
-    if (!union.partner2_id || !adjacent.has(union.partner1_id) || !adjacent.has(union.partner2_id)) continue;
-    adjacent.get(union.partner1_id)!.push({ id: union.partner2_id, delta: 0 });
-    adjacent.get(union.partner2_id)!.push({ id: union.partner1_id, delta: 0 });
+    if (union.partner2_id) addEdge(union.partner1_id, union.partner2_id, 0);
   }
 
   const levels = new Map<string, number>();
-  const parents = new Map<string, string>();
-  const depths = new Map<string, number>();
   const treeChildren = new Map<string, string[]>();
-  const maxBits = Math.ceil(Math.log2(Math.max(1, persons.length))) + 1;
-  const ancestors = new Map<string, string[]>();
-
   for (const person of persons) treeChildren.set(person.id, []);
   levels.set(referencePersonId, 0);
-  parents.set(referencePersonId, referencePersonId);
-  depths.set(referencePersonId, 0);
-  ancestors.set(referencePersonId, Array(maxBits).fill(referencePersonId));
 
-  // Assign exactly one level to each person; never revisit a node at another level.
   const queue = [referencePersonId];
   for (let cursor = 0; cursor < queue.length; cursor += 1) {
     const currentId = queue[cursor];
     const currentLevel = levels.get(currentId)!;
     for (const edge of adjacent.get(currentId) ?? []) {
       if (levels.has(edge.id)) continue;
-
       levels.set(edge.id, currentLevel + edge.delta);
-      parents.set(edge.id, currentId);
-      depths.set(edge.id, depths.get(currentId)! + 1);
       treeChildren.get(currentId)!.push(edge.id);
-
-      const jumps = [currentId];
-      for (let bit = 1; bit < maxBits; bit += 1) {
-        const previous = jumps[bit - 1];
-        jumps.push(ancestors.get(previous)?.[bit - 1] ?? referencePersonId);
-      }
-      ancestors.set(edge.id, jumps);
       queue.push(edge.id);
     }
   }
 
-  function lowestCommonAncestor(firstId: string, secondId: string): string {
-    let first = firstId;
-    let second = secondId;
-    let firstDepth = depths.get(first)!;
-    let secondDepth = depths.get(second)!;
+  // Iterative Tarjan traversal avoids call-stack limits on long family trees.
+  interface DfsFrame {
+    id: string;
+    parentId: string | null;
+    parentEdgeId: number | null;
+    nextEdgeIndex: number;
+  }
 
-    if (firstDepth < secondDepth) {
-      [first, second] = [second, first];
-      [firstDepth, secondDepth] = [secondDepth, firstDepth];
+  const discovery = new Map<string, number>();
+  const low = new Map<string, number>();
+  const edgeStack: number[] = [];
+  const components: number[][] = [];
+  const selfLoopConflicts = new Set<string>();
+  let clock = 0;
+
+  discovery.set(referencePersonId, ++clock);
+  low.set(referencePersonId, clock);
+  const dfsStack: DfsFrame[] = [{
+    id: referencePersonId,
+    parentId: null,
+    parentEdgeId: null,
+    nextEdgeIndex: 0,
+  }];
+
+  while (dfsStack.length > 0) {
+    const frame = dfsStack[dfsStack.length - 1];
+    const edges = adjacent.get(frame.id) ?? [];
+
+    if (frame.nextEdgeIndex < edges.length) {
+      const edge = edges[frame.nextEdgeIndex++];
+      if (edge.edgeId === frame.parentEdgeId) continue;
+
+      if (edge.id === frame.id) {
+        if (edge.delta !== 0) selfLoopConflicts.add(frame.id);
+        continue;
+      }
+
+      if (!discovery.has(edge.id)) {
+        edgeStack.push(edge.edgeId);
+        const childDiscovery = ++clock;
+        discovery.set(edge.id, childDiscovery);
+        low.set(edge.id, childDiscovery);
+        dfsStack.push({
+          id: edge.id,
+          parentId: frame.id,
+          parentEdgeId: edge.edgeId,
+          nextEdgeIndex: 0,
+        });
+      } else if (discovery.get(edge.id)! < discovery.get(frame.id)!) {
+        edgeStack.push(edge.edgeId);
+        low.set(frame.id, Math.min(low.get(frame.id)!, discovery.get(edge.id)!));
+      }
+      continue;
     }
 
-    let difference = firstDepth - secondDepth;
-    for (let bit = 0; difference > 0; bit += 1) {
-      if (difference % 2 === 1) first = ancestors.get(first)![bit];
-      difference = Math.floor(difference / 2);
-    }
-    if (first === second) return first;
+    dfsStack.pop();
+    if (frame.parentId !== null && frame.parentEdgeId !== null) {
+      const parentId = frame.parentId;
+      low.set(parentId, Math.min(low.get(parentId)!, low.get(frame.id)!));
 
-    for (let bit = maxBits - 1; bit >= 0; bit -= 1) {
-      const firstAncestor = ancestors.get(first)![bit];
-      const secondAncestor = ancestors.get(second)![bit];
-      if (firstAncestor !== secondAncestor) {
-        first = firstAncestor;
-        second = secondAncestor;
+      if (low.get(frame.id)! >= discovery.get(parentId)!) {
+        const component: number[] = [];
+        while (edgeStack.length > 0) {
+          const edgeId = edgeStack.pop()!;
+          component.push(edgeId);
+          if (edgeId === frame.parentEdgeId) break;
+        }
+        if (component.length > 0) components.push(component);
       }
     }
-    return parents.get(first)!;
   }
 
-  // Skip already marked ancestors so all cycle paths together require at most
-  // linear marking work, even when many non-tree edges share the same path.
-  const skipParent = new Map<string, string>();
-  for (const id of levels.keys()) skipParent.set(id, id);
+  const blockVertices: string[][] = [];
+  const blocksByVertex = new Map<string, number[]>();
+  const inconsistentBlocks = new Set<number>();
 
-  function findUnmarked(startId: string): string {
-    let current = startId;
-    while (skipParent.get(current)! !== current) {
-      current = skipParent.get(current)!;
+  for (let blockId = 0; blockId < components.length; blockId += 1) {
+    const vertices = new Set<string>();
+    let inconsistent = false;
+
+    for (const edgeId of components[blockId]) {
+      const edge = relationshipEdges[edgeId];
+      vertices.add(edge.from);
+      vertices.add(edge.to);
+      if (levels.get(edge.from)! + edge.delta !== levels.get(edge.to)!) {
+        inconsistent = true;
+      }
     }
-    const root = current;
 
-    current = startId;
-    while (skipParent.get(current)! !== current) {
-      const next = skipParent.get(current)!;
-      skipParent.set(current, root);
-      current = next;
-    }
-    return root;
-  }
+    const vertexList = [...vertices];
+    blockVertices.push(vertexList);
+    if (inconsistent) inconsistentBlocks.add(blockId);
 
-  const conflicts = new Set<string>();
-
-  function markPathToAncestor(startId: string, ancestorId: string): void {
-    let current = findUnmarked(startId);
-    const ancestorDepth = depths.get(ancestorId)!;
-    while (depths.get(current)! > ancestorDepth) {
-      conflicts.add(current);
-      skipParent.set(current, parents.get(current)!);
-      current = findUnmarked(current);
+    for (const vertexId of vertexList) {
+      const memberships = blocksByVertex.get(vertexId) ?? [];
+      memberships.push(blockId);
+      blocksByVertex.set(vertexId, memberships);
     }
   }
 
-  // An inconsistent edge closes a non-zero-weight cycle. Mark only the
-  // spanning-tree path below its LCA: the LCA itself still has its unique
-  // simple path from G0, and unrelated branches below it stay unambiguous.
-  for (const [personId, edges] of adjacent) {
-    const personLevel = levels.get(personId);
-    if (personLevel === undefined) continue;
-    for (const edge of edges) {
-      const neighborLevel = levels.get(edge.id);
-      if (neighborLevel === undefined || personLevel + edge.delta === neighborLevel) continue;
+  // Traverse the block-cut tree from G0. The entry articulation has one
+  // unique path from G0 and must not be marked by a cycle below that point.
+  type BlockTraversalNode =
+    | { kind: 'vertex'; id: string }
+    | { kind: 'block'; id: number; entryId: string };
 
-      const lca = lowestCommonAncestor(personId, edge.id);
-      markPathToAncestor(personId, lca);
-      markPathToAncestor(edge.id, lca);
+  const blockQueue: BlockTraversalNode[] = [];
+  const rootBlocks = blocksByVertex.get(referencePersonId) ?? [];
+  if (rootBlocks.length > 1) {
+    blockQueue.push({ kind: 'vertex', id: referencePersonId });
+  } else if (rootBlocks.length === 1) {
+    blockQueue.push({ kind: 'block', id: rootBlocks[0], entryId: referencePersonId });
+  }
+
+  const visitedBlocks = new Set<number>();
+  const visitedArticulations = new Set<string>();
+  const conflicts = new Set<string>(selfLoopConflicts);
+  conflicts.delete(referencePersonId);
+
+  for (let cursor = 0; cursor < blockQueue.length; cursor += 1) {
+    const current = blockQueue[cursor];
+
+    if (current.kind === 'vertex') {
+      if (visitedArticulations.has(current.id)) continue;
+      visitedArticulations.add(current.id);
+      for (const blockId of blocksByVertex.get(current.id) ?? []) {
+        if (!visitedBlocks.has(blockId)) {
+          blockQueue.push({ kind: 'block', id: blockId, entryId: current.id });
+        }
+      }
+      continue;
+    }
+
+    if (visitedBlocks.has(current.id)) continue;
+    visitedBlocks.add(current.id);
+
+    if (inconsistentBlocks.has(current.id)) {
+      for (const vertexId of blockVertices[current.id]) {
+        if (vertexId !== current.entryId && vertexId !== referencePersonId) {
+          conflicts.add(vertexId);
+        }
+      }
+    }
+
+    for (const vertexId of blockVertices[current.id]) {
+      if (
+        vertexId !== current.entryId &&
+        (blocksByVertex.get(vertexId)?.length ?? 0) > 1 &&
+        !visitedArticulations.has(vertexId)
+      ) {
+        blockQueue.push({ kind: 'vertex', id: vertexId });
+      }
     }
   }
 
-  // Descendants attached below an ambiguous path inherit that ambiguity;
-  // unrelated branches from G0 remain unambiguous.
+  // Every branch attached below an ambiguous person inherits the ambiguity.
   const conflictQueue = [...conflicts];
   for (let cursor = 0; cursor < conflictQueue.length; cursor += 1) {
     const currentId = conflictQueue[cursor];
@@ -182,7 +259,6 @@ export function formatGeneration(level: number): string {
   return level > 0 ? `G+${level}` : level < 0 ? `G${level}` : 'G0';
 }
 
-
 export interface GenerationBandSegment {
   id: string;
   top: number;
@@ -193,11 +269,6 @@ export interface GenerationBandSegment {
   kind: 'reference' | 'ancestor' | 'descendant' | 'conflict' | 'unknown';
 }
 
-/**
- * Builds background segments from computed relative generations rather than
- * the layout engine's independent row-generation numbers. Mixed visual rows
- * are split into adjacent segments so one level never paints over another.
- */
 export function computeGenerationBandSegments(
   nodes: Array<{ person: { id: string }; x: number; y: number }>,
   relativeGenerations: Record<string, RelativeGeneration>,
@@ -243,10 +314,11 @@ export function computeGenerationBandSegments(
       const last = group[group.length - 1];
       const left = Math.max(0, first.x - padding);
       const right = last.x + cardWidth + padding;
+      const topPadding = Math.max(padding, 24);
       segments.push({
         id: `${rowY}:${first.id}:${last.id}`,
-        top: rowY - padding,
-        height: cardHeight + padding * 2,
+        top: rowY - topPadding,
+        height: cardHeight + topPadding + padding,
         left,
         width: right - left,
         label: first.label,
