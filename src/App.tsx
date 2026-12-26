@@ -77,7 +77,7 @@ export default function App() {
   });
   const relativeGenerations = useMemo(
     () => computeRelativeGenerations(snapshot?.persons ?? [], snapshot?.parent_child ?? [], snapshot?.unions ?? [], referencePersonId),
-    [snapshot?.persons, snapshot?.parent_child, referencePersonId],
+    [snapshot?.persons, snapshot?.parent_child, snapshot?.unions, referencePersonId],
   );
 
   useEffect(() => {
@@ -677,7 +677,7 @@ export default function App() {
 
       {settingsOpen && snapshot && (
         <GenerationSettingsDialog
-          persons={allPersons.length > 0 ? allPersons : snapshot.persons}
+          persons={allPersons}
           referencePersonId={referencePersonId}
           showBands={showGenerationBands}
           showBirthGenerations={showBirthGenerationLabels}
