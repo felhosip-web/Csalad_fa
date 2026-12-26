@@ -36,6 +36,7 @@ export default function App() {
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [referencePersonId, setReferencePersonId] = useState<string | null>(() => localStorage.getItem('csaladfa:g0-person'));
   const [showGenerationBands, setShowGenerationBands] = useState(() => localStorage.getItem('csaladfa:generation-bands') !== 'false');
+  const [showBirthGenerationLabels, setShowBirthGenerationLabels] = useState(() => localStorage.getItem('csaladfa:birth-generation-labels') !== 'false');
   const [editorOpen, setEditorOpen] = useState(false);
   const [editorDirty, setEditorDirty] = useState(false);
   const [pendingNav, setPendingNav] = useState<PendingNavigation | null>(null);
@@ -57,6 +58,10 @@ export default function App() {
   useEffect(() => {
     localStorage.setItem('csaladfa:generation-bands', String(showGenerationBands));
   }, [showGenerationBands]);
+
+  useEffect(() => {
+    localStorage.setItem('csaladfa:birth-generation-labels', String(showBirthGenerationLabels));
+  }, [showBirthGenerationLabels]);
 
   useEffect(() => {
     if (!snapshot) return;
@@ -449,6 +454,7 @@ export default function App() {
                 persons={snapshot.persons}
                 relativeGenerations={relativeGenerations}
                 showGenerationBands={showGenerationBands}
+                showBirthGenerationLabels={showBirthGenerationLabels}
                 unions={snapshot.unions}
                 relations={snapshot.parent_child}
                 selectedId={selectedId}
@@ -644,8 +650,10 @@ export default function App() {
           persons={snapshot.persons}
           referencePersonId={referencePersonId}
           showBands={showGenerationBands}
+          showBirthGenerations={showBirthGenerationLabels}
           onReferenceChange={setReferencePersonId}
           onShowBandsChange={setShowGenerationBands}
+          onShowBirthGenerationsChange={setShowBirthGenerationLabels}
           onClose={() => setSettingsOpen(false)}
         />
       )}
