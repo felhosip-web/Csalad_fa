@@ -6,7 +6,7 @@ const person = (id: string) => ({ id } as never);
 const relation = (parent_id: string, child_id: string) => ({ parent_id, child_id } as never);
 const union = (partner1_id: string, partner2_id: string) => ({ partner1_id, partner2_id } as never);
 
-test('computes ancestor and descendant levels from G0; ignores partners', () => {
+test('computes ancestor/descendant levels and keeps partners on the same level', () => {
   const result = computeRelativeGenerations(
     ['grandparent', 'parent', 'root', 'child', 'spouse'].map(person),
     [relation('grandparent', 'parent'), relation('parent', 'root'), relation('root', 'child')],
