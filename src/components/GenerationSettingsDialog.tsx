@@ -29,7 +29,7 @@ export function GenerationSettingsDialog({
         <div className="flex items-start justify-between gap-4">
           <div>
             <h2 id="generation-settings-title" className="text-lg font-semibold text-slate-900">Családfa beállításai</h2>
-            <p className="mt-1 text-sm text-slate-600">A generációs címkék mindig láthatók.</p>
+            <p className="mt-1 text-sm text-slate-600">A rokonsági G-szint címkéi mindig láthatók; a születési generáció külön kapcsolható.</p>
           </div>
           <button type="button" onClick={onClose} aria-label="Bezárás" className="rounded-lg px-2 py-1 text-slate-500 hover:bg-slate-100">✕</button>
         </div>
@@ -56,7 +56,7 @@ export function GenerationSettingsDialog({
               <span className="mt-0.5 block text-xs text-slate-500">Történelmi korszakok, Baby Boomer, X/Y/Z, Alfa és Béta. A címke a személy születési évéből készül, nem a rokonsági szintből.</span>
             </span>
           </label>
-          <div className="rounded-lg bg-slate-50 p-3 text-xs text-slate-600">A G+ / G0 / G− rokonsági címkék mindig láthatók. A születési generációs címkék külön kapcsolhatók.</div>
+          <div className="rounded-lg bg-slate-50 p-3 text-xs text-slate-600">A G+ / G0 / G− rokonsági címkék mindig láthatók. Születési generáció csak pontos, érvényes évből készül; hozzávetőleges vagy hiányzó dátumnál nem jelenik meg. 2040-től egyelőre nincs előre meghatározott besorolás.</div>
         </div>
         <div className="mt-6 flex justify-end">
           <button type="button" onClick={onClose} className="rounded-lg bg-emerald-700 px-4 py-2 text-sm font-medium text-white hover:bg-emerald-800">Kész</button>
