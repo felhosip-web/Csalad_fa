@@ -4,8 +4,10 @@ interface GenerationSettingsDialogProps {
   persons: Person[];
   referencePersonId: string | null;
   showBands: boolean;
+  showBirthGenerations: boolean;
   onReferenceChange: (id: string) => void;
   onShowBandsChange: (show: boolean) => void;
+  onShowBirthGenerationsChange: (show: boolean) => void;
   onClose: () => void;
 }
 
@@ -13,8 +15,10 @@ export function GenerationSettingsDialog({
   persons,
   referencePersonId,
   showBands,
+  showBirthGenerations,
   onReferenceChange,
   onShowBandsChange,
+  onShowBirthGenerationsChange,
   onClose,
 }: GenerationSettingsDialogProps) {
   return (
@@ -45,7 +49,14 @@ export function GenerationSettingsDialog({
               <span className="mt-0.5 block text-xs text-slate-500">A családfa sorai mögötti színezett sávok ki- és bekapcsolása.</span>
             </span>
           </label>
-          <div className="rounded-lg bg-slate-50 p-3 text-xs text-slate-600">A személy-kártyák G+ / G0 / G− címkéi mindig aktívak, és nem kapcsolhatók ki.</div>
+          <label className="flex items-start gap-3 rounded-lg border border-slate-200 p-3">
+            <input type="checkbox" checked={showBirthGenerations} onChange={(event) => onShowBirthGenerationsChange(event.target.checked)} className="mt-0.5 h-4 w-4 accent-emerald-700" />
+            <span>
+              <span className="block text-sm font-medium text-slate-800">Születési év szerinti generációs címkék</span>
+              <span className="mt-0.5 block text-xs text-slate-500">Történelmi korszakok, Baby Boomer, X/Y/Z, Alfa és Béta. A címke a személy születési évéből készül, nem a rokonsági szintből.</span>
+            </span>
+          </label>
+          <div className="rounded-lg bg-slate-50 p-3 text-xs text-slate-600">A G+ / G0 / G− rokonsági címkék mindig láthatók. A születési generációs címkék külön kapcsolhatók.</div>
         </div>
         <div className="mt-6 flex justify-end">
           <button type="button" onClick={onClose} className="rounded-lg bg-emerald-700 px-4 py-2 text-sm font-medium text-white hover:bg-emerald-800">Kész</button>
