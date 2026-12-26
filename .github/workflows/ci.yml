@@ -65,5 +65,8 @@ jobs:
       - name: TypeScript típusellenőrzés
         run: npx tsc --noEmit
 
+      - name: Frontend unit tesztek
+        run: npm test
+
       - name: Production frontend build
         run: npm run build
