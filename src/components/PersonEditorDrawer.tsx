@@ -20,6 +20,7 @@ import {
 import { familyApi } from '../api/client';
 import type {
   Gender,
+  Person,
   PersonBundle,
   RelationType,
   SourceRecord,
@@ -34,11 +35,14 @@ import {
   UNION_STATUS_LABELS,
 } from '../types/family';
 import { formatHungarianDate, getInitials } from '../utils/hungarian';
+import { findPotentialDuplicates, type PotentialDuplicate } from '../utils/personDuplicates';
 import { ConfirmDialog } from './ConfirmDialog';
+import { DuplicateWarningDialog } from './DuplicateWarningDialog';
 import type { QuickAddMode } from './QuickAddModal';
 
 interface PersonEditorDrawerProps {
   bundle: PersonBundle;
+  existingPersons?: Person[];
   availableSources?: SourceRecord[];
   showCloseButton?: boolean;
   onClose?: () => void;
@@ -68,6 +72,7 @@ type PendingConfirm =
 
 export function PersonEditorDrawer({
   bundle,
+  existingPersons = [],
   availableSources = [],
   showCloseButton = false,
   onClose,
@@ -120,6 +125,7 @@ export function PersonEditorDrawer({
   );
   const [saving, setSaving] = useState(false);
   const [confirmState, setConfirmState] = useState<PendingConfirm | null>(null);
+  const [duplicateMatches, setDuplicateMatches] = useState<PotentialDuplicate[] | null>(null);
 
   // Forrás hozzáadása űrlap állapot
   const [addingSource, setAddingSource] = useState(false);
@@ -144,6 +150,7 @@ export function PersonEditorDrawer({
 
   useEffect(() => {
     setAddingSource(false);
+    setDuplicateMatches(null);
     setSourceMode('new');
     setSelectedExistingSourceId('');
     setSourceType('registry');
@@ -202,17 +209,34 @@ export function PersonEditorDrawer({
   useEffect(() => {
     if (!showCloseButton || !onClose) return;
     function handleKeyDown(e: KeyboardEvent) {
-      if (e.key === 'Escape' && !confirmState && !saving) {
+      if (e.key === 'Escape' && !confirmState && !duplicateMatches && !saving) {
         e.stopPropagation();
         requestClose();
       }
     }
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [confirmState, onClose, requestClose, saving, showCloseButton]);
+  }, [confirmState, duplicateMatches, onClose, requestClose, saving, showCloseButton]);
 
-  async function handleSavePerson(e: FormEvent) {
-    e.preventDefault();
+  async function savePerson(skipDuplicateCheck = false) {
+    const identityChanged =
+      fullName !== initialValues.fullName ||
+      birthName !== initialValues.birthName ||
+      birthDate !== initialValues.birthDate;
+    if (!skipDuplicateCheck && identityChanged) {
+      const matches = findPotentialDuplicates(
+        existingPersons,
+        fullName,
+        birthName,
+        birthDate,
+        person.id,
+      );
+      if (matches.length > 0) {
+        setDuplicateMatches(matches);
+        return;
+      }
+    }
+
     setSaving(true);
     try {
       await familyApi.updatePerson(person.id, {
@@ -233,6 +257,12 @@ export function PersonEditorDrawer({
     } finally {
       setSaving(false);
     }
+  }
+
+  function handleSavePerson(e: FormEvent) {
+    e.preventDefault();
+    if (duplicateMatches) return;
+    void savePerson();
   }
 
   async function handleAvatarUpload(e: ChangeEvent<HTMLInputElement>) {
@@ -1306,6 +1336,16 @@ export function PersonEditorDrawer({
           }
           onCancel={() => setConfirmState(null)}
           onConfirm={executeConfirmedAction}
+        />
+      )}
+      {duplicateMatches && (
+        <DuplicateWarningDialog
+          matches={duplicateMatches}
+          onCancel={() => setDuplicateMatches(null)}
+          onConfirm={() => {
+            setDuplicateMatches(null);
+            void savePerson(true);
+          }}
         />
       )}
     </div>
