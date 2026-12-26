@@ -1,5 +1,5 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
-import { Check, LocateFixed, Pencil, Plus, Search, Undo2 } from 'lucide-react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { Check, LocateFixed, Pencil, Plus, Search, Settings, Undo2 } from 'lucide-react';
 import { familyApi } from './api/client';
 import { ConfirmDialog } from './components/ConfirmDialog';
 import { ErrorModal } from './components/ErrorModal';
@@ -8,9 +8,11 @@ import { Footer, type BackendVersionState } from './components/Footer';
 import { PackagePanel } from './components/PackagePanel';
 import { PersonEditorDrawer } from './components/PersonEditorDrawer';
 import { QuickAddModal, type QuickAddMode } from './components/QuickAddModal';
+import { GenerationSettingsDialog } from './components/GenerationSettingsDialog';
 import type { AppErrorInfo, PersonBundle, TreeSnapshot } from './types/family';
 import { GENDER_LABELS } from './types/family';
 import { formatCardYears, getInitials, toAppErrorInfo } from './utils/hungarian';
+import { computeRelativeGenerations } from './utils/generations';
 
 type TabView = 'tree' | 'list' | 'package';
 
@@ -31,6 +33,9 @@ export default function App() {
   const [snapshot, setSnapshot] = useState<TreeSnapshot | null>(null);
   const [search, setSearch] = useState('');
   const [selectedId, setSelectedId] = useState<string | null>(null);
+  const [settingsOpen, setSettingsOpen] = useState(false);
+  const [referencePersonId, setReferencePersonId] = useState<string | null>(() => localStorage.getItem('csaladfa:g0-person'));
+  const [showGenerationBands, setShowGenerationBands] = useState(() => localStorage.getItem('csaladfa:generation-bands') !== 'false');
   const [editorOpen, setEditorOpen] = useState(false);
   const [editorDirty, setEditorDirty] = useState(false);
   const [pendingNav, setPendingNav] = useState<PendingNavigation | null>(null);
@@ -44,6 +49,31 @@ export default function App() {
   const [backendVersionState, setBackendVersionState] = useState<BackendVersionState>({
     status: 'loading',
   });
+  const relativeGenerations = useMemo(
+    () => computeRelativeGenerations(snapshot?.persons ?? [], snapshot?.parent_child ?? [], referencePersonId),
+    [snapshot?.persons, snapshot?.parent_child, referencePersonId],
+  );
+
+  useEffect(() => {
+    localStorage.setItem('csaladfa:generation-bands', String(showGenerationBands));
+  }, [showGenerationBands]);
+
+  useEffect(() => {
+    if (!snapshot) return;
+    const valid = snapshot.persons.some((person) => person.id === referencePersonId);
+    if (!valid) {
+      const fallback = selectedId && snapshot.persons.some((person) => person.id === selectedId)
+        ? selectedId
+        : snapshot.persons[0]?.id ?? null;
+      setReferencePersonId(fallback);
+    }
+  }, [snapshot, selectedId, referencePersonId]);
+
+  useEffect(() => {
+    if (referencePersonId) localStorage.setItem('csaladfa:g0-person', referencePersonId);
+    else localStorage.removeItem('csaladfa:g0-person');
+  }, [referencePersonId]);
+
   const focusSeqRef = useRef(0);
   const listEditorRef = useRef<HTMLElement | null>(null);
 
@@ -350,7 +380,16 @@ export default function App() {
             </button>
           </nav>
 
-          <div className="shrink-0">
+          <div className="flex shrink-0 items-center gap-2">
+            <button
+              type="button"
+              title="Családfa és generációs beállítások"
+              onClick={() => setSettingsOpen(true)}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50 whitespace-nowrap"
+            >
+              <Settings className="h-3.5 w-3.5" />
+              Beállítások
+            </button>
             <button
               type="button"
               title="Új személy felvétele a családfába"
@@ -408,6 +447,8 @@ export default function App() {
             <div className="min-w-0 flex-1">
               <FamilyTreeCanvas
                 persons={snapshot.persons}
+                relativeGenerations={relativeGenerations}
+                showGenerationBands={showGenerationBands}
                 unions={snapshot.unions}
                 relations={snapshot.parent_child}
                 selectedId={selectedId}
@@ -597,6 +638,17 @@ export default function App() {
         backendState={backendVersionState}
         onRetryBackendVersion={() => void loadBackendVersion()}
       />
+
+      {settingsOpen && snapshot && (
+        <GenerationSettingsDialog
+          persons={snapshot.persons}
+          referencePersonId={referencePersonId}
+          showBands={showGenerationBands}
+          onReferenceChange={setReferencePersonId}
+          onShowBandsChange={setShowGenerationBands}
+          onClose={() => setSettingsOpen(false)}
+        />
+      )}
 
       {quickAdd && (
         <QuickAddModal
