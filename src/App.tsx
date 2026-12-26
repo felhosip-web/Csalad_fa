@@ -111,6 +111,10 @@ export default function App() {
     setToast(message);
   }, []);
 
+  const closeSettings = useCallback(() => {
+    setSettingsOpen(false);
+  }, []);
+
   const showError = useCallback(
     (
       err: unknown,
@@ -680,7 +684,7 @@ export default function App() {
           onReferenceChange={setReferencePersonId}
           onShowBandsChange={setShowGenerationBands}
           onShowBirthGenerationsChange={setShowBirthGenerationLabels}
-          onClose={() => setSettingsOpen(false)}
+          onClose={closeSettings}
         />
       )}
 
