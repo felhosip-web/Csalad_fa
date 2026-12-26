@@ -10,6 +10,7 @@ interface ErrorModalProps {
 export function ErrorModal({ error, onClose }: ErrorModalProps) {
   const [detailsOpen, setDetailsOpen] = useState(false);
   const [retrying, setRetrying] = useState(false);
+  const dialogRef = useRef<HTMLDivElement | null>(null);
   const okButtonRef = useRef<HTMLButtonElement | null>(null);
   const latestErrorRef = useRef(error);
 
@@ -19,7 +20,51 @@ export function ErrorModal({ error, onClose }: ErrorModalProps) {
   }, [error]);
 
   useEffect(() => {
-    okButtonRef.current?.focus();
+    const dialog = dialogRef.current;
+    if (!dialog) return;
+    const activeDialog = dialog;
+    const previouslyFocused = document.activeElement instanceof HTMLElement
+      ? document.activeElement
+      : null;
+    const focusableSelector = [
+      'a[href]',
+      'button:not([disabled])',
+      'input:not([disabled])',
+      'select:not([disabled])',
+      'textarea:not([disabled])',
+      '[tabindex]:not([tabindex="-1"])',
+    ].join(',');
+    const getFocusable = () => Array.from(
+      activeDialog.querySelectorAll<HTMLElement>(focusableSelector),
+    ).filter((element) => element.getAttribute('aria-hidden') !== 'true');
+
+    (getFocusable()[0] ?? dialog).focus();
+
+    function handleTab(event: KeyboardEvent) {
+      if (event.key !== 'Tab') return;
+      const focusable = getFocusable();
+      if (focusable.length === 0) {
+        event.preventDefault();
+        activeDialog.focus();
+        return;
+      }
+      const first = focusable[0];
+      const last = focusable[focusable.length - 1];
+      const active = document.activeElement;
+      if (event.shiftKey && (active === first || !activeDialog.contains(active))) {
+        event.preventDefault();
+        last.focus();
+      } else if (!event.shiftKey && (active === last || !activeDialog.contains(active))) {
+        event.preventDefault();
+        first.focus();
+      }
+    }
+
+    document.addEventListener('keydown', handleTab);
+    return () => {
+      document.removeEventListener('keydown', handleTab);
+      previouslyFocused?.focus();
+    };
   }, []);
 
   useEffect(() => {
@@ -64,7 +109,7 @@ export function ErrorModal({ error, onClose }: ErrorModalProps) {
       aria-labelledby="error-modal-title"
       aria-describedby="error-modal-desc"
     >
-      <div className="w-full max-w-md rounded-xl border border-slate-200 bg-white p-6 shadow-xl">
+      <div ref={dialogRef} tabIndex={-1} className="w-full max-w-md rounded-xl border border-slate-200 bg-white p-6 shadow-xl">
         <div className="flex items-start justify-between gap-3">
           <div className="flex items-start gap-3">
             <div className="mt-0.5 flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-red-50 text-red-700">

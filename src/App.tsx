@@ -1,5 +1,5 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
-import { Check, LocateFixed, Pencil, Plus, Search, Undo2 } from 'lucide-react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { Check, LocateFixed, Pencil, Plus, Search, Settings, Undo2 } from 'lucide-react';
 import { familyApi } from './api/client';
 import { ConfirmDialog } from './components/ConfirmDialog';
 import { ErrorModal } from './components/ErrorModal';
@@ -8,9 +8,11 @@ import { Footer, type BackendVersionState } from './components/Footer';
 import { PackagePanel } from './components/PackagePanel';
 import { PersonEditorDrawer } from './components/PersonEditorDrawer';
 import { QuickAddModal, type QuickAddMode } from './components/QuickAddModal';
+import { GenerationSettingsDialog } from './components/GenerationSettingsDialog';
 import type { AppErrorInfo, PersonBundle, TreeSnapshot } from './types/family';
 import { GENDER_LABELS } from './types/family';
 import { formatCardYears, getInitials, toAppErrorInfo } from './utils/hungarian';
+import { computeRelativeGenerations } from './utils/generations';
 
 type TabView = 'tree' | 'list' | 'package';
 
@@ -26,11 +28,40 @@ function isEditableTarget(target: EventTarget | null): boolean {
   return Boolean(target.closest('[contenteditable="true"]'));
 }
 
+function readPreference(key: string): string | null {
+  try {
+    return window.localStorage.getItem(key);
+  } catch {
+    return null;
+  }
+}
+
+function writePreference(key: string, value: string): void {
+  try {
+    window.localStorage.setItem(key, value);
+  } catch {
+    // Display preferences are optional; keep the in-memory state when storage is unavailable.
+  }
+}
+
+function removePreference(key: string): void {
+  try {
+    window.localStorage.removeItem(key);
+  } catch {
+    // A failed preference cleanup must not interrupt family-tree operations.
+  }
+}
+
 export default function App() {
   const [tab, setTab] = useState<TabView>('tree');
   const [snapshot, setSnapshot] = useState<TreeSnapshot | null>(null);
+  const [allPersons, setAllPersons] = useState<TreeSnapshot['persons']>([]);
   const [search, setSearch] = useState('');
   const [selectedId, setSelectedId] = useState<string | null>(null);
+  const [settingsOpen, setSettingsOpen] = useState(false);
+  const [referencePersonId, setReferencePersonId] = useState<string | null>(() => readPreference('csaladfa:g0-person'));
+  const [showGenerationBands, setShowGenerationBands] = useState(() => readPreference('csaladfa:generation-bands') !== 'false');
+  const [showBirthGenerationLabels, setShowBirthGenerationLabels] = useState(() => readPreference('csaladfa:birth-generation-labels') !== 'false');
   const [editorOpen, setEditorOpen] = useState(false);
   const [editorDirty, setEditorDirty] = useState(false);
   const [pendingNav, setPendingNav] = useState<PendingNavigation | null>(null);
@@ -44,11 +75,45 @@ export default function App() {
   const [backendVersionState, setBackendVersionState] = useState<BackendVersionState>({
     status: 'loading',
   });
+  const relativeGenerations = useMemo(
+    () => computeRelativeGenerations(allPersons, snapshot?.parent_child ?? [], snapshot?.unions ?? [], referencePersonId),
+    [allPersons, snapshot?.parent_child, snapshot?.unions, referencePersonId],
+  );
+
+  useEffect(() => {
+    writePreference('csaladfa:generation-bands', String(showGenerationBands));
+  }, [showGenerationBands]);
+
+  useEffect(() => {
+    writePreference('csaladfa:birth-generation-labels', String(showBirthGenerationLabels));
+  }, [showBirthGenerationLabels]);
+
+  useEffect(() => {
+    if (!snapshot || search.trim()) return;
+    const valid = allPersons.some((person) => person.id === referencePersonId);
+    if (!valid) {
+      const fallback = selectedId && allPersons.some((person) => person.id === selectedId)
+        ? selectedId
+        : allPersons[0]?.id ?? null;
+      setReferencePersonId(fallback);
+    }
+  }, [snapshot, allPersons, search, selectedId, referencePersonId]);
+
+  useEffect(() => {
+    if (referencePersonId) writePreference('csaladfa:g0-person', referencePersonId);
+    else removePreference('csaladfa:g0-person');
+  }, [referencePersonId]);
+
   const focusSeqRef = useRef(0);
+  const snapshotRequestSeqRef = useRef(0);
   const listEditorRef = useRef<HTMLElement | null>(null);
 
   const showToast = useCallback((message: string) => {
     setToast(message);
+  }, []);
+
+  const closeSettings = useCallback(() => {
+    setSettingsOpen(false);
   }, []);
 
   const showError = useCallback(
@@ -132,44 +197,53 @@ export default function App() {
 
   const loadSnapshot = useCallback(
     async (preferPersonId?: string, feedbackMessage?: string, query = search) => {
+      const requestId = ++snapshotRequestSeqRef.current;
       try {
         setModalError(null);
-        const snap = await familyApi.getTree(query);
+        const [snap, fullSnap] = await Promise.all([
+          familyApi.getTree(query),
+          query.trim() && feedbackMessage ? familyApi.getTree('').catch(() => null) : Promise.resolve(null),
+        ]);
+        if (requestId !== snapshotRequestSeqRef.current) return;
+
         setSnapshot(snap);
+        if (!query.trim()) setAllPersons(snap.persons);
+        else if (fullSnap) setAllPersons(fullSnap.persons);
 
         if (backendVersionState.status !== 'ready') {
           void loadBackendVersion();
         }
 
+        const peopleForSelection = fullSnap?.persons ?? (query.trim() ? allPersons : snap.persons);
         const candidateId =
-          preferPersonId && snap.persons.some((p) => p.id === preferPersonId)
+          preferPersonId && peopleForSelection.some((person) => person.id === preferPersonId)
             ? preferPersonId
-            : selectedId && snap.persons.some((p) => p.id === selectedId)
+            : selectedId && snap.persons.some((person) => person.id === selectedId)
               ? selectedId
               : snap.persons[0]?.id ?? null;
 
         setSelectedId(candidateId);
         if (candidateId) {
           const personBundle = await familyApi.getPersonBundle(candidateId);
+          if (requestId !== snapshotRequestSeqRef.current) return;
           setBundle(personBundle);
         } else {
           setBundle(null);
           setEditorOpen(false);
         }
 
-        if (feedbackMessage) {
-          showToast(feedbackMessage);
-        }
+        if (feedbackMessage) showToast(feedbackMessage);
       } catch (err) {
+        if (requestId !== snapshotRequestSeqRef.current) return;
         showError(err, {
           title: 'Betöltési hiba',
           onRetry: () => loadSnapshot(preferPersonId, feedbackMessage, query),
         });
       } finally {
-        setLoading(false);
+        if (requestId === snapshotRequestSeqRef.current) setLoading(false);
       }
     },
-    [backendVersionState.status, loadBackendVersion, search, selectedId, showError, showToast],
+    [allPersons, backendVersionState.status, loadBackendVersion, search, selectedId, showError, showToast],
   );
 
   useEffect(() => {
@@ -259,7 +333,7 @@ export default function App() {
         !e.altKey &&
         e.key.toLowerCase() === 'z';
       if (!isUndoCombo) return;
-      if (quickAdd || pendingNav || modalError) return;
+      if (quickAdd || pendingNav || modalError || settingsOpen) return;
       if (isEditableTarget(e.target)) return;
       if (!snapshot?.undo?.can_undo || undoBusy) return;
 
@@ -268,7 +342,7 @@ export default function App() {
     }
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [handleUndo, modalError, pendingNav, quickAdd, snapshot?.undo?.can_undo, undoBusy]);
+  }, [handleUndo, modalError, pendingNav, quickAdd, settingsOpen, snapshot?.undo?.can_undo, undoBusy]);
 
   async function handleSeedSample() {
     setModalError(null);
@@ -350,7 +424,16 @@ export default function App() {
             </button>
           </nav>
 
-          <div className="shrink-0">
+          <div className="flex shrink-0 items-center gap-2">
+            <button
+              type="button"
+              title="Családfa és generációs beállítások"
+              onClick={() => setSettingsOpen(true)}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50 whitespace-nowrap"
+            >
+              <Settings className="h-3.5 w-3.5" />
+              Beállítások
+            </button>
             <button
               type="button"
               title="Új személy felvétele a családfába"
@@ -408,6 +491,9 @@ export default function App() {
             <div className="min-w-0 flex-1">
               <FamilyTreeCanvas
                 persons={snapshot.persons}
+                relativeGenerations={relativeGenerations}
+                showGenerationBands={showGenerationBands}
+                showBirthGenerationLabels={showBirthGenerationLabels}
                 unions={snapshot.unions}
                 relations={snapshot.parent_child}
                 selectedId={selectedId}
@@ -597,6 +683,20 @@ export default function App() {
         backendState={backendVersionState}
         onRetryBackendVersion={() => void loadBackendVersion()}
       />
+
+      {settingsOpen && snapshot && (
+        <GenerationSettingsDialog
+          persons={allPersons}
+          isTopmost={!modalError}
+          referencePersonId={referencePersonId}
+          showBands={showGenerationBands}
+          showBirthGenerations={showBirthGenerationLabels}
+          onReferenceChange={setReferencePersonId}
+          onShowBandsChange={setShowGenerationBands}
+          onShowBirthGenerationsChange={setShowBirthGenerationLabels}
+          onClose={closeSettings}
+        />
+      )}
 
       {quickAdd && (
         <QuickAddModal

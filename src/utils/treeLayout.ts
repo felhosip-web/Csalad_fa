@@ -13,7 +13,7 @@ import {
 import { extractDisplayYear, formatHungarianDate } from './hungarian';
 
 export const CARD_WIDTH = 228;
-export const CARD_HEIGHT = 96;
+export const CARD_HEIGHT = 112;
 export const UNION_GAP = 92;
 export const SIBLING_GAP = 40;
 export const ROW_STEP = 212; // Alapértelmezett generációs lépésköz

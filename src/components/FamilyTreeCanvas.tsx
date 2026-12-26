@@ -18,6 +18,9 @@ import {
   UserPlus,
 } from 'lucide-react';
 import type { ParentChild, Person, UndoState, UnionRecord } from '../types/family';
+import type { RelativeGeneration } from '../utils/generations';
+import { computeGenerationBandSegments, formatGeneration } from '../utils/generations';
+import { classifyBirthGeneration, type BirthGenerationTone } from '../utils/birthGenerations';
 import { GENDER_LABELS } from '../types/family';
 import { formatCardYears, getInitials } from '../utils/hungarian';
 import {
@@ -32,6 +35,9 @@ interface FamilyTreeCanvasProps {
   persons: Person[];
   unions: UnionRecord[];
   relations: ParentChild[];
+  relativeGenerations: Record<string, RelativeGeneration>;
+  showGenerationBands: boolean;
+  showBirthGenerationLabels: boolean;
   selectedId: string | null;
   focusTrigger?: { personId: string; seq: number } | null;
   undoState?: UndoState;
@@ -42,6 +48,15 @@ interface FamilyTreeCanvasProps {
   onUndo: () => Promise<void>;
   onSeedSample: () => Promise<void>;
 }
+
+const BIRTH_GENERATION_BADGE_CLASSES: Record<BirthGenerationTone, string> = {
+  historical: 'bg-stone-100 text-stone-700',
+  nineteenth: 'bg-amber-100 text-amber-800',
+  'early-twentieth': 'bg-sky-100 text-sky-800',
+  postwar: 'bg-emerald-100 text-emerald-800',
+  modern: 'bg-violet-100 text-violet-800',
+  future: 'bg-cyan-100 text-cyan-800',
+};
 
 const MIN_SCALE = 0.35;
 const MAX_SCALE = 1.75;
@@ -86,6 +101,9 @@ export function FamilyTreeCanvas({
   persons,
   unions,
   relations,
+  relativeGenerations,
+  showGenerationBands,
+  showBirthGenerationLabels,
   selectedId,
   focusTrigger,
   undoState,
@@ -115,6 +133,11 @@ export function FamilyTreeCanvas({
   const layout = useMemo(
     () => computeFamilyTreeLayout(persons, unions, relations),
     [persons, unions, relations],
+  );
+
+  const generationBands = useMemo(
+    () => computeGenerationBandSegments(layout.nodes, relativeGenerations, CARD_WIDTH, CARD_HEIGHT),
+    [layout.nodes, relativeGenerations],
   );
 
   const activeFocusId = hoveredId ?? selectedId;
@@ -464,6 +487,30 @@ export function FamilyTreeCanvas({
           height: layout.height,
         }}
       >
+        {showGenerationBands && generationBands.map((band) => {
+          const bandClass = band.kind === 'reference'
+            ? 'bg-slate-200/45 border-slate-300/50'
+            : band.kind === 'ancestor'
+              ? 'bg-sky-100/45 border-sky-200/50'
+              : band.kind === 'descendant'
+                ? 'bg-emerald-100/40 border-emerald-200/50'
+                : band.kind === 'conflict'
+                  ? 'bg-amber-100/35 border-amber-200/50'
+                  : 'bg-slate-100/30 border-slate-200/40';
+          return (
+            <div
+              key={band.id}
+              aria-hidden="true"
+              className={`pointer-events-none absolute rounded-xl border ${bandClass}`}
+              style={{ left: band.left, top: band.top, height: band.height, width: band.width }}
+            >
+              <span className="absolute left-2 top-1 rounded bg-white/80 px-1.5 py-0.5 text-[10px] font-medium text-slate-500">
+                {band.label}
+              </span>
+            </div>
+          );
+        })}
+
         {/* Kapcsolati SVG réteg (gyűjtősínes vonalvezetés és kapcsolati középpontok) */}
         <svg
           width={layout.width}
@@ -702,6 +749,7 @@ export function FamilyTreeCanvas({
           const isInFocus = !focusSet || focusSet.personIds.has(person.id);
           const isDirectNeighbor = Boolean(focusSet && isInFocus && !isFocusedTarget);
           const years = formatCardYears(person);
+          const birthGeneration = classifyBirthGeneration(person.birth_date);
           const personUnions = unions
             .filter((u) => u.partner1_id === person.id || u.partner2_id === person.id)
             .map((u) => {
@@ -748,7 +796,7 @@ export function FamilyTreeCanvas({
                     onSelectPerson(person.id);
                   }
                 }}
-                className={`group flex h-[96px] w-full cursor-pointer items-center gap-3 rounded-xl border px-3.5 py-2.5 text-left transition-all ${genderCardAccent(
+                className={`group flex h-[112px] w-full cursor-pointer items-center gap-3 rounded-xl border px-3.5 py-2.5 text-left transition-all ${genderCardAccent(
                   person.gender,
                   isFocusedTarget,
                   isDirectNeighbor,
@@ -778,19 +826,38 @@ export function FamilyTreeCanvas({
                 )}
 
                 <div className="min-w-0 flex-1">
-                  <div className="truncate text-sm font-semibold text-slate-900">
-                    {person.full_name}
+                  <div className="flex min-w-0 items-center gap-1.5">
+                    <div className="min-w-0 flex-1 truncate text-sm font-semibold text-slate-900">
+                      {person.full_name}
+                    </div>
+                    {relativeGenerations[person.id]?.conflict ? (
+                      <span title="A személy több, eltérő generációs távolságú rokonsági útvonalon is elérhető G0-ból." className="shrink-0 rounded bg-amber-100 px-1.5 py-0.5 text-[10px] font-semibold text-amber-800">G!</span>
+                    ) : relativeGenerations[person.id]?.level !== null && relativeGenerations[person.id]?.level !== undefined ? (
+                      <span title="Generációs szint a beállított G0 referencia-személyhez képest." className="shrink-0 rounded bg-slate-100 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-slate-700">{formatGeneration(relativeGenerations[person.id].level!)}</span>
+                    ) : (
+                      <span title="Ehhez a személyhez nem vezet rokonsági útvonal a G0 referencia-személytől." className="shrink-0 rounded bg-slate-100 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-slate-500">G?</span>
+                    )}
                   </div>
                   {person.birth_name && person.birth_name !== person.full_name && (
                     <div className="truncate text-[11px] text-slate-500">
                       szül. {person.birth_name}
                     </div>
                   )}
-                  <div className="mt-1 flex items-center gap-1.5 text-xs text-slate-500">
-                    <span className="font-mono tabular-nums">{years}</span>
+                  <div className="mt-1 flex min-w-0 items-center gap-1.5 text-xs text-slate-500">
+                    <span className="shrink-0 font-mono tabular-nums">{years}</span>
                     <span aria-hidden="true">·</span>
-                    <span>{GENDER_LABELS[person.gender]}</span>
+                    <span className="truncate">{GENDER_LABELS[person.gender]}</span>
                   </div>
+                  {showBirthGenerationLabels && birthGeneration && (
+                    <div className="mt-1 flex min-w-0">
+                      <span
+                        title={`${birthGeneration.label} (${birthGeneration.range})`}
+                        className={`max-w-full truncate rounded px-1.5 py-0.5 text-[10px] font-semibold ${BIRTH_GENERATION_BADGE_CLASSES[birthGeneration.tone]}`}
+                      >
+                        {birthGeneration.shortLabel}
+                      </span>
+                    </div>
+                  )}
                 </div>
               </div>
 
