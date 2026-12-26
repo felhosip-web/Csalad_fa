@@ -32,7 +32,7 @@ export function classifyBirthGeneration(birthDate: string): BirthGeneration | nu
   const raw = (birthDate || '').trim();
   if (!raw || raw.startsWith('~')) return null;
 
-  const match = raw.match(/^(\\d{4})(?:-(\\d{2})(?:-(\\d{2}))?)?$/);
+  const match = raw.match(/^(\d{4})(?:-(\d{2})(?:-(\d{2}))?)?$/);
   if (!match) return null;
 
   const year = Number(match[1]);
