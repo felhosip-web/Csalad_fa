@@ -20,7 +20,7 @@ import {
 } from 'lucide-react';
 import type { ParentChild, Person, UndoState, UnionRecord } from '../types/family';
 import { GENDER_LABELS } from '../types/family';
-import { formatCardYears, getInitials } from '../utils/hungarian';
+import { formatCardYears, formatHungarianDate, getInitials } from '../utils/hungarian';
 import {
   CARD_HEIGHT,
   CARD_WIDTH,
@@ -888,6 +888,8 @@ export function FamilyTreeCanvas({
           const pedigreePathLabel =
             pedigreePathCount >= 1000 ? '1000+ út' : `${pedigreePathCount} út`;
           const years = formatCardYears(person);
+          const deathDateLabel = formatHungarianDate(person.death_date);
+          const isDeceased = !person.is_living || Boolean(person.death_date);
           const personUnions = unionsByPerson.get(person.id) ?? [];
 
           return (
@@ -962,8 +964,19 @@ export function FamilyTreeCanvas({
                 )}
 
                 <div className="min-w-0 flex-1">
-                  <div className="truncate text-sm font-semibold text-slate-900">
-                    {person.full_name}
+                  <div className="flex min-w-0 items-center gap-1">
+                    <div className="truncate text-sm font-semibold text-slate-900">
+                      {person.full_name}
+                    </div>
+                    {isDeceased && (
+                      <span
+                        title={deathDateLabel ? `Elhunyt · ${deathDateLabel}` : 'Elhunyt'}
+                        aria-label={deathDateLabel ? `Elhunyt: ${deathDateLabel}` : 'Elhunyt'}
+                        className="shrink-0 text-xs font-medium leading-none text-slate-400"
+                      >
+                        †
+                      </span>
+                    )}
                   </div>
                   {person.birth_name && person.birth_name !== person.full_name && (
                     <div className="truncate text-[11px] text-slate-500">
