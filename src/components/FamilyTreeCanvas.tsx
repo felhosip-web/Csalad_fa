@@ -25,6 +25,7 @@ import {
   CARD_WIDTH,
   computeFamilyTreeLayout,
   getDirectFocusSet,
+  getPedigreeCollapseSet,
 } from '../utils/treeLayout';
 import type { QuickAddMode } from './QuickAddModal';
 
@@ -119,9 +120,23 @@ export function FamilyTreeCanvas({
 
   const activeFocusId = hoveredId ?? selectedId;
 
+  const pedigreeCollapse = useMemo(
+    () => getPedigreeCollapseSet(selectedId, relations, layout),
+    [selectedId, relations, layout],
+  );
+
   const focusSet = useMemo(
-    () => getDirectFocusSet(activeFocusId, layout),
-    [activeFocusId, layout],
+    () => {
+      const directFocus = getDirectFocusSet(activeFocusId, layout);
+      if (!directFocus || pedigreeCollapse.personIds.size === 0) return directFocus;
+      return {
+        personIds: new Set([...directFocus.personIds, ...pedigreeCollapse.personIds]),
+        unionIds: new Set([...directFocus.unionIds, ...pedigreeCollapse.unionIds]),
+        edgeIds: new Set([...directFocus.edgeIds, ...pedigreeCollapse.edgeIds]),
+        busIds: new Set([...directFocus.busIds, ...pedigreeCollapse.busIds]),
+      };
+    },
+    [activeFocusId, layout, pedigreeCollapse],
   );
 
   const fitToView = useCallback(() => {
@@ -701,6 +716,10 @@ export function FamilyTreeCanvas({
           const isFocusedTarget = person.id === activeFocusId;
           const isInFocus = !focusSet || focusSet.personIds.has(person.id);
           const isDirectNeighbor = Boolean(focusSet && isInFocus && !isFocusedTarget);
+          const pedigreePathCount = pedigreeCollapse.pathCounts.get(person.id) ?? 0;
+          const isCollapsedAncestor = pedigreePathCount > 1;
+          const pedigreePathLabel =
+            pedigreePathCount >= 1000 ? '1000+ út' : `${pedigreePathCount} út`;
           const years = formatCardYears(person);
           const personUnions = unions
             .filter((u) => u.partner1_id === person.id || u.partner2_id === person.id)
@@ -729,6 +748,14 @@ export function FamilyTreeCanvas({
                 isInFocus ? 'opacity-100' : 'opacity-40 hover:opacity-85'
               }`}
             >
+              {isCollapsedAncestor && (
+                <span
+                  title={`Közös vér szerinti ős: legalább ${pedigreePathLabel} vezet hozzá a kijelölt személytől.`}
+                  className="absolute -top-2 right-2 z-10 rounded-full border border-amber-300 bg-amber-100 px-2 py-0.5 text-[10px] font-semibold leading-4 text-amber-900 shadow-sm"
+                >
+                  Közös ős · {pedigreePathLabel}
+                </span>
+              )}
               <div
                 role="button"
                 tabIndex={0}
@@ -898,6 +925,13 @@ export function FamilyTreeCanvas({
           </span>
           <span aria-hidden="true">·</span>
           <span>Rámutatással vagy kattintással kiemeled a közvetlen kapcsolatokat</span>
+          <span aria-hidden="true">·</span>
+          <span className="inline-flex items-center gap-1.5">
+            <span className="rounded-full border border-amber-300 bg-amber-100 px-1.5 py-0.5 text-[10px] font-semibold text-amber-900">
+              Közös ős
+            </span>
+            <span>Több vér szerinti útvonal</span>
+          </span>
         </div>
       )}
     </div>
