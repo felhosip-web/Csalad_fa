@@ -479,10 +479,12 @@ export function FamilyTreeCanvas({
             return item?.conflict ? 'conflict' : item?.level === null || item?.level === undefined ? 'unknown' : String(item.level);
           }));
           const onlyLevel = levels.size === 1 ? [...levels][0] : 'mixed';
+          const numericLevel = Number(onlyLevel);
+          const hasNumericLevel = onlyLevel !== '' && Number.isInteger(numericLevel);
           const bandClass = onlyLevel === '0' ? 'bg-slate-200/45 border-slate-300/50' :
-            /^\\d+$/.test(onlyLevel) ? 'bg-sky-100/45 border-sky-200/50' :
-            /^-\\d+$/.test(onlyLevel) ? 'bg-emerald-100/40 border-emerald-200/50' : 'bg-slate-100/30 border-slate-200/40';
-          const bandLabel = /^-?\\d+$/.test(onlyLevel) ? formatGeneration(Number(onlyLevel)) : onlyLevel === 'conflict' ? 'Eltérő útvonalak' : onlyLevel === 'unknown' ? 'Nem kapcsolódik G0-hoz' : 'Vegyes generációs szint';
+            hasNumericLevel && numericLevel > 0 ? 'bg-sky-100/45 border-sky-200/50' :
+            hasNumericLevel && numericLevel < 0 ? 'bg-emerald-100/40 border-emerald-200/50' : 'bg-slate-100/30 border-slate-200/40';
+          const bandLabel = hasNumericLevel ? formatGeneration(numericLevel) : onlyLevel === 'conflict' ? 'Eltérő útvonalak' : onlyLevel === 'unknown' ? 'Nem kapcsolódik G0-hoz' : 'Vegyes generációs szint';
           return <div key={row} aria-hidden="true" className={`pointer-events-none absolute left-0 rounded-xl border ${bandClass}`} style={{ top, height: bottom - top, width: layout.width }}><span className="absolute left-2 top-1 rounded bg-white/80 px-1.5 py-0.5 text-[10px] font-medium text-slate-500">{bandLabel}</span></div>;
         })}
 
