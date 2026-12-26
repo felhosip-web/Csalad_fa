@@ -50,7 +50,7 @@ export default function App() {
     status: 'loading',
   });
   const relativeGenerations = useMemo(
-    () => computeRelativeGenerations(snapshot?.persons ?? [], snapshot?.parent_child ?? [], referencePersonId),
+    () => computeRelativeGenerations(snapshot?.persons ?? [], snapshot?.parent_child ?? [], snapshot?.unions ?? [], referencePersonId),
     [snapshot?.persons, snapshot?.parent_child, referencePersonId],
   );
 
