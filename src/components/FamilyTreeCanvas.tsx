@@ -13,6 +13,7 @@ import {
   Minus,
   Pencil,
   Plus,
+  Printer,
   Search,
   Sparkles,
   Undo2,
@@ -35,6 +36,7 @@ interface FamilyTreeCanvasProps {
   unions: UnionRecord[];
   relations: ParentChild[];
   selectedId: string | null;
+  onPrint: () => void;
   focusTrigger?: { personId: string; seq: number } | null;
   undoState?: UndoState;
   undoBusy?: boolean;
@@ -112,6 +114,7 @@ export function FamilyTreeCanvas({
   unions,
   relations,
   selectedId,
+  onPrint,
   focusTrigger,
   undoState,
   undoBusy = false,
@@ -538,7 +541,7 @@ export function FamilyTreeCanvas({
         </div>
       </div>
 
-      {/* Jobb felső vezérlősáv: Visszavonás + Nagyítás + Teljes fa nézet */}
+      {/* Jobb felső vezérlősáv: visszavonás, nagyítás, nyomtatás és teljes fa nézet */}
       <div
         data-canvas-ui="true"
         className="absolute right-4 top-4 z-20 flex flex-wrap items-center gap-2"
@@ -585,6 +588,17 @@ export function FamilyTreeCanvas({
             <Plus className="h-3.5 w-3.5" />
           </button>
         </div>
+
+        <button
+          type="button"
+          onClick={onPrint}
+          title="A teljes családfa nyomtatása vagy PDF-be mentése"
+          aria-label="Nyomtatás vagy PDF mentése"
+          className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs font-medium text-slate-700 shadow-sm hover:bg-slate-50 whitespace-nowrap shrink-0"
+        >
+          <Printer className="h-3.5 w-3.5" />
+          Nyomtatás
+        </button>
 
         <button
           type="button"

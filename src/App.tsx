@@ -4,6 +4,7 @@ import { familyApi } from './api/client';
 import { ConfirmDialog } from './components/ConfirmDialog';
 import { ErrorModal } from './components/ErrorModal';
 import { FamilyTreeCanvas } from './components/FamilyTreeCanvas';
+import { FamilyTreePrintDialog } from './components/FamilyTreePrintDialog';
 import { Footer, type BackendVersionState } from './components/Footer';
 import { PackagePanel } from './components/PackagePanel';
 import { PersonEditorDrawer } from './components/PersonEditorDrawer';
@@ -40,6 +41,7 @@ export default function App() {
   const [modalError, setModalError] = useState<AppErrorInfo | null>(null);
   const [toast, setToast] = useState<string | null>(null);
   const [quickAdd, setQuickAdd] = useState<QuickAddMode | null>(null);
+  const [printDialogOpen, setPrintDialogOpen] = useState(false);
   const [focusTrigger, setFocusTrigger] = useState<{ personId: string; seq: number } | null>(null);
   const [backendVersionState, setBackendVersionState] = useState<BackendVersionState>({
     status: 'loading',
@@ -411,6 +413,7 @@ export default function App() {
                 unions={snapshot.unions}
                 relations={snapshot.parent_child}
                 selectedId={selectedId}
+                onPrint={() => setPrintDialogOpen(true)}
                 focusTrigger={focusTrigger}
                 undoState={snapshot.undo}
                 undoBusy={undoBusy}
@@ -599,6 +602,17 @@ export default function App() {
         backendState={backendVersionState}
         onRetryBackendVersion={() => void loadBackendVersion()}
       />
+
+      {snapshot && (
+        <FamilyTreePrintDialog
+          open={printDialogOpen}
+          treeName={snapshot.meta.tree_name}
+          persons={snapshot.persons}
+          unions={snapshot.unions}
+          relations={snapshot.parent_child}
+          onClose={() => setPrintDialogOpen(false)}
+        />
+      )}
 
       {quickAdd && (
         <QuickAddModal
