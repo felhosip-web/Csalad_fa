@@ -18,6 +18,8 @@ import {
   UserPlus,
 } from 'lucide-react';
 import type { ParentChild, Person, UndoState, UnionRecord } from '../types/family';
+import type { RelativeGeneration } from '../utils/generations';
+import { formatGeneration } from '../utils/generations';
 import { GENDER_LABELS } from '../types/family';
 import { formatCardYears, getInitials } from '../utils/hungarian';
 import {
@@ -32,6 +34,8 @@ interface FamilyTreeCanvasProps {
   persons: Person[];
   unions: UnionRecord[];
   relations: ParentChild[];
+  relativeGenerations: Record<string, RelativeGeneration>;
+  showGenerationBands: boolean;
   selectedId: string | null;
   focusTrigger?: { personId: string; seq: number } | null;
   undoState?: UndoState;
@@ -86,6 +90,8 @@ export function FamilyTreeCanvas({
   persons,
   unions,
   relations,
+  relativeGenerations,
+  showGenerationBands,
   selectedId,
   focusTrigger,
   undoState,
@@ -464,6 +470,22 @@ export function FamilyTreeCanvas({
           height: layout.height,
         }}
       >
+        {showGenerationBands && [...new Set(layout.nodes.map((node) => node.generation))].map((row) => {
+          const rowNodes = layout.nodes.filter((node) => node.generation === row);
+          const top = Math.min(...rowNodes.map((node) => node.y)) - 14;
+          const bottom = Math.max(...rowNodes.map((node) => node.y + CARD_HEIGHT)) + 14;
+          const levels = new Set(rowNodes.map((node) => {
+            const item = relativeGenerations[node.person.id];
+            return item?.conflict ? 'conflict' : item?.level === null || item?.level === undefined ? 'unknown' : String(item.level);
+          }));
+          const onlyLevel = levels.size === 1 ? [...levels][0] : 'mixed';
+          const bandClass = onlyLevel === '0' ? 'bg-slate-200/45 border-slate-300/50' :
+            onlyLevel.startsWith('') && /^\\d+$/.test(onlyLevel) ? 'bg-sky-100/45 border-sky-200/50' :
+            /^-\\d+$/.test(onlyLevel) ? 'bg-emerald-100/40 border-emerald-200/50' : 'bg-slate-100/30 border-slate-200/40';
+          const bandLabel = /^-?\\d+$/.test(onlyLevel) ? formatGeneration(Number(onlyLevel)) : onlyLevel === 'conflict' ? 'Eltérő útvonalak' : onlyLevel === 'unknown' ? 'Nem kapcsolódik G0-hoz' : 'Vegyes generációs szint';
+          return <div key={row} aria-hidden="true" className={`pointer-events-none absolute left-0 rounded-xl border ${bandClass}`} style={{ top, height: bottom - top, width: layout.width }}><span className="absolute left-2 top-1 rounded bg-white/80 px-1.5 py-0.5 text-[10px] font-medium text-slate-500">{bandLabel}</span></div>;
+        })}
+
         {/* Kapcsolati SVG réteg (gyűjtősínes vonalvezetés és kapcsolati középpontok) */}
         <svg
           width={layout.width}
@@ -778,8 +800,17 @@ export function FamilyTreeCanvas({
                 )}
 
                 <div className="min-w-0 flex-1">
-                  <div className="truncate text-sm font-semibold text-slate-900">
-                    {person.full_name}
+                  <div className="flex min-w-0 items-center gap-1.5">
+                    <div className="min-w-0 flex-1 truncate text-sm font-semibold text-slate-900">
+                      {person.full_name}
+                    </div>
+                    {relativeGenerations[person.id]?.conflict ? (
+                      <span title="A személy több, eltérő generációs távolságú rokonsági útvonalon is elérhető G0-ból." className="shrink-0 rounded bg-amber-100 px-1.5 py-0.5 text-[10px] font-semibold text-amber-800">G!</span>
+                    ) : relativeGenerations[person.id]?.level !== null && relativeGenerations[person.id]?.level !== undefined ? (
+                      <span title="Generációs szint a beállított G0 referencia-személyhez képest." className="shrink-0 rounded bg-slate-100 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-slate-700">{formatGeneration(relativeGenerations[person.id].level!)}</span>
+                    ) : (
+                      <span title="Ehhez a személyhez nem vezet rokonsági útvonal a G0 referencia-személytől." className="shrink-0 rounded bg-slate-100 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-slate-500">G?</span>
+                    )}
                   </div>
                   {person.birth_name && person.birth_name !== person.full_name && (
                     <div className="truncate text-[11px] text-slate-500">
