@@ -28,15 +28,40 @@ function isEditableTarget(target: EventTarget | null): boolean {
   return Boolean(target.closest('[contenteditable="true"]'));
 }
 
+function readPreference(key: string): string | null {
+  try {
+    return window.localStorage.getItem(key);
+  } catch {
+    return null;
+  }
+}
+
+function writePreference(key: string, value: string): void {
+  try {
+    window.localStorage.setItem(key, value);
+  } catch {
+    // Display preferences are optional; keep the in-memory state when storage is unavailable.
+  }
+}
+
+function removePreference(key: string): void {
+  try {
+    window.localStorage.removeItem(key);
+  } catch {
+    // A failed preference cleanup must not interrupt family-tree operations.
+  }
+}
+
 export default function App() {
   const [tab, setTab] = useState<TabView>('tree');
   const [snapshot, setSnapshot] = useState<TreeSnapshot | null>(null);
+  const [allPersons, setAllPersons] = useState<TreeSnapshot['persons']>([]);
   const [search, setSearch] = useState('');
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [settingsOpen, setSettingsOpen] = useState(false);
-  const [referencePersonId, setReferencePersonId] = useState<string | null>(() => localStorage.getItem('csaladfa:g0-person'));
-  const [showGenerationBands, setShowGenerationBands] = useState(() => localStorage.getItem('csaladfa:generation-bands') !== 'false');
-  const [showBirthGenerationLabels, setShowBirthGenerationLabels] = useState(() => localStorage.getItem('csaladfa:birth-generation-labels') !== 'false');
+  const [referencePersonId, setReferencePersonId] = useState<string | null>(() => readPreference('csaladfa:g0-person'));
+  const [showGenerationBands, setShowGenerationBands] = useState(() => readPreference('csaladfa:generation-bands') !== 'false');
+  const [showBirthGenerationLabels, setShowBirthGenerationLabels] = useState(() => readPreference('csaladfa:birth-generation-labels') !== 'false');
   const [editorOpen, setEditorOpen] = useState(false);
   const [editorDirty, setEditorDirty] = useState(false);
   const [pendingNav, setPendingNav] = useState<PendingNavigation | null>(null);
@@ -56,27 +81,27 @@ export default function App() {
   );
 
   useEffect(() => {
-    localStorage.setItem('csaladfa:generation-bands', String(showGenerationBands));
+    writePreference('csaladfa:generation-bands', String(showGenerationBands));
   }, [showGenerationBands]);
 
   useEffect(() => {
-    localStorage.setItem('csaladfa:birth-generation-labels', String(showBirthGenerationLabels));
+    writePreference('csaladfa:birth-generation-labels', String(showBirthGenerationLabels));
   }, [showBirthGenerationLabels]);
 
   useEffect(() => {
-    if (!snapshot) return;
-    const valid = snapshot.persons.some((person) => person.id === referencePersonId);
+    if (!snapshot || search.trim()) return;
+    const valid = allPersons.some((person) => person.id === referencePersonId);
     if (!valid) {
-      const fallback = selectedId && snapshot.persons.some((person) => person.id === selectedId)
+      const fallback = selectedId && allPersons.some((person) => person.id === selectedId)
         ? selectedId
-        : snapshot.persons[0]?.id ?? null;
+        : allPersons[0]?.id ?? null;
       setReferencePersonId(fallback);
     }
-  }, [snapshot, selectedId, referencePersonId]);
+  }, [snapshot, allPersons, search, selectedId, referencePersonId]);
 
   useEffect(() => {
-    if (referencePersonId) localStorage.setItem('csaladfa:g0-person', referencePersonId);
-    else localStorage.removeItem('csaladfa:g0-person');
+    if (referencePersonId) writePreference('csaladfa:g0-person', referencePersonId);
+    else removePreference('csaladfa:g0-person');
   }, [referencePersonId]);
 
   const focusSeqRef = useRef(0);
@@ -171,6 +196,7 @@ export default function App() {
         setModalError(null);
         const snap = await familyApi.getTree(query);
         setSnapshot(snap);
+        if (!query.trim()) setAllPersons(snap.persons);
 
         if (backendVersionState.status !== 'ready') {
           void loadBackendVersion();
@@ -647,7 +673,7 @@ export default function App() {
 
       {settingsOpen && snapshot && (
         <GenerationSettingsDialog
-          persons={snapshot.persons}
+          persons={allPersons.length > 0 ? allPersons : snapshot.persons}
           referencePersonId={referencePersonId}
           showBands={showGenerationBands}
           showBirthGenerations={showBirthGenerationLabels}
