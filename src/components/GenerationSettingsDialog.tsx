@@ -45,11 +45,12 @@ export function GenerationSettingsDialog({
   useEffect(() => {
     const dialog = dialogRef.current;
     if (!dialog) return;
+    const activeDialog = dialog;
     const previouslyFocused = document.activeElement instanceof HTMLElement
       ? document.activeElement
       : null;
     const getFocusable = () => Array.from(
-      dialog.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR),
+      activeDialog.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR),
     ).filter((element) => element.getAttribute('aria-hidden') !== 'true');
 
     function handleKeyDown(event: KeyboardEvent) {
@@ -64,16 +65,16 @@ export function GenerationSettingsDialog({
       const focusable = getFocusable();
       if (focusable.length === 0) {
         event.preventDefault();
-        dialog.focus();
+        activeDialog.focus();
         return;
       }
       const first = focusable[0];
       const last = focusable[focusable.length - 1];
       const active = document.activeElement;
-      if (event.shiftKey && (active === first || !dialog.contains(active))) {
+      if (event.shiftKey && (active === first || !activeDialog.contains(active))) {
         event.preventDefault();
         last.focus();
-      } else if (!event.shiftKey && (active === last || !dialog.contains(active))) {
+      } else if (!event.shiftKey && (active === last || !activeDialog.contains(active))) {
         event.preventDefault();
         first.focus();
       }

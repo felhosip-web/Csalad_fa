@@ -202,7 +202,7 @@ export default function App() {
         setModalError(null);
         const [snap, fullSnap] = await Promise.all([
           familyApi.getTree(query),
-          query.trim() && feedbackMessage ? familyApi.getTree('') : Promise.resolve(null),
+          query.trim() && feedbackMessage ? familyApi.getTree('').catch(() => null) : Promise.resolve(null),
         ]);
         if (requestId !== snapshotRequestSeqRef.current) return;
 

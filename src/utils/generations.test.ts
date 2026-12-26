@@ -265,3 +265,22 @@ test('preserves the entry articulation and unrelated branches below an inconsist
   assert.equal(result.attached.conflict, true);
   assert.deepEqual(result.unrelated, { level: -2, conflict: false });
 });
+
+
+test('handles a large reconvergent family graph without repeated-path expansion', () => {
+  const branchCount = 400;
+  const branchIds = Array.from({ length: branchCount }, (_, index) => `branch-${index}`);
+  const persons = ['root', 'join', ...branchIds].map(person);
+  const relations = [
+    relation('root', 'join'),
+    ...branchIds.flatMap((id) => [
+      relation('root', id),
+      relation(id, 'join'),
+    ]),
+  ];
+
+  const result = computeRelativeGenerations(persons, relations, [], 'root');
+  assert.deepEqual(result.root, { level: 0, conflict: false });
+  assert.equal(result.join.conflict, true);
+  for (const id of branchIds) assert.equal(result[id].conflict, true, id);
+});
