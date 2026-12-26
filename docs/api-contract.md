@@ -11,6 +11,14 @@ Alapértelmezett helyi cím: `http://127.0.0.1:8001` (vagy a Vite/Express proxy-
 - `POST /api/package/import` — `.ftree` fájl feltöltése (`multipart/form-data` vagy bináris törzs), validálása és betöltése.
 - `POST /api/package/new` — `{ "tree_name": "..." }` — Üres családfa létrehozása.
 - `POST /api/package/seed-sample` — Több házasságot és féltestvért bemutató minta családfa betöltése.
+- `GET /api/storage/b2` — B2 beállítások metaadatai; titkos kulcsot soha nem ad vissza.
+- `PATCH /api/storage/b2` — B2 engedélyezése és beállítása; az `application_key` csak bejövő adat, az operációs rendszer hitelesítőadat-tárába kerül.
+- `POST /api/storage/b2/test` — Kapcsolat- és jogosultságellenőrzés.
+- `GET /api/storage/b2/backups` — Mentések listázása az engedélyezett bucket és prefix alatt.
+- `POST /api/storage/b2/backups` — Teljes `.ftree` mentés feltöltése.
+- `POST /api/storage/b2/restore` — `{ "file_name": "..." }` — Megadott B2-mentés ellenőrzése és visszatöltése az aktív családfába.
+- `DELETE /api/storage/b2` — B2-kapcsolat eltávolítása és az alkalmazáskulcs törlése a hitelesítőadat-tárból.
+- A B2-beállításokat módosító és mentést betöltő végpontok csak helyi alkalmazás-eredetű kérést fogadnak.
 
 ## Személyek (`persons`)
 

@@ -96,6 +96,8 @@ def main() -> int:
         f"{schema_sql}{os.pathsep}backend",
         "--collect-submodules",
         "backend",
+        "--collect-all",
+        "keyring",
         "--hidden-import",
         "PIL.Image",
         "--hidden-import",

@@ -8,6 +8,7 @@ import sqlite3
 import tempfile
 from typing import Any
 
+from .cloud_storage import BackblazeB2Storage
 from .db import connect_sqlite
 from .gedcom import export_gedcom_text, parse_gedcom_bytes
 from .media import (
@@ -56,6 +57,7 @@ class FamilyTreeService:
     def __init__(self, workspace_dir: str | Path) -> None:
         self.workspace_dir = Path(workspace_dir)
         self.db_path = initialize_workspace(self.workspace_dir)
+        self.b2_storage = BackblazeB2Storage(self.workspace_dir)
         self._undo_stack: list[_UndoSnapshot] = []
 
     def _repo(self) -> tuple[Any, FamilyRepository]:
@@ -800,6 +802,36 @@ class FamilyTreeService:
             "tree": self.get_tree_snapshot(),
             "warning": warning,
         }
+
+    def get_b2_settings(self) -> dict[str, Any]:
+        return self.b2_storage.get_settings()
+
+    def save_b2_settings(self, payload: dict[str, Any]) -> dict[str, Any]:
+        return self.b2_storage.save_settings(payload)
+
+    def test_b2_connection(self) -> dict[str, Any]:
+        return self.b2_storage.test_connection()
+
+    def list_b2_backups(self) -> list[dict[str, Any]]:
+        return self.b2_storage.list_backups()
+
+    def create_b2_backup(self) -> dict[str, Any]:
+        with tempfile.TemporaryDirectory(prefix="ftree_b2_upload_") as tmp_dir:
+            archive_path = Path(tmp_dir) / "backup.ftree"
+            self.export_package(archive_path)
+            tree_name = str(self.get_tree_snapshot()["meta"]["tree_name"])
+            return self.b2_storage.upload_backup(tree_name, archive_path)
+
+    def restore_b2_backup(self, file_name: str) -> dict[str, Any]:
+        with tempfile.TemporaryDirectory(prefix="ftree_b2_download_") as tmp_dir:
+            archive_path = Path(tmp_dir) / "restore.ftree"
+            self.b2_storage.download_backup(file_name, archive_path)
+            restored = self.import_package(archive_path)
+        restored["backup"] = {"file_name": file_name}
+        return restored
+
+    def disconnect_b2(self) -> None:
+        self.b2_storage.disconnect()
 
     def export_gedcom(self) -> str:
         conn, repo = self._repo()
