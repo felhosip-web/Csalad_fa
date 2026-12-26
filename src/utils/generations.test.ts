@@ -39,6 +39,58 @@ test('formats signed levels', () => {
   assert.equal(formatGeneration(-3), 'G-3');
 });
 
+test('keeps G0 and an attached branch stable when another branch forms a cycle', () => {
+  const result = computeRelativeGenerations(
+    ['root', 'a', 'x', 'leaf', 'below-x'].map(person),
+    [
+      relation('root', 'a'),
+      relation('a', 'x'),
+      relation('root', 'x'),
+      relation('root', 'leaf'),
+      relation('x', 'below-x'),
+    ],
+    [],
+    'root',
+  );
+
+  assert.deepEqual(result.root, { level: 0, conflict: false });
+  assert.equal(result.a.conflict, true);
+  assert.equal(result.x.conflict, true);
+  assert.equal(result['below-x'].conflict, true);
+  assert.deepEqual(result.leaf, { level: -1, conflict: false });
+});
+
+test('handles prototype-like person IDs without inherited object-key collisions', () => {
+  const result = computeRelativeGenerations(
+    ['root', 'constructor', '__proto__'].map(person),
+    [relation('root', 'constructor'), relation('root', '__proto__')],
+    [],
+    'root',
+  );
+
+  assert.equal(Object.getPrototypeOf(result), null);
+  assert.deepEqual(result.constructor, { level: -1, conflict: false });
+  assert.deepEqual(result['__proto__'], { level: -1, conflict: false });
+
+  const unknownReference = computeRelativeGenerations(
+    ['root'].map(person),
+    [],
+    [],
+    'constructor',
+  );
+  assert.deepEqual(unknownReference.root, { level: null, conflict: false });
+});
+
+test('traverses a long family line with bounded linear graph work', () => {
+  const ids = Array.from({ length: 1500 }, (_, index) => `person-${index}`);
+  const relations = ids.slice(1).map((id, index) => relation(ids[index], id));
+  const result = computeRelativeGenerations(ids.map(person), relations, [], ids[0]);
+
+  assert.equal(result[ids[0]].level, 0);
+  assert.equal(result[ids[ids.length - 1]].level, -(ids.length - 1));
+  assert.equal(result[ids[ids.length - 1]].conflict, false);
+});
+
 
 test('classifies historical birth years and every modern generation boundary', () => {
   const cases: Array<[string, string | null]> = [
