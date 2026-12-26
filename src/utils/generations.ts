@@ -1,4 +1,4 @@
-import type { ParentChild, Person } from '../types/family';
+import type { ParentChild, Person, UnionRecord } from '../types/family';
 
 export interface RelativeGeneration {
   level: number | null;
@@ -7,13 +7,14 @@ export interface RelativeGeneration {
 
 /**
  * Computes signed generation distance from a selected G0 person.
- * Parents are +1, children are -1; partner links are deliberately ignored.
+ * Parents are +1, children are -1; partners remain on the same level (0).
  * Every reachable path is considered (bounded by the number of people) so
  * pedigree collapse / inconsistent paths are surfaced instead of guessed.
  */
 export function computeRelativeGenerations(
   persons: Person[],
   relations: ParentChild[],
+  unions: UnionRecord[],
   referencePersonId: string | null,
 ): Record<string, RelativeGeneration> {
   const result: Record<string, RelativeGeneration> = {};
@@ -26,6 +27,12 @@ export function computeRelativeGenerations(
     if (!adjacent.has(relation.parent_id) || !adjacent.has(relation.child_id)) continue;
     adjacent.get(relation.parent_id)!.push({ id: relation.child_id, delta: -1 });
     adjacent.get(relation.child_id)!.push({ id: relation.parent_id, delta: 1 });
+  }
+
+  for (const union of unions) {
+    if (!union.partner2_id || !adjacent.has(union.partner1_id) || !adjacent.has(union.partner2_id)) continue;
+    adjacent.get(union.partner1_id)!.push({ id: union.partner2_id, delta: 0 });
+    adjacent.get(union.partner2_id)!.push({ id: union.partner1_id, delta: 0 });
   }
 
   const levels = new Map<string, Set<number>>();
