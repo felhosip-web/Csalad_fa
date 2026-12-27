@@ -201,7 +201,7 @@ export function FamilyTreeCanvas({
     const observer = new ResizeObserver(updateSize);
     observer.observe(element);
     return () => observer.disconnect();
-  }, []);
+  }, [persons.length]);
 
   const viewportBounds = useMemo<ViewportBounds | null>(() => {
     if (viewportSize.width <= 0 || viewportSize.height <= 0) return null;

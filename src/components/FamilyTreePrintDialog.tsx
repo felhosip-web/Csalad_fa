@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { Printer, X } from 'lucide-react';
 import type { ParentChild, Person, UnionRecord } from '../types/family';
 import { GENDER_LABELS } from '../types/family';
@@ -36,6 +36,7 @@ export function FamilyTreePrintDialog({
   const [includeExactDates, setIncludeExactDates] = useState(true);
   const [includeTitle, setIncludeTitle] = useState(true);
   const [printActive, setPrintActive] = useState(false);
+  const dialogRef = useRef<HTMLElement | null>(null);
 
   const layout = useMemo(
     () => computeFamilyTreeLayout(persons, unions, relations),
@@ -55,6 +56,22 @@ export function FamilyTreePrintDialog({
   );
   const chartWidth = layout.width * scale;
   const chartHeight = layout.height * scale;
+
+  useEffect(() => {
+    if (!open) return;
+    const dialog = dialogRef.current;
+    dialog?.querySelector<HTMLElement>('button')?.focus();
+    function trapFocus(event: KeyboardEvent) {
+      if (event.key !== 'Tab' || !dialog) return;
+      const controls = [...dialog.querySelectorAll<HTMLElement>('button:not([disabled]), input:not([disabled]), select:not([disabled]), [tabindex]:not([tabindex="-1"])')];
+      if (controls.length === 0) return;
+      const first = controls[0], last = controls[controls.length - 1];
+      if (event.shiftKey && document.activeElement === first) { event.preventDefault(); last.focus(); }
+      else if (!event.shiftKey && document.activeElement === last) { event.preventDefault(); first.focus(); }
+    }
+    window.addEventListener('keydown', trapFocus, true);
+    return () => window.removeEventListener('keydown', trapFocus, true);
+  }, [open]);
 
   useEffect(() => {
     if (!printActive) return;
@@ -77,6 +94,7 @@ export function FamilyTreePrintDialog({
       {open && !printActive && (
         <div className="family-tree-print-settings fixed inset-0 z-[70] flex items-center justify-center bg-slate-950/45 p-4">
           <section
+            ref={dialogRef}
             role="dialog"
             aria-modal="true"
             aria-labelledby="tree-print-title"

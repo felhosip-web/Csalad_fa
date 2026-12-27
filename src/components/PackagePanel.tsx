@@ -276,6 +276,7 @@ export function PackagePanel({ meta, onRefresh, onError }: PackagePanelProps) {
         }
       }
     } catch (err) {
+      await refreshB2SettingsAfterError();
       onError(err, {
         title: 'B2 beállítási hiba',
         fallbackMessage: 'Nem sikerült elmenteni a Backblaze B2 beállításait.',
@@ -293,6 +294,7 @@ export function PackagePanel({ meta, onRefresh, onError }: PackagePanelProps) {
       const result = await familyApi.listB2Backups();
       setB2Backups(result.backups);
     } catch (err) {
+      await refreshB2SettingsAfterError();
       onError(err, {
         title: 'B2-kapcsolati hiba',
         fallbackMessage: 'Nem sikerült csatlakozni a Backblaze B2-tárhelyhez.',
@@ -308,6 +310,7 @@ export function PackagePanel({ meta, onRefresh, onError }: PackagePanelProps) {
       const result = await familyApi.listB2Backups();
       setB2Backups(result.backups);
     } catch (err) {
+      await refreshB2SettingsAfterError();
       onError(err, {
         title: 'B2-mentések betöltési hiba',
         fallbackMessage: 'Nem sikerült lekérni a Backblaze B2-ben tárolt mentéseket.',
@@ -325,6 +328,7 @@ export function PackagePanel({ meta, onRefresh, onError }: PackagePanelProps) {
       setB2Backups(result.backups);
       await onRefresh(undefined, `A családfa mentése elkészült a Backblaze B2-ben: ${backup.file_name}.`);
     } catch (err) {
+      await refreshB2SettingsAfterError();
       onError(err, {
         title: 'B2-mentési hiba',
         fallbackMessage: 'Nem sikerült feltölteni a családfa mentését a Backblaze B2-be.',
@@ -334,15 +338,20 @@ export function PackagePanel({ meta, onRefresh, onError }: PackagePanelProps) {
     }
   }
 
+  async function refreshB2SettingsAfterError() {
+    try { setB2Settings(await familyApi.getB2Settings()); } catch { /* retain original error */ }
+  }
+
   async function executeB2Restore(backup: B2Backup) {
     setBusy(true);
     try {
       const result = await familyApi.restoreB2Backup(backup.file_name);
       setTreeName(result.meta.tree_name);
-      if (result.warning) setImportWarning(result.warning);
+      setImportWarning(result.warning ?? null);
       setConfirmAction(null);
       await onRefresh(undefined, `Családfa betöltve a B2-mentésből: ${result.meta.tree_name}.`);
     } catch (err) {
+      await refreshB2SettingsAfterError();
       setConfirmAction(null);
       onError(err, {
         title: 'B2-mentés megnyitási hiba',
@@ -370,6 +379,7 @@ export function PackagePanel({ meta, onRefresh, onError }: PackagePanelProps) {
       setB2Backups([]);
       setConfirmAction(null);
     } catch (err) {
+      await refreshB2SettingsAfterError();
       setConfirmAction(null);
       onError(err, {
         title: 'B2-kapcsolat bontási hiba',

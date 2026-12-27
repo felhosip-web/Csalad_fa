@@ -1341,6 +1341,7 @@ export function PersonEditorDrawer({
       {duplicateMatches && (
         <DuplicateWarningDialog
           matches={duplicateMatches}
+          confirmLabel="Mentés a módosításokkal"
           onCancel={() => setDuplicateMatches(null)}
           onConfirm={() => {
             setDuplicateMatches(null);
