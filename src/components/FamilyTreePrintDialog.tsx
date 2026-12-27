@@ -75,8 +75,10 @@ export function FamilyTreePrintDialog({
 
   useEffect(() => {
     if (!printActive) return;
+    document.body.classList.add('family-tree-print-active');
     const timer = window.setTimeout(() => window.print(), 100);
     const finishPrint = () => {
+      document.body.classList.remove('family-tree-print-active');
       setPrintActive(false);
       onClose();
     };
@@ -84,6 +86,7 @@ export function FamilyTreePrintDialog({
     return () => {
       window.clearTimeout(timer);
       window.removeEventListener('afterprint', finishPrint);
+      document.body.classList.remove('family-tree-print-active');
     };
   }, [onClose, printActive]);
 

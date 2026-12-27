@@ -155,12 +155,12 @@
     background: #fff !important;
   }
 
-  body * {
+  body.family-tree-print-active * {
     visibility: hidden !important;
   }
 
-  .family-tree-print-document,
-  .family-tree-print-document * {
+  body.family-tree-print-active .family-tree-print-document,
+  body.family-tree-print-active .family-tree-print-document * {
     visibility: visible !important;
   }
 
