@@ -1,0 +1,35 @@
+name: PR8 integration helper
+
+on:
+  push:
+    branches:
+      - fix/pr8-main-integration
+    paths:
+      - .github/workflows/pr8-integration-helper.yml
+
+permissions:
+  contents: write
+
+jobs:
+  integrate:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout integration branch
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          token: ${{ secrets.GITHUB_TOKEN }}
+      - name: Merge PR feature branch while preserving main on overlapping hunks
+        shell: bash
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git fetch origin Visualization-develop
+          if git merge-base --is-ancestor origin/Visualization-develop HEAD; then
+            echo "PR feature branch is already integrated."
+            exit 0
+          fi
+          git merge --no-ff -X ours origin/Visualization-develop \
+            -m "Merge PR #8 feature work into main-based integration branch"
+          git push origin HEAD:refs/heads/fix/pr8-main-integration
