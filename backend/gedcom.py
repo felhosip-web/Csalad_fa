@@ -235,7 +235,7 @@ def _emit_saved_node(lines: list[str], node: dict[str, Any], level: int, parent_
         children = list(current.get("children", []))
         if current_parent == "NAME" and tag == "TYPE":
             normalized = value.strip().upper()
-            allowed = {"AKA", "BIRTH", "IMMIGRANT", "MAIDEN", "MARRIED", "PROFESSIONAL", "OTHER"}
+            allowed = {"AKA", "BIRTH", "IMMIGRANT", "MAIDEN", "MARRIED", "PROFESSIONAL", "RELIGIOUS", "OTHER"}
             if normalized in allowed:
                 value = normalized
             elif not re.fullmatch(r"_[A-Za-z0-9_]+", value):
