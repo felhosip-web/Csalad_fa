@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useState, type ChangeEvent, type FormEvent } from 'react';
+import { createPortal } from 'react-dom';
 import { ChevronDown, ChevronRight, Upload, X } from 'lucide-react';
 import { familyApi } from '../api/client';
 import type {
@@ -14,6 +15,8 @@ import {
   UNION_STATUS_LABELS,
 } from '../types/family';
 import { formatCardYears } from '../utils/hungarian';
+import { findPotentialDuplicates, type PotentialDuplicate } from '../utils/personDuplicates';
+import { DuplicateWarningDialog } from './DuplicateWarningDialog';
 
 export type QuickAddMode =
   | { type: 'root' }
@@ -71,17 +74,18 @@ export function QuickAddModal({
   const [startDate, setStartDate] = useState('');
 
   const [submitting, setSubmitting] = useState(false);
+  const [duplicateMatches, setDuplicateMatches] = useState<PotentialDuplicate[] | null>(null);
 
   useEffect(() => {
     function handleKeyDown(e: KeyboardEvent) {
-      if (e.key === 'Escape' && !submitting) {
+      if (e.key === 'Escape' && !submitting && !duplicateMatches) {
         e.stopPropagation();
         onClose();
       }
     }
     window.addEventListener('keydown', handleKeyDown, true);
     return () => window.removeEventListener('keydown', handleKeyDown, true);
-  }, [onClose, submitting]);
+  }, [duplicateMatches, onClose, submitting]);
 
   const title =
     mode.type === 'root'
@@ -105,8 +109,15 @@ export function QuickAddModal({
       );
   }, [existingPersons, existingSearch, mode]);
 
-  async function handleSubmit(e: FormEvent) {
-    e.preventDefault();
+  async function processSubmit(skipDuplicateCheck = false) {
+    if (!skipDuplicateCheck && sourceTab === 'new') {
+      const matches = findPotentialDuplicates(existingPersons, fullName, birthName, birthDate);
+      if (matches.length > 0) {
+        setDuplicateMatches(matches);
+        return;
+      }
+    }
+
     setSubmitting(true);
 
     try {
@@ -233,6 +244,12 @@ export function QuickAddModal({
     } finally {
       setSubmitting(false);
     }
+  }
+
+  function handleSubmit(e: FormEvent) {
+    e.preventDefault();
+    if (duplicateMatches) return;
+    void processSubmit();
   }
 
   function handleAvatarSelect(e: ChangeEvent<HTMLInputElement>) {
@@ -627,6 +644,19 @@ export function QuickAddModal({
           </div>
         </form>
       </div>
+      {duplicateMatches
+        ? createPortal(
+          <DuplicateWarningDialog
+            matches={duplicateMatches}
+            onCancel={() => setDuplicateMatches(null)}
+            onConfirm={() => {
+              setDuplicateMatches(null);
+              void processSubmit(true);
+            }}
+          />,
+          document.body,
+        )
+        : null}
     </div>
   );
 }

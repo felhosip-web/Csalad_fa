@@ -4,6 +4,7 @@ import { familyApi } from './api/client';
 import { ConfirmDialog } from './components/ConfirmDialog';
 import { ErrorModal } from './components/ErrorModal';
 import { FamilyTreeCanvas } from './components/FamilyTreeCanvas';
+import { FamilyTreePrintDialog } from './components/FamilyTreePrintDialog';
 import { Footer, type BackendVersionState } from './components/Footer';
 import { PackagePanel } from './components/PackagePanel';
 import { PersonEditorDrawer } from './components/PersonEditorDrawer';
@@ -71,6 +72,7 @@ export default function App() {
   const [modalError, setModalError] = useState<AppErrorInfo | null>(null);
   const [toast, setToast] = useState<string | null>(null);
   const [quickAdd, setQuickAdd] = useState<QuickAddMode | null>(null);
+  const [printDialogOpen, setPrintDialogOpen] = useState(false);
   const [focusTrigger, setFocusTrigger] = useState<{ personId: string; seq: number } | null>(null);
   const [backendVersionState, setBackendVersionState] = useState<BackendVersionState>({
     status: 'loading',
@@ -202,7 +204,7 @@ export default function App() {
         setModalError(null);
         const [snap, fullSnap] = await Promise.all([
           familyApi.getTree(query),
-          query.trim() && feedbackMessage ? familyApi.getTree('').catch(() => null) : Promise.resolve(null),
+          query.trim() ? familyApi.getTree('').catch(() => null) : Promise.resolve(null),
         ]);
         if (requestId !== snapshotRequestSeqRef.current) return;
 
@@ -333,7 +335,7 @@ export default function App() {
         !e.altKey &&
         e.key.toLowerCase() === 'z';
       if (!isUndoCombo) return;
-      if (quickAdd || pendingNav || modalError || settingsOpen) return;
+      if (quickAdd || pendingNav || modalError || settingsOpen || printDialogOpen) return;
       if (isEditableTarget(e.target)) return;
       if (!snapshot?.undo?.can_undo || undoBusy) return;
 
@@ -342,7 +344,7 @@ export default function App() {
     }
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [handleUndo, modalError, pendingNav, quickAdd, settingsOpen, snapshot?.undo?.can_undo, undoBusy]);
+  }, [handleUndo, modalError, pendingNav, printDialogOpen, quickAdd, settingsOpen, snapshot?.undo?.can_undo, undoBusy]);
 
   async function handleSeedSample() {
     setModalError(null);
@@ -482,6 +484,7 @@ export default function App() {
           <div className="py-2">
             <PackagePanel
               meta={snapshot.meta}
+              workspaceRevision={snapshot.workspace_revision}
               onRefresh={(id, msg) => loadSnapshot(id, msg)}
               onError={showError}
             />
@@ -497,6 +500,7 @@ export default function App() {
                 unions={snapshot.unions}
                 relations={snapshot.parent_child}
                 selectedId={selectedId}
+                onPrint={() => setPrintDialogOpen(true)}
                 focusTrigger={focusTrigger}
                 undoState={snapshot.undo}
                 undoBusy={undoBusy}
@@ -512,6 +516,7 @@ export default function App() {
               <aside className="fixed inset-y-0 right-0 z-30 w-full max-w-md border-l border-slate-200 bg-white shadow-2xl lg:static lg:z-auto lg:h-[calc(100vh-124px)] lg:w-[410px] lg:shrink-0 lg:overflow-hidden lg:rounded-xl lg:border lg:shadow-sm">
                 <PersonEditorDrawer
                   bundle={bundle}
+                  existingPersons={allPersons}
                   availableSources={snapshot.sources ?? []}
                   showCloseButton
                   onClose={() => {
@@ -660,6 +665,7 @@ export default function App() {
               {bundle ? (
                 <PersonEditorDrawer
                   bundle={bundle}
+                  existingPersons={allPersons}
                   availableSources={snapshot.sources ?? []}
                   onFocusOnTree={(id) => requestSelectPerson(id, false, true)}
                   onSelectPerson={(id) => void performSelectPerson(id, false, false)}
@@ -701,12 +707,23 @@ export default function App() {
       {quickAdd && (
         <QuickAddModal
           mode={quickAdd}
-          existingPersons={snapshot?.persons ?? []}
+          existingPersons={allPersons}
           onClose={() => setQuickAdd(null)}
           onCreated={async (createdId, msg) => {
             await loadSnapshot(createdId, msg);
           }}
           onError={showError}
+        />
+      )}
+
+      {printDialogOpen && snapshot && (
+        <FamilyTreePrintDialog
+          open={printDialogOpen}
+          treeName={snapshot.meta.tree_name}
+          persons={allPersons}
+          unions={snapshot.unions}
+          relations={snapshot.parent_child}
+          onClose={() => setPrintDialogOpen(false)}
         />
       )}
 

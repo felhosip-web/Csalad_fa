@@ -1,6 +1,7 @@
 import {
   useCallback,
   useEffect,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -12,6 +13,7 @@ import {
   Minus,
   Pencil,
   Plus,
+  Printer,
   Search,
   Sparkles,
   Undo2,
@@ -22,12 +24,13 @@ import type { RelativeGeneration } from '../utils/generations';
 import { computeGenerationBandSegments, formatGeneration } from '../utils/generations';
 import { classifyBirthGeneration, type BirthGenerationTone } from '../utils/birthGenerations';
 import { GENDER_LABELS } from '../types/family';
-import { formatCardYears, getInitials } from '../utils/hungarian';
+import { formatCardYears, formatHungarianDate, getInitials } from '../utils/hungarian';
 import {
   CARD_HEIGHT,
   CARD_WIDTH,
   computeFamilyTreeLayout,
   getDirectFocusSet,
+  getPedigreeCollapseSet,
 } from '../utils/treeLayout';
 import type { QuickAddMode } from './QuickAddModal';
 
@@ -39,6 +42,7 @@ interface FamilyTreeCanvasProps {
   showGenerationBands: boolean;
   showBirthGenerationLabels: boolean;
   selectedId: string | null;
+  onPrint: () => void;
   focusTrigger?: { personId: string; seq: number } | null;
   undoState?: UndoState;
   undoBusy?: boolean;
@@ -60,6 +64,29 @@ const BIRTH_GENERATION_BADGE_CLASSES: Record<BirthGenerationTone, string> = {
 
 const MIN_SCALE = 0.35;
 const MAX_SCALE = 1.75;
+const VIEWPORT_OVERSCAN = 240;
+
+interface ViewportBounds {
+  left: number;
+  top: number;
+  right: number;
+  bottom: number;
+}
+
+function overlapsViewport(
+  left: number,
+  top: number,
+  right: number,
+  bottom: number,
+  bounds: ViewportBounds,
+): boolean {
+  return (
+    right >= bounds.left &&
+    left <= bounds.right &&
+    bottom >= bounds.top &&
+    top <= bounds.bottom
+  );
+}
 
 function genderAvatarClasses(gender: Person['gender']): string {
   if (gender === 'female') {
@@ -105,6 +132,7 @@ export function FamilyTreeCanvas({
   showGenerationBands,
   showBirthGenerationLabels,
   selectedId,
+  onPrint,
   focusTrigger,
   undoState,
   undoBusy = false,
@@ -116,6 +144,7 @@ export function FamilyTreeCanvas({
 }: FamilyTreeCanvasProps) {
   const viewportRef = useRef<HTMLDivElement | null>(null);
   const [transform, setTransform] = useState({ x: 40, y: 40, scale: 1 });
+  const [viewportSize, setViewportSize] = useState({ width: 0, height: 0 });
   const [isDragging, setIsDragging] = useState(false);
   const dragOriginRef = useRef<{
     startX: number;
@@ -142,9 +171,108 @@ export function FamilyTreeCanvas({
 
   const activeFocusId = hoveredId ?? selectedId;
 
+  const pedigreeCollapse = useMemo(
+    () => getPedigreeCollapseSet(selectedId, relations, layout),
+    [selectedId, relations, layout],
+  );
+
   const focusSet = useMemo(
-    () => getDirectFocusSet(activeFocusId, layout),
-    [activeFocusId, layout],
+    () => {
+      const directFocus = getDirectFocusSet(activeFocusId, layout);
+      if (!directFocus || pedigreeCollapse.personIds.size === 0) return directFocus;
+      return {
+        personIds: new Set([...directFocus.personIds, ...pedigreeCollapse.personIds]),
+        unionIds: new Set([...directFocus.unionIds, ...pedigreeCollapse.unionIds]),
+        edgeIds: new Set([...directFocus.edgeIds, ...pedigreeCollapse.edgeIds]),
+        busIds: new Set([...directFocus.busIds, ...pedigreeCollapse.busIds]),
+      };
+    },
+    [activeFocusId, layout, pedigreeCollapse],
+  );
+
+  useLayoutEffect(() => {
+    const element = viewportRef.current;
+    if (!element) return;
+
+    const updateSize = () => {
+      setViewportSize({ width: element.clientWidth, height: element.clientHeight });
+    };
+    updateSize();
+    const observer = new ResizeObserver(updateSize);
+    observer.observe(element);
+    return () => observer.disconnect();
+  }, [persons.length]);
+
+  const viewportBounds = useMemo<ViewportBounds | null>(() => {
+    if (viewportSize.width <= 0 || viewportSize.height <= 0) return null;
+    const overscan = VIEWPORT_OVERSCAN / transform.scale;
+    return {
+      left: -transform.x / transform.scale - overscan,
+      top: -transform.y / transform.scale - overscan,
+      right: (viewportSize.width - transform.x) / transform.scale + overscan,
+      bottom: (viewportSize.height - transform.y) / transform.scale + overscan,
+    };
+  }, [transform, viewportSize]);
+
+  const visibleNodes = useMemo(
+    () =>
+      viewportBounds
+        ? layout.nodes.filter((node) =>
+            overlapsViewport(
+              node.x,
+              node.y,
+              node.x + CARD_WIDTH,
+              node.y + CARD_HEIGHT + (node.person.id === selectedId ? 52 : 0),
+              viewportBounds,
+            ),
+          )
+        : [],
+    [layout.nodes, selectedId, viewportBounds],
+  );
+
+  const visibleBuses = useMemo(
+    () =>
+      viewportBounds
+        ? layout.buses.filter((bus) => {
+            const top = bus.children.reduce(
+              (minY, edge) => Math.min(minY, edge.arrowY),
+              Math.min(bus.anchorY, bus.busY),
+            );
+            const bottom = bus.children.reduce(
+              (maxY, edge) => Math.max(maxY, edge.arrowY),
+              Math.max(bus.anchorY, bus.busY),
+            );
+            return overlapsViewport(
+              bus.minX,
+              top,
+              bus.maxX,
+              bottom,
+              viewportBounds,
+            );
+          })
+        : [],
+    [layout.buses, viewportBounds],
+  );
+
+  const visibleUnions = useMemo(
+    () =>
+      viewportBounds
+        ? layout.unions.filter((union) => {
+            if (!union.p2 || !union.svgPath) return false;
+            const x1 = union.p1.x + CARD_WIDTH / 2;
+            const x2 = union.p2.x + CARD_WIDTH / 2;
+            const y1 = union.p1.y + CARD_HEIGHT;
+            const y2 = union.p2.y + CARD_HEIGHT;
+            return overlapsViewport(
+              Math.min(x1, x2),
+              Math.min(y1, y2, union.anchorY) - 24,
+              Math.max(x1, x2),
+              Math.max(y1, y2, union.anchorY) + 24,
+              viewportBounds,
+            );
+          })
+        : [],
+    [layout.unions, viewportBounds],
   );
 
   const fitToView = useCallback(() => {
@@ -305,6 +433,28 @@ export function FamilyTreeCanvas({
 
   const personById = useMemo(() => new Map(persons.map((p) => [p.id, p])), [persons]);
 
+  const unionsByPerson = useMemo(() => {
+    const byPerson = new Map<string, Array<UnionRecord & { partnerName: string | null }>>();
+    for (const union of unions) {
+      const partner1 = personById.get(union.partner1_id);
+      if (partner1) {
+        const partner = union.partner2_id ? personById.get(union.partner2_id) : undefined;
+        const items = byPerson.get(partner1.id) ?? [];
+        items.push({ ...union, partnerName: partner?.full_name ?? null });
+        byPerson.set(partner1.id, items);
+      }
+
+      const partner2 = union.partner2_id ? personById.get(union.partner2_id) : undefined;
+      if (partner2) {
+        const partner = personById.get(union.partner1_id);
+        const items = byPerson.get(partner2.id) ?? [];
+        items.push({ ...union, partnerName: partner?.full_name ?? null });
+        byPerson.set(partner2.id, items);
+      }
+    }
+    return byPerson;
+  }, [personById, unions]);
+
   if (persons.length === 0) {
     return (
       <div className="flex h-[calc(100vh-124px)] min-h-[460px] items-center justify-center rounded-xl border border-slate-200 bg-white p-8">
@@ -418,7 +568,7 @@ export function FamilyTreeCanvas({
         </div>
       </div>
 
-      {/* Jobb felső vezérlősáv: Visszavonás + Nagyítás + Teljes fa nézet */}
+      {/* Jobb felső vezérlősáv: visszavonás, nagyítás, nyomtatás és teljes fa nézet */}
       <div
         data-canvas-ui="true"
         className="absolute right-4 top-4 z-20 flex flex-wrap items-center gap-2"
@@ -465,6 +615,17 @@ export function FamilyTreeCanvas({
             <Plus className="h-3.5 w-3.5" />
           </button>
         </div>
+
+        <button
+          type="button"
+          onClick={onPrint}
+          title="A teljes családfa nyomtatása vagy PDF-be mentése"
+          aria-label="Nyomtatás vagy PDF mentése"
+          className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs font-medium text-slate-700 shadow-sm hover:bg-slate-50 whitespace-nowrap shrink-0"
+        >
+          <Printer className="h-3.5 w-3.5" />
+          Nyomtatás
+        </button>
 
         <button
           type="button"
@@ -518,7 +679,7 @@ export function FamilyTreeCanvas({
           className="pointer-events-none absolute inset-0 overflow-visible"
         >
           {/* 1. Leszármazási gyűjtősínek (gerinc + vízszintes gyűjtősín + gyermek ágak és nyilak) */}
-          {[...layout.buses]
+          {[...visibleBuses]
             .sort(
               (a, b) =>
                 Number(Boolean(!focusSet || focusSet.busIds.has(a.id))) -
@@ -526,6 +687,15 @@ export function FamilyTreeCanvas({
             )
             .map((bus) => {
             const isStemHighlighted = !focusSet || focusSet.busIds.has(bus.id);
+            const isStemVisible =
+              !viewportBounds ||
+              overlapsViewport(
+                bus.anchorX,
+                Math.min(bus.anchorY, bus.busY),
+                bus.anchorX,
+                Math.max(bus.anchorY, bus.busY),
+                viewportBounds,
+              );
             const stemColor =
               focusSet && isStemHighlighted
                 ? '#0f766e'
@@ -537,7 +707,7 @@ export function FamilyTreeCanvas({
             return (
               <g key={bus.id}>
                 {/* Kapcsolati középpont jelölő egyedülálló szülői ágnál (ha nincs párkapcsolati kör) */}
-                {!bus.unionId && (
+                {!bus.unionId && isStemVisible && (
                   <circle
                     cx={bus.anchorX}
                     cy={bus.anchorY}
@@ -554,28 +724,38 @@ export function FamilyTreeCanvas({
                 )}
 
                 {/* Közös függőleges leszármazási gerinc a középponttól a gyűjtősínig */}
-                <path
-                  d={bus.stemPath}
-                  fill="none"
-                  stroke={stemColor}
-                  strokeWidth={focusSet && isStemHighlighted ? 2.2 : 1.75}
-                  strokeOpacity={stemOpacity}
-                  strokeDasharray={bus.stemIsBiological ? undefined : '6 4'}
-                  strokeLinecap="round"
-                  className="transition-opacity duration-150"
-                />
-                <path
-                  d={bus.stemPath}
-                  fill="none"
-                  stroke="transparent"
-                  strokeWidth={14}
-                  style={{ pointerEvents: 'stroke' }}
-                >
-                  <title>{bus.stemTooltip}</title>
-                </path>
+                {isStemVisible && (
+                  <>
+                    <path
+                      d={bus.stemPath}
+                      fill="none"
+                      stroke={stemColor}
+                      strokeWidth={focusSet && isStemHighlighted ? 2.2 : 1.75}
+                      strokeOpacity={stemOpacity}
+                      strokeDasharray={bus.stemIsBiological ? undefined : '6 4'}
+                      strokeLinecap="round"
+                      className="transition-opacity duration-150"
+                    />
+                    <path
+                      d={bus.stemPath}
+                      fill="none"
+                      stroke="transparent"
+                      strokeWidth={14}
+                      style={{ pointerEvents: 'stroke' }}
+                    >
+                      <title>{bus.stemTooltip}</title>
+                    </path>
+                  </>
+                )}
 
                 {/* Vízszintes gyűjtősín szakaszai a gyermekek felé */}
-                {bus.segments.map((seg) => {
+                {bus.segments
+                  .filter(
+                    (seg) =>
+                      !viewportBounds ||
+                      overlapsViewport(seg.x1, seg.y, seg.x2, seg.y, viewportBounds),
+                  )
+                  .map((seg) => {
                   const isSegHighlighted =
                     !focusSet || seg.edgeIds.some((eid) => focusSet.edgeIds.has(eid));
                   const segColor =
@@ -611,7 +791,15 @@ export function FamilyTreeCanvas({
                 })}
 
                 {/* Elágazási csomópont a gerinc és a vízszintes gyűjtősín találkozásánál */}
-                {bus.segments.length > 0 && (
+                {bus.segments.length > 0 &&
+                  (!viewportBounds ||
+                    overlapsViewport(
+                      bus.anchorX,
+                      bus.busY,
+                      bus.anchorX,
+                      bus.busY,
+                      viewportBounds,
+                    )) && (
                   <circle
                     cx={bus.anchorX}
                     cy={bus.busY}
@@ -626,7 +814,19 @@ export function FamilyTreeCanvas({
                 )}
 
                 {/* Gyermekekhez leágazó függőleges vonalak és nyílhegyek */}
-                {bus.children.map((edge) => {
+                {bus.children
+                  .filter(
+                    (edge) =>
+                      !viewportBounds ||
+                      overlapsViewport(
+                        edge.arrowX,
+                        Math.min(bus.busY, edge.arrowY),
+                        edge.arrowX,
+                        Math.max(bus.busY, edge.arrowY),
+                        viewportBounds,
+                      ),
+                  )
+                  .map((edge) => {
                   const isHighlighted = !focusSet || focusSet.edgeIds.has(edge.id);
                   const edgeColor =
                     focusSet && isHighlighted
@@ -671,7 +871,7 @@ export function FamilyTreeCanvas({
           })}
 
           {/* 2. Házastársi / élettársi kapcsolatok és kapcsolati középpontok */}
-          {[...layout.unions]
+          {[...visibleUnions]
             .sort(
               (a, b) =>
                 Number(Boolean(!focusSet || focusSet.unionIds.has(a.union.id))) -
@@ -715,7 +915,7 @@ export function FamilyTreeCanvas({
         </svg>
 
         {/* Kapcsolati állapotfeliratok (pl. Elváltak, Házasok) */}
-        {layout.unions.map((lu) => {
+        {visibleUnions.map((lu) => {
           if (!lu.p2 || !lu.label) return null;
           const isHighlighted = !focusSet || focusSet.unionIds.has(lu.union.id);
           const isBroken = lu.status === 'divorced' || lu.status === 'separated';
@@ -742,12 +942,16 @@ export function FamilyTreeCanvas({
         })}
 
         {/* Személykártyák */}
-        {layout.nodes.map((node) => {
+        {visibleNodes.map((node) => {
           const { person } = node;
           const isSelected = person.id === selectedId;
           const isFocusedTarget = person.id === activeFocusId;
           const isInFocus = !focusSet || focusSet.personIds.has(person.id);
           const isDirectNeighbor = Boolean(focusSet && isInFocus && !isFocusedTarget);
+          const pedigreePathCount = pedigreeCollapse.pathCounts.get(person.id) ?? 0;
+          const isCollapsedAncestor = pedigreePathCount > 1;
+          const pedigreePathLabel =
+            pedigreePathCount >= 1000 ? '1000+ út' : `${pedigreePathCount} út`;
           const years = formatCardYears(person);
           const birthGeneration = classifyBirthGeneration(person.birth_date);
           const personUnions = unions
@@ -777,6 +981,14 @@ export function FamilyTreeCanvas({
                 isInFocus ? 'opacity-100' : 'opacity-40 hover:opacity-85'
               }`}
             >
+              {isCollapsedAncestor && (
+                <span
+                  title={`Közös vér szerinti ős: legalább ${pedigreePathLabel} vezet hozzá a kijelölt személytől.`}
+                  className="absolute -top-2 right-2 z-10 rounded-full border border-amber-300 bg-amber-100 px-2 py-0.5 text-[10px] font-semibold leading-4 text-amber-900 shadow-sm"
+                >
+                  Közös ős · {pedigreePathLabel}
+                </span>
+              )}
               <div
                 role="button"
                 tabIndex={0}
@@ -965,6 +1177,13 @@ export function FamilyTreeCanvas({
           </span>
           <span aria-hidden="true">·</span>
           <span>Rámutatással vagy kattintással kiemeled a közvetlen kapcsolatokat</span>
+          <span aria-hidden="true">·</span>
+          <span className="inline-flex items-center gap-1.5">
+            <span className="rounded-full border border-amber-300 bg-amber-100 px-1.5 py-0.5 text-[10px] font-semibold text-amber-900">
+              Közös ős
+            </span>
+            <span>Több vér szerinti útvonal</span>
+          </span>
         </div>
       )}
     </div>

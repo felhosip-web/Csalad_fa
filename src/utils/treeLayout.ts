@@ -353,18 +353,32 @@ export function computeFamilyTreeLayout(
   const rowChains = new Map<number, string[][]>();
   const xPos = new Map<string, number>();
 
-  const layoutRowFromChains = (g: number, chains: string[][], targetCenter?: Map<string, number>) => {
+  const layoutRowFromChains = (
+    g: number,
+    chains: string[][],
+    targetCenter?: Map<string, number>,
+    targetWeight?: Map<string, number>,
+  ) => {
     const placed: Array<{ chain: string[]; desiredCenter: number; width: number }> = [];
     for (const chain of chains) {
       const width =
         chain.length * CARD_WIDTH + Math.max(0, chain.length - 1) * UNION_GAP;
       let desiredCenter = 0;
       if (targetCenter) {
-        const vals = chain
-          .map((id) => targetCenter.get(id))
-          .filter((v): v is number => v !== undefined);
-        if (vals.length > 0) {
-          desiredCenter = vals.reduce((a, b) => a + b, 0) / vals.length;
+        const targets = chain
+          .map((id) => ({
+            center: targetCenter.get(id),
+            weight: targetWeight?.get(id) ?? 1,
+          }))
+          .filter(
+            (target): target is { center: number; weight: number } =>
+              target.center !== undefined,
+          );
+        if (targets.length > 0) {
+          const totalWeight = targets.reduce((sum, target) => sum + target.weight, 0);
+          desiredCenter =
+            targets.reduce((sum, target) => sum + target.center * target.weight, 0) /
+            totalWeight;
         } else {
           desiredCenter =
             chain.reduce((acc, id) => acc + (xPos.get(id) ?? 0) + CARD_WIDTH / 2, 0) /
@@ -402,6 +416,7 @@ export function computeFamilyTreeLayout(
     for (let g = 1; g <= maxGen; g++) {
       const chains = rowChains.get(g) ?? [];
       const desired = new Map<string, number>();
+      const weights = new Map<string, number>();
       for (const id of rows.get(g) ?? []) {
         const ps = parentsOf.get(id) ?? [];
         if (ps.length > 0) {
@@ -409,15 +424,17 @@ export function computeFamilyTreeLayout(
             ps.reduce((sum, pid) => sum + (xPos.get(pid) ?? 0) + CARD_WIDTH / 2, 0) /
             ps.length;
           desired.set(id, avgParentCenter);
+          weights.set(id, ps.length);
         }
       }
-      layoutRowFromChains(g, chains, desired);
+      layoutRowFromChains(g, chains, desired, weights);
     }
 
     // Lentről felfelé: szülők igazítása gyermekeik középéhez
     for (let g = maxGen - 1; g >= 0; g--) {
       const chains = rowChains.get(g) ?? [];
       const desired = new Map<string, number>();
+      const weights = new Map<string, number>();
       for (const id of rows.get(g) ?? []) {
         const ks = childrenOf.get(id) ?? [];
         if (ks.length > 0) {
@@ -425,9 +442,10 @@ export function computeFamilyTreeLayout(
             ks.reduce((sum, kid) => sum + (xPos.get(kid) ?? 0) + CARD_WIDTH / 2, 0) /
             ks.length;
           desired.set(id, avgChildCenter);
+          weights.set(id, ks.length);
         }
       }
-      layoutRowFromChains(g, chains, desired);
+      layoutRowFromChains(g, chains, desired, weights);
     }
   }
 
@@ -976,6 +994,122 @@ export interface DirectFocusSet {
   unionIds: Set<string>;
   edgeIds: Set<string>;
   busIds: Set<string>;
+}
+
+export interface PedigreeCollapseSet {
+  pathCounts: Map<string, number>;
+  personIds: Set<string>;
+  unionIds: Set<string>;
+  edgeIds: Set<string>;
+  busIds: Set<string>;
+}
+
+const MAX_PEDIGREE_PATH_COUNT = 1000;
+
+export function getPedigreeCollapseSet(
+  selectedId: string | null,
+  relations: ParentChild[],
+  layout: TreeLayoutResult,
+): PedigreeCollapseSet {
+  const result: PedigreeCollapseSet = {
+    pathCounts: new Map(),
+    personIds: new Set(),
+    unionIds: new Set(),
+    edgeIds: new Set(),
+    busIds: new Set(),
+  };
+  if (!selectedId || !layout.nodeById.has(selectedId)) return result;
+
+  const parentsByChild = new Map<string, Set<string>>();
+  const childrenByParent = new Map<string, Set<string>>();
+  const visualEdgesByParent = new Map<string, Map<string, LayoutChildEdge[]>>();
+  for (const relation of relations) {
+    if (
+      relation.relation_type !== 'biological' ||
+      !layout.nodeById.has(relation.parent_id) ||
+      !layout.nodeById.has(relation.child_id)
+    ) {
+      continue;
+    }
+
+    const parents = parentsByChild.get(relation.child_id) ?? new Set<string>();
+    parents.add(relation.parent_id);
+    parentsByChild.set(relation.child_id, parents);
+
+    const children = childrenByParent.get(relation.parent_id) ?? new Set<string>();
+    children.add(relation.child_id);
+    childrenByParent.set(relation.parent_id, children);
+  }
+  for (const edge of layout.childEdges) {
+    for (const parentId of edge.parentIds) {
+      const edgesByChild = visualEdgesByParent.get(parentId) ?? new Map();
+      const childEdges = edgesByChild.get(edge.childId) ?? [];
+      childEdges.push(edge);
+      edgesByChild.set(edge.childId, childEdges);
+      visualEdgesByParent.set(parentId, edgesByChild);
+    }
+  }
+
+  // Process the reachable biological graph topologically, independent of canvas positions.
+  const reachable = new Set<string>();
+  const discover = [selectedId];
+  while (discover.length) {
+    const childId = discover.pop()!;
+    if (reachable.has(childId)) continue;
+    reachable.add(childId);
+    for (const parentId of parentsByChild.get(childId) ?? []) discover.push(parentId);
+  }
+  const remainingChildren = new Map<string, number>();
+  for (const id of reachable) remainingChildren.set(id, 0);
+  for (const childId of reachable) for (const parentId of parentsByChild.get(childId) ?? []) {
+    if (reachable.has(parentId)) remainingChildren.set(parentId, (remainingChildren.get(parentId) ?? 0) + 1);
+  }
+  result.pathCounts.set(selectedId, 1);
+  const ready = [...reachable].filter((id) => remainingChildren.get(id) === 0);
+  let processed = 0;
+  while (ready.length) {
+    const childId = ready.shift()!;
+    processed += 1;
+    const count = result.pathCounts.get(childId) ?? 0;
+    for (const parentId of parentsByChild.get(childId) ?? []) {
+      if (!reachable.has(parentId)) continue;
+      result.pathCounts.set(parentId, Math.min(MAX_PEDIGREE_PATH_COUNT, (result.pathCounts.get(parentId) ?? 0) + count));
+      const next = (remainingChildren.get(parentId) ?? 1) - 1;
+      remainingChildren.set(parentId, next);
+      if (next === 0) ready.push(parentId);
+    }
+  }
+  if (processed !== reachable.size) return result;
+
+  const sharedAncestors = [...result.pathCounts]
+    .filter(([personId, count]) => personId !== selectedId && count > 1)
+    .map(([personId]) => personId);
+  if (sharedAncestors.length === 0) return result;
+
+  const visited = new Set(sharedAncestors);
+  const pending = [...sharedAncestors];
+  while (pending.length > 0) {
+    const parentId = pending.shift()!;
+    for (const childId of childrenByParent.get(parentId) ?? []) {
+      if (!result.pathCounts.has(childId)) continue;
+      for (const edge of visualEdgesByParent.get(parentId)?.get(childId) ?? []) {
+        result.edgeIds.add(edge.id);
+        result.busIds.add(edge.busId);
+        if (edge.unionId) result.unionIds.add(edge.unionId);
+      }
+      result.personIds.add(parentId);
+      result.personIds.add(childId);
+      if (!visited.has(childId)) {
+        visited.add(childId);
+        pending.push(childId);
+      }
+    }
+  }
+
+  for (const ancestorId of sharedAncestors) {
+    result.personIds.add(ancestorId);
+  }
+  return result;
 }
 
 /**

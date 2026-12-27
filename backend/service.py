@@ -4,12 +4,15 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from functools import wraps
+import hashlib
+import json
 from pathlib import Path
 import sqlite3
 import shutil
 import tempfile
 from typing import Any
 
+from .cloud_storage import BackblazeB2Storage
 from .db import connect_sqlite
 from .gedcom import export_gedcom_text, parse_gedcom_bytes
 from .media import (
@@ -62,6 +65,22 @@ class _UndoSnapshot:
 MAX_UNDO_STEPS = 25
 
 
+def _validate_json_nesting_depth(value: Any, *, max_depth: int = 250) -> None:
+    """Reject metadata too deep for Python's recursive JSON encoder, iteratively."""
+    pending = [(value, 0)]
+    while pending:
+        current, depth = pending.pop()
+        if depth > max_depth:
+            raise PackageError(
+                "A GEDCOM struktúra túl mély a biztonságos adatmentéshez.",
+                code="GEDCOM_NESTING_LIMIT",
+            )
+        if isinstance(current, dict):
+            pending.extend((child, depth + 1) for child in current.values())
+        elif isinstance(current, (list, tuple)):
+            pending.extend((child, depth + 1) for child in current)
+
+
 def _workspace_synchronized(method):
     @wraps(method)
     def synchronized(self, *args, **kwargs):
@@ -78,6 +97,7 @@ class FamilyTreeService:
         self.workspace_dir = Path(workspace_dir)
         with workspace_operation(self.workspace_dir):
             self.db_path = initialize_workspace(self.workspace_dir)
+        self.b2_storage = BackblazeB2Storage(self.workspace_dir)
         self._undo_stack: list[_UndoSnapshot] = []
 
     def _repo(self) -> tuple[Any, FamilyRepository]:
@@ -166,21 +186,51 @@ class FamilyTreeService:
     def get_tree_snapshot(self, search: str = "") -> dict[str, Any]:
         conn, repo = self._repo()
         try:
-            persons = repo.list_persons(search=search)
+            all_persons = repo.list_persons()
+            persons = all_persons if not search else repo.list_persons(search=search)
             unions = repo.list_unions()
             relations = repo.list_parent_child()
             sources = repo.list_sources()
+            person_sources = repo.list_person_sources()
+            gedcom_metadata = repo.list_gedcom_metadata()
             meta = read_workspace_meta(self.workspace_dir)
             meta.tree_name = repo.get_tree_name()
-            meta.person_count = len(repo.list_persons()) if search else len(persons)
+            meta.person_count = len(all_persons)
             meta.union_count = len(unions)
             meta.relation_count = len(relations)
+            stable_data: dict[str, Any] = {
+                "meta": meta.to_dict(),
+                "persons": [person.to_dict() for person in all_persons],
+                "unions": [union.to_dict() for union in unions],
+                "parent_child": [relation.to_dict() for relation in relations],
+                "sources": [source.to_dict() for source in sources],
+                "person_sources": [link.to_dict() for link in person_sources],
+                "gedcom_metadata": gedcom_metadata,
+            }
+            media_dir = self.workspace_dir / "media"
+            if media_dir.is_dir():
+                stable_data["media_files"] = [
+                    {
+                        "path": item.relative_to(media_dir).as_posix(),
+                        "size": item.stat().st_size,
+                        "mtime_ns": item.stat().st_mtime_ns,
+                    }
+                    for item in sorted(media_dir.rglob("*"))
+                    if item.is_file()
+                ]
+            workspace_revision = hashlib.sha256(
+                json.dumps(
+                    stable_data, ensure_ascii=False, sort_keys=True, separators=(",", ":")
+                ).encode("utf-8")
+            ).hexdigest()
             return {
                 "meta": meta.to_dict(),
-                "persons": [p.to_dict() for p in persons],
-                "unions": [u.to_dict() for u in unions],
-                "parent_child": [r.to_dict() for r in relations],
-                "sources": [s.to_dict() for s in sources],
+                "persons": [person.to_dict() for person in persons],
+                "unions": [union.to_dict() for union in unions],
+                "parent_child": [relation.to_dict() for relation in relations],
+                "sources": [source.to_dict() for source in sources],
+                "person_sources": [link.to_dict() for link in person_sources],
+                "workspace_revision": workspace_revision,
                 "undo": {
                     "can_undo": len(self._undo_stack) > 0,
                     "last_label": self._undo_stack[-1].label if self._undo_stack else "",
@@ -864,6 +914,69 @@ class FamilyTreeService:
         }
 
     @_workspace_synchronized
+    def _workspace_revision(self) -> str:
+        return str(self.get_tree_snapshot()["workspace_revision"])
+
+    def _b2_settings_with_revision(self, settings: dict[str, Any]) -> dict[str, Any]:
+        return {**settings, "workspace_revision": self._workspace_revision()}
+
+    @_workspace_synchronized
+    def get_b2_settings(self) -> dict[str, Any]:
+        return self._b2_settings_with_revision(self.b2_storage.get_settings())
+
+    @_workspace_synchronized
+    def save_b2_settings(self, payload: dict[str, Any]) -> dict[str, Any]:
+        return self._b2_settings_with_revision(self.b2_storage.save_settings(payload))
+
+    @_workspace_synchronized
+    def test_b2_connection(self) -> dict[str, Any]:
+        return self._b2_settings_with_revision(self.b2_storage.test_connection())
+
+    @_workspace_synchronized
+    def list_b2_backups(self) -> list[dict[str, Any]]:
+        return self.b2_storage.list_backups()
+
+    @_workspace_synchronized
+    def create_b2_backup(self, expected: dict[str, Any]) -> dict[str, Any]:
+        if not isinstance(expected, dict):
+            raise ValidationError(
+                "A B2-mentéshez hiányzik a munkamenet-ellenőrzés.",
+                code="B2_BACKUP_CONTEXT_REQUIRED",
+            )
+        current = self.b2_storage.get_settings()
+        for field in ("bucket_name", "prefix", "key_id"):
+            if str(expected.get(field) or "") != str(current.get(field) or ""):
+                raise ConflictError(
+                    "A B2-kapcsolat beállításai egy másik böngészőfülön megváltoztak. Frissítsd a mentési panelt, majd próbáld újra.",
+                    code="B2_BACKUP_CONTEXT_CHANGED",
+                )
+        if expected.get("workspace_revision") != self._workspace_revision():
+            raise ConflictError(
+                "A családfa egy másik munkamenetben megváltozott. Frissítsd az oldalt a mentés előtt.",
+                code="B2_WORKSPACE_CHANGED",
+            )
+        with tempfile.TemporaryDirectory(prefix="ftree_b2_upload_") as tmp_dir:
+            archive_path = Path(tmp_dir) / "backup.ftree"
+            self.export_package(archive_path)
+            tree_name = str(self.get_tree_snapshot()["meta"]["tree_name"])
+            return self.b2_storage.upload_backup(tree_name, archive_path)
+
+    @_workspace_synchronized
+    def restore_b2_backup(
+        self, file_name: str, file_id: str, bucket_id: str
+    ) -> dict[str, Any]:
+        with tempfile.TemporaryDirectory(prefix="ftree_b2_download_") as tmp_dir:
+            archive_path = Path(tmp_dir) / "restore.ftree"
+            self.b2_storage.download_backup(file_name, file_id, bucket_id, archive_path)
+            restored = self.import_package(archive_path)
+        restored["backup"] = {"file_name": file_name}
+        return restored
+
+    @_workspace_synchronized
+    def disconnect_b2(self) -> None:
+        self.b2_storage.disconnect()
+
+    @_workspace_synchronized
     def export_gedcom(self) -> str:
         conn, repo = self._repo()
         try:
@@ -874,6 +987,7 @@ class FamilyTreeService:
                 relations=repo.list_parent_child(),
                 sources=repo.list_sources(),
                 person_sources=repo.list_person_sources(),
+                gedcom_metadata=repo.list_gedcom_metadata(),
             )
         finally:
             conn.close()
@@ -883,6 +997,7 @@ class FamilyTreeService:
         self, raw_bytes: bytes, *, tree_name: str | None = None
     ) -> dict[str, Any]:
         parsed = parse_gedcom_bytes(raw_bytes, override_tree_name=tree_name)
+        _validate_json_nesting_depth(parsed.metadata)
 
         with tempfile.TemporaryDirectory(prefix="ftree_ged_") as tmp_dir:
             tmp_ws = Path(tmp_dir) / "ws"
@@ -942,6 +1057,11 @@ class FamilyTreeService:
                         source_id=ps["source_id"],
                         citation_note=ps["citation_note"],
                     )
+                for entity_type, entities in parsed.metadata.items():
+                    for entity_id, payload in entities.items():
+                        if entity_type == "dataset" and entity_id == "root" and not payload.get("extra_records"):
+                            continue
+                        tmp_repo.set_gedcom_metadata(entity_type, entity_id, payload)
             finally:
                 tmp_conn.close()
 

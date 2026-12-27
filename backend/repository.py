@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections import deque
+import json
 import sqlite3
 import uuid
 from typing import Any
@@ -105,6 +106,31 @@ class FamilyRepository:
         )
         self.conn.commit()
         return name
+
+    def set_gedcom_metadata(
+        self, entity_type: str, entity_id: str, payload: dict[str, Any]
+    ) -> None:
+        self.conn.execute(
+            """
+            INSERT INTO gedcom_metadata (entity_type, entity_id, payload_json)
+            VALUES (?, ?, ?)
+            ON CONFLICT(entity_type, entity_id) DO UPDATE SET
+                payload_json = excluded.payload_json;
+            """,
+            (entity_type, entity_id, json.dumps(payload, ensure_ascii=False)),
+        )
+        self.conn.commit()
+
+    def list_gedcom_metadata(self) -> dict[str, dict[str, dict[str, Any]]]:
+        rows = self.conn.execute(
+            "SELECT entity_type, entity_id, payload_json FROM gedcom_metadata;"
+        ).fetchall()
+        result: dict[str, dict[str, dict[str, Any]]] = {}
+        for row in rows:
+            result.setdefault(str(row["entity_type"]), {})[str(row["entity_id"])] = json.loads(
+                str(row["payload_json"])
+            )
+        return result
 
     # --- Persons ---
     def list_persons(self, search: str = "") -> list[Person]:

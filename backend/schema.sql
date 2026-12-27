@@ -1,4 +1,4 @@
--- Családfa SQLite Schema (v2)
+-- Családfa SQLite Schema (v3)
 -- Foreign keys must also be enabled per connection: PRAGMA foreign_keys = ON;
 
 CREATE TABLE IF NOT EXISTS schema_migrations (
@@ -71,6 +71,32 @@ CREATE TABLE IF NOT EXISTS person_sources (
     created_at TEXT NOT NULL,
     PRIMARY KEY (person_id, source_id)
 );
+
+CREATE TABLE IF NOT EXISTS gedcom_metadata (
+    entity_type TEXT NOT NULL
+        CHECK (entity_type IN ('dataset', 'person', 'union', 'source')),
+    entity_id TEXT NOT NULL,
+    payload_json TEXT NOT NULL,
+    PRIMARY KEY (entity_type, entity_id)
+);
+
+CREATE TRIGGER IF NOT EXISTS delete_person_gedcom_metadata
+AFTER DELETE ON persons
+BEGIN
+    DELETE FROM gedcom_metadata WHERE entity_type = 'person' AND entity_id = OLD.id;
+END;
+
+CREATE TRIGGER IF NOT EXISTS delete_union_gedcom_metadata
+AFTER DELETE ON unions
+BEGIN
+    DELETE FROM gedcom_metadata WHERE entity_type = 'union' AND entity_id = OLD.id;
+END;
+
+CREATE TRIGGER IF NOT EXISTS delete_source_gedcom_metadata
+AFTER DELETE ON sources
+BEGIN
+    DELETE FROM gedcom_metadata WHERE entity_type = 'source' AND entity_id = OLD.id;
+END;
 
 -- Indexes for fast genealogy traversal & search
 CREATE INDEX IF NOT EXISTS idx_persons_full_name

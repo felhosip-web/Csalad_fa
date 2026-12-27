@@ -12,6 +12,7 @@ import tempfile
 from email.utils import formatdate, parsedate_to_datetime
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 import anyio
 from fastapi import Body, FastAPI, File, Query, Request, UploadFile
@@ -22,7 +23,7 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from .db import CURRENT_SCHEMA_VERSION
 from .media import CONTENT_TYPES, PILLOW_AVAILABLE, snapshot_media_file
-from .models import BackendError, PackageError, format_error_payload
+from .models import BackendError, PackageError, ValidationError, format_error_payload
 from .service import FamilyTreeService
 from .version import BACKEND_VERSION
 
@@ -106,6 +107,68 @@ def version() -> dict[str, Any]:
 @app.get("/api/tree")
 def get_tree(search: str = Query(default="")) -> dict[str, Any]:
     return service.get_tree_snapshot(search=search)
+
+
+def _require_local_b2_origin(request: Request) -> None:
+    origin_header = request.headers.get("origin")
+    if not origin_header and request.headers.get("sec-fetch-site") == "same-origin":
+        return
+    origin = urlsplit(origin_header or "")
+    if (
+        origin.scheme not in ("http", "https")
+        or origin.hostname not in ("127.0.0.1", "localhost", "::1")
+    ):
+        raise ValidationError(
+            "A B2-műveletet csak a helyi alkalmazásból lehet elindítani.",
+            code="B2_INVALID_ORIGIN",
+        )
+
+
+@app.get("/api/storage/b2")
+def get_b2_settings(request: Request) -> dict[str, Any]:
+    _require_local_b2_origin(request)
+    return service.get_b2_settings()
+
+
+@app.get("/api/storage/b2/backups")
+def list_b2_backups(request: Request) -> dict[str, Any]:
+    _require_local_b2_origin(request)
+    return {"backups": service.list_b2_backups()}
+
+
+@app.patch("/api/storage/b2")
+def save_b2_settings(request: Request, payload: dict[str, Any] = Body(...)) -> dict[str, Any]:
+    _require_local_b2_origin(request)
+    return service.save_b2_settings(payload)
+
+
+@app.post("/api/storage/b2/test")
+def test_b2_connection(request: Request) -> dict[str, Any]:
+    _require_local_b2_origin(request)
+    return service.test_b2_connection()
+
+
+@app.post("/api/storage/b2/backups", status_code=201)
+def create_b2_backup(request: Request, payload: dict[str, Any] = Body(...)) -> dict[str, Any]:
+    _require_local_b2_origin(request)
+    return {"backup": service.create_b2_backup(payload)}
+
+
+@app.post("/api/storage/b2/restore")
+def restore_b2_backup(request: Request, payload: dict[str, Any] = Body(...)) -> dict[str, Any]:
+    _require_local_b2_origin(request)
+    return service.restore_b2_backup(
+        str(payload.get("file_name") or ""),
+        str(payload.get("file_id") or ""),
+        str(payload.get("bucket_id") or ""),
+    )
+
+
+@app.delete("/api/storage/b2")
+def disconnect_b2(request: Request) -> dict[str, bool]:
+    _require_local_b2_origin(request)
+    service.disconnect_b2()
+    return {"disconnected": True}
 
 
 @app.patch("/api/tree/meta")

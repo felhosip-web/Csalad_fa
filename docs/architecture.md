@@ -26,3 +26,8 @@
    - **Ciklusvédelem**: új szülő-gyermek kapcsolat felvétele előtt szélességi kereséssel ellenőrzi, hogy a gyermek nem őse-e a szülőnek.
    - **Több házasság és féltestvérek**: a `parent_child.union_id` mező segítségével egy gyermek pontosan egy adott kapcsolathoz köthető. A `get_person_bundle()` ebből automatikusan számolja a `full` (mindkét szülő közös) és `half` (csak egy szülő közös) testvérviszonyokat.
    - **Gyors felvételi útvonalak**: `quick_add_parent`, `quick_add_child`, `quick_add_partner` egyetlen API-hívással hozza létre az új személyt és a hozzá tartozó kapcsolatot.
+
+5. **Opcionális Backblaze B2 (`backend/cloud_storage.py`)**
+   - Kézi mentésként a teljes `.ftree` csomagot tölti fel, és a bucketben lévő csomagokat validált importtal lehet visszaállítani.
+   - A B2 alkalmazáskulcs az operációs rendszer hitelesítőadat-tárában van; a helyi `cloud-storage.json` csak a nem titkos beállításokat tartalmazza.
+   - A B2-kulcsot egyetlen buckethez kell korlátozni, `listFiles`, `readFiles` és `writeFiles` jogosultságokkal. A szolgáltatás minden művelethez HTTPS-en, friss B2-token használatával csatlakozik.

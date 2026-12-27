@@ -15,6 +15,7 @@ import threading
 import time
 from types import SimpleNamespace
 import unittest
+from types import ModuleType, SimpleNamespace
 from unittest import mock
 import urllib.error
 import urllib.request
@@ -24,6 +25,7 @@ from pathlib import Path
 import backend.db as db_module
 from backend.gedcom import parse_gedcom_bytes
 from backend.db import CURRENT_SCHEMA_VERSION, connect_sqlite, ensure_schema, get_schema_version
+from backend.cloud_storage import BackblazeB2Client
 from backend.media import MAX_UPLOAD_BYTES
 from backend.models import (
     ConflictError,
@@ -69,6 +71,19 @@ def _run_crash_subprocess(command: list[str], *, cwd: Path) -> subprocess.Comple
         raise AssertionError(
             f"Crash-injection subprocess exceeded the 30-second timeout: {command!r}"
         ) from exc
+
+
+def fake_keyring_module() -> ModuleType:
+    module = ModuleType("keyring")
+    module.secrets = {}
+    module.get_keyring = lambda: SimpleNamespace(priority=1)
+    module.get_password = lambda service, username: module.secrets.get((service, username))
+    module.set_password = lambda service, username, password: module.secrets.__setitem__(
+        (service, username), password
+    )
+    module.delete_password = lambda service, username: module.secrets.pop((service, username))
+    module.errors = SimpleNamespace(PasswordDeleteError=KeyError)
+    return module
 
 
 class PartialDateTests(unittest.TestCase):
@@ -1004,10 +1019,11 @@ class SchemaAndServiceTests(unittest.TestCase):
 
         ged_text = self.service.export_gedcom()
         self.assertIn("0 HEAD", ged_text)
-        self.assertIn("1 CHAR UTF-8", ged_text)
+        self.assertIn("2 VERS 7.0.0", ged_text)
+        self.assertNotIn("1 CHAR", ged_text)
         self.assertIn("Kovács–Nagy családfa", ged_text)
         self.assertIn("Nagymama visszaemlékezése", ged_text)
-        self.assertIn("2 PEDI adopted", ged_text)
+        self.assertIn("2 PEDI ADOPTED", ged_text)
 
         # Invalid/empty GEDCOM must raise PackageError and keep target workspace untouched
         ws_other = Path(self.tmp.name) / "ws_ged"
@@ -1309,6 +1325,13 @@ class SchemaAndServiceTests(unittest.TestCase):
         )
         parsed = parse_gedcom_bytes(deeply_nested.encode("utf-8"))
         self.assertEqual(len(parsed.persons), 1)
+
+        deep_service = FamilyTreeService(Path(self.tmp.name) / "deep-json")
+        before = deep_service.get_tree_snapshot()
+        with self.assertRaises(PackageError) as depth_error:
+            deep_service.import_gedcom(deeply_nested.encode("utf-8"))
+        self.assertEqual(depth_error.exception.code, "GEDCOM_NESTING_LIMIT")
+        self.assertEqual(deep_service.get_tree_snapshot(), before)
 
         malformed = GEDCOM_HEADER + "0 @I1@ INDI\n1 _EXT\n3 _SKIP\n0 TRLR\n"
         with self.assertRaises(PackageError) as ctx:
@@ -2455,6 +2478,350 @@ class FastAPIMediaTests(unittest.TestCase):
                 holder.join(timeout=2)
             self.assertFalse(holder.is_alive())
 
+class BackblazeB2Tests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.workspace = Path(self.tmp.name) / "ws"
+        self.service = FamilyTreeService(self.workspace)
+        self.keyring = fake_keyring_module()
+
+    def tearDown(self) -> None:
+        self.tmp.cleanup()
+
+    def _configure(self) -> None:
+        self.service.save_b2_settings(
+            {
+                "enabled": True,
+                "bucket_name": "family-backup",
+                "prefix": "family/tree",
+                "key_id": "test-key-id",
+                "application_key": "test-application-secret",
+            }
+        )
+
+    def test_keyring_delete_failure_keeps_configuration(self) -> None:
+        with mock.patch.dict(sys.modules, {"keyring": self.keyring}):
+            self._configure()
+            self.keyring.delete_password = lambda *_args: (_ for _ in ()).throw(
+                self.keyring.errors.PasswordDeleteError("unlock cancelled")
+            )
+            with self.assertRaises(ValidationError) as error:
+                self.service.disconnect_b2()
+            self.assertEqual(error.exception.code, "B2_KEYRING_DELETE_FAILED")
+            self.assertTrue((self.workspace / "cloud-storage.json").is_file())
+
+    def test_application_key_is_only_saved_to_keyring(self) -> None:
+        with mock.patch.dict(sys.modules, {"keyring": self.keyring}):
+            settings = self.service.save_b2_settings(
+                {
+                    "enabled": False,
+                    "bucket_name": "family-backup",
+                    "prefix": "family/tree",
+                    "key_id": "test-key-id",
+                    "application_key": "test-application-secret",
+                }
+            )
+            config_text = (self.workspace / "cloud-storage.json").read_text(encoding="utf-8")
+
+            self.assertTrue(settings["application_key_set"])
+            self.assertNotIn("test-application-secret", config_text)
+            self.assertNotIn("test-application-secret", json.dumps(settings))
+            self.service.disconnect_b2()
+            self.assertEqual(self.keyring.secrets, {})
+            self.assertFalse((self.workspace / "cloud-storage.json").exists())
+
+    def test_secret_rotation_uses_separate_slots_and_removes_old_secret(self) -> None:
+        with mock.patch.dict(sys.modules, {"keyring": self.keyring}):
+            first = self.service.save_b2_settings({
+                "enabled": False, "bucket_name": "family-backup", "prefix": "family/tree",
+                "key_id": "old-key-id", "application_key": "old-secret",
+            })
+            old_config = json.loads((self.workspace / "cloud-storage.json").read_text(encoding="utf-8"))
+            old_ref = old_config["secret_ref"]
+            second = self.service.save_b2_settings({
+                "enabled": False, "bucket_name": "family-backup", "prefix": "family/tree",
+                "key_id": "new-key-id", "application_key": "new-secret",
+            })
+            new_config = json.loads((self.workspace / "cloud-storage.json").read_text(encoding="utf-8"))
+            self.assertNotEqual(old_ref, new_config["secret_ref"])
+            self.assertEqual(second["key_id"], "new-key-id")
+            self.assertEqual(len(self.keyring.secrets), 1)
+            self.assertEqual(
+                self.keyring.get_password("Csaladfa-Backblaze-B2", self.service.b2_storage._keyring_username(new_config["secret_ref"])),
+                "new-secret",
+            )
+            self.service.disconnect_b2()
+            self.assertEqual(self.keyring.secrets, {})
+
+    def test_interrupted_initial_secret_write_is_cleaned_from_pending_journal(self) -> None:
+        storage = self.service.b2_storage
+        with mock.patch.dict(sys.modules, {"keyring": self.keyring}):
+            storage._write_pending_secret_rotation({"new_secret_ref": "orphan-ref", "old_secret_ref": None})
+            storage._set_secret("orphan-ref", "orphan-secret")
+            storage.get_settings()
+            self.assertEqual(self.keyring.secrets, {})
+            self.assertFalse(storage.pending_secret_path.exists())
+
+    def test_application_key_is_not_saved_without_a_secure_keyring(self) -> None:
+        with mock.patch.dict(sys.modules, {"keyring": None}):
+            with self.assertRaises(ValidationError) as ctx:
+                self.service.save_b2_settings(
+                    {
+                        "enabled": False,
+                        "key_id": "test-key-id",
+                        "application_key": "test-application-secret",
+                    }
+                )
+        self.assertEqual(ctx.exception.code, "B2_KEYRING_UNAVAILABLE")
+        self.assertFalse((self.workspace / "cloud-storage.json").exists())
+
+    def test_b2_connection_probe_uses_configured_prefix(self) -> None:
+        client = BackblazeB2Client(
+            key_id="test-key-id", application_key="test-key", bucket_name="family-backup"
+        )
+        client._authorize = mock.Mock()
+        client.bucket_id = "bucket-id"
+        client._post_json = mock.Mock(return_value={})
+        client.test_connection("private/family")
+        client._post_json.assert_called_once_with(
+            "b2_list_file_names",
+            {"bucketId": "bucket-id", "prefix": "private/family/", "maxFileCount": 1},
+        )
+
+    def test_b2_connection_requires_all_access_modes(self) -> None:
+        client = BackblazeB2Client(
+            key_id="test-key-id",
+            application_key="test-key",
+            bucket_name="family-backup",
+        )
+        response = mock.MagicMock()
+        response.__enter__.return_value = response
+        response.read.return_value = json.dumps(
+            {
+                "authorizationToken": "token",
+                "apiInfo": {"storageApi": {
+                    "apiUrl": "https://api.example.test",
+                    "downloadUrl": "https://download.example.test",
+                    "bucketId": "bucket-id",
+                    "bucketName": "family-backup",
+                    "capabilities": ["listFiles", "readFiles"],
+                }},
+            }
+        ).encode("utf-8")
+        with mock.patch("backend.cloud_storage.urlopen", return_value=response):
+            with self.assertRaises(ValidationError) as ctx:
+                client.test_connection()
+        self.assertEqual(ctx.exception.code, "B2_INSUFFICIENT_CAPABILITIES")
+
+    def test_b2_connection_rejects_an_unscoped_or_mismatched_bucket(self) -> None:
+        client = BackblazeB2Client(
+            key_id="test-key-id",
+            application_key="test-key",
+            bucket_name="family-backup",
+        )
+        response = mock.MagicMock()
+        response.__enter__.return_value = response
+        response.read.return_value = json.dumps(
+            {
+                "authorizationToken": "token",
+                "apiInfo": {"storageApi": {
+                    "apiUrl": "https://api.example.test",
+                    "downloadUrl": "https://download.example.test",
+                    "bucketId": "other-bucket-id",
+                    "bucketName": "other-bucket",
+                    "capabilities": ["listFiles", "readFiles", "writeFiles"],
+                }},
+            }
+        ).encode("utf-8")
+        with mock.patch("backend.cloud_storage.urlopen", return_value=response):
+            with self.assertRaises(ValidationError) as ctx:
+                client.test_connection()
+        self.assertEqual(ctx.exception.code, "B2_BUCKET_MISMATCH")
+
+    def test_list_backups_paginates_and_omits_non_package_files(self) -> None:
+        client = BackblazeB2Client(
+            key_id="test-key-id",
+            application_key="test-key",
+            bucket_name="family-backup",
+        )
+        client._authorize = mock.Mock()
+        client.bucket_id = "bucket-id"
+        client._post_json = mock.Mock(
+            side_effect=[
+                {
+                    "files": [
+                        {
+                            "fileId": "older-file-id",
+                            "bucketId": "bucket-id",
+                            "fileName": "family/tree/older.ftree",
+                            "contentLength": 120,
+                            "uploadTimestamp": 100,
+                            "action": "upload",
+                        },
+                        {
+                            "fileName": "family/tree/readme.txt",
+                            "contentLength": 10,
+                            "uploadTimestamp": 300,
+                            "action": "upload",
+                        },
+                    ],
+                    "nextFileName": "family/tree/newer.ftree",
+                },
+                {
+                    "files": [
+                        {
+                            "fileId": "newer-file-id",
+                            "bucketId": "bucket-id",
+                            "fileName": "family/tree/newer.ftree",
+                            "contentLength": 240,
+                            "uploadTimestamp": 200,
+                            "action": "upload",
+                        }
+                    ]
+                },
+            ]
+        )
+
+        backups = client.list_backups("family/tree")
+
+        self.assertEqual([backup["file_name"] for backup in backups], [
+            "family/tree/newer.ftree",
+            "family/tree/older.ftree",
+        ])
+        self.assertEqual(client._post_json.call_count, 2)
+
+    def test_b2_backup_can_be_restored_and_rejects_out_of_prefix_names(self) -> None:
+        with mock.patch.dict(sys.modules, {"keyring": self.keyring}):
+            self._configure()
+            original = self.service.create_person({"full_name": "Eredeti Személy"})
+            remote_files: dict[str, bytes] = {}
+
+            def upload(file_name: str, archive_path: Path) -> dict[str, object]:
+                remote_files[file_name] = archive_path.read_bytes()
+                return {
+                    "fileName": file_name,
+                    "fileId": f"file-id-{len(remote_files)}",
+                    "bucketId": "bucket-id",
+                    "contentLength": len(remote_files[file_name]),
+                    "uploadTimestamp": 1,
+                }
+
+            with mock.patch.object(BackblazeB2Client, "upload_file", side_effect=upload):
+                backup_context = self.service.get_b2_settings()
+                backup = self.service.create_b2_backup(backup_context)
+
+            self.service.create_person({"full_name": "Új Személy"})
+
+            def download(file_name: str, target_path: Path) -> None:
+                target_path.write_bytes(remote_files[file_name])
+
+            with mock.patch.object(BackblazeB2Client, "download_file_by_id", side_effect=lambda file_id, bucket_id, file_name, target: download(file_name, target)):
+                with self.assertRaises(ValidationError):
+                    self.service.restore_b2_backup("../outside.ftree", "file-id", "bucket-id")
+                restored = self.service.restore_b2_backup(backup["file_name"], backup["file_id"], backup["bucket_id"])
+
+            self.assertEqual(restored["tree"]["meta"]["person_count"], 1)
+            self.assertEqual(restored["tree"]["persons"][0]["id"], original["id"])
+
+            stale_context = self.service.get_b2_settings()
+            self.service.create_person({"full_name": "Másik fülön módosítva"})
+            with self.assertRaises(ConflictError) as stale_error:
+                self.service.create_b2_backup(stale_context)
+            self.assertEqual(stale_error.exception.code, "B2_WORKSPACE_CHANGED")
+
+    def test_gedcom7_roundtrip_preserves_extensions_dates_and_legacy_ansi_import(self) -> None:
+        gedcom7 = (
+            "\ufeff0 HEAD\n"
+            "1 SOUR InteropTest\n"
+            "1 GEDC\n"
+            "2 VERS 7.0.0\n"
+            "1 SCHMA\n"
+            "2 TAG _TREE https://example.test/tree-name\n"
+            "0 @I1@ INDI\n"
+            "1 NAME Jane /Doe/\n"
+            "2 GIVN Jane\n"
+            "2 SURN Doe\n"
+            "1 SEX F\n"
+            "1 FAMS @F1@\n"
+            "2 NOTE spouse family link\n"
+            "1 BIRT\n"
+            "2 DATE ABT 12 FEB 1900\n"
+            "2 PLAC Szeged, Hungary\n"
+            "1 NOTE @@starts with at-sign\n"
+            "2 CONT @@continued at-sign\n"
+            "1 _OCC Historian\n"
+            "0 @I2@ INDI\n"
+            "1 NAME John /Doe/\n"
+            "1 SEX M\n"
+            "0 @I3@ INDI\n"
+            "1 NAME Child /Doe/\n"
+            "1 FAMC @F1@\n"
+            "2 PEDI birth\n"
+            "2 NOTE parent family link\n"
+            "1 SOUR @S1@\n"
+            "2 PAGE Registry book 4\n"
+            "2 DATA Citation detail\n"
+            "0 @F1@ FAM\n"
+            "1 HUSB @I1@\n"
+            "1 WIFE @I2@\n"
+            "1 CHIL @I3@\n"
+            "1 MARR Y\n"
+            "2 DATE BET 1 JAN 1900 AND 31 DEC 1900\n"
+            "2 PLAC Budapest, Hungary\n"
+            "0 @S1@ SOUR\n"
+            "1 TITL Birth register\n"
+            "1 AUTH County archive\n"
+            "1 DATA\n"
+            "2 DATE 1901\n"
+            "0 @R1@ REPO\n"
+            "1 NAME Local archive\n"
+            "0 TRLR\n"
+        ).encode("utf-8")
+        svc = FamilyTreeService(Path(self.tmp.name) / "ws_ged7")
+        imported = svc.import_gedcom(gedcom7)
+
+        by_name = {person["full_name"]: person for person in imported["tree"]["persons"]}
+        self.assertIn("Jane Doe", by_name)
+        jane = svc.get_person_bundle(by_name["Jane Doe"]["id"])
+        self.assertEqual(jane["person"]["birth_date"], "~1900-02-12")
+        child = svc.get_person_bundle(by_name["Child Doe"]["id"])
+        self.assertEqual(len(child["sources"]), 1)
+
+        exported = svc.export_gedcom()
+        self.assertIn("2 DATE ABT 12 FEB 1900", exported)
+        self.assertIn("2 DATE BET 1 JAN 1900 AND 31 DEC 1900", exported)
+        self.assertIn("2 PLAC Szeged, Hungary", exported)
+        self.assertIn("1 _OCC Historian", exported)
+        self.assertIn("2 NOTE spouse family link", exported)
+        self.assertIn("2 NOTE parent family link", exported)
+        self.assertIn("1 NOTE @@starts with at-sign", exported)
+        self.assertIn("2 CONT @@continued at-sign", exported)
+        self.assertIn("0 @R1@ REPO", exported)
+        self.assertIn("1 AUTH County archive", exported)
+        self.assertIn("2 DATA Citation detail", exported)
+
+        legacy_ansi = (
+            "0 HEAD\n"
+            "1 CHAR ANSI\n"
+            "1 GEDC\n"
+            "2 VERS 5.5.1\n"
+            "0 @I1@ INDI\n"
+            "1 NAME /Kovács/ Béla\n"
+            "0 TRLR\n"
+        ).encode("cp1250")
+        ansi_service = FamilyTreeService(Path(self.tmp.name) / "ws_ansi")
+        ansi_result = ansi_service.import_gedcom(legacy_ansi)
+        self.assertEqual(ansi_result["tree"]["persons"][0]["full_name"], "Kovács Béla")
+
+        invalid_v7_encoding = (
+            "0 HEAD\n1 GEDC\n2 VERS 7.0.0\n"
+            "0 @I1@ INDI\n1 NAME /Kovács/ Béla\n0 TRLR\n"
+        ).encode("cp1250")
+        with self.assertRaises(PackageError) as encoding_ctx:
+            ansi_service.import_gedcom(invalid_v7_encoding)
+        self.assertEqual(encoding_ctx.exception.code, "INVALID_GEDCOM_ENCODING")
+
+
 class HTTPServerIntegrationTests(unittest.TestCase):
     def setUp(self) -> None:
         self.tmp = tempfile.TemporaryDirectory()
@@ -2470,13 +2837,21 @@ class HTTPServerIntegrationTests(unittest.TestCase):
         self.thread.join(timeout=2)
         self.tmp.cleanup()
 
-    def _req(self, method: str, path: str, body: dict | None = None) -> tuple[int, dict]:
+    def _req(
+        self,
+        method: str,
+        path: str,
+        body: dict | None = None,
+        headers: dict[str, str] | None = None,
+    ) -> tuple[int, dict]:
         data = json.dumps(body).encode("utf-8") if body is not None else None
-        headers = {"Content-Type": "application/json"} if body is not None else {}
+        request_headers = dict(headers or {})
+        if body is not None:
+            request_headers["Content-Type"] = "application/json"
         req = urllib.request.Request(
             f"http://127.0.0.1:{self.port}{path}",
             data=data,
-            headers=headers,
+            headers=request_headers,
             method=method,
         )
         try:
@@ -2581,6 +2956,60 @@ class HTTPServerIntegrationTests(unittest.TestCase):
         self.assertEqual(health["status"], "ok")
         self.assertEqual(health["version"], BACKEND_VERSION)
         self.assertEqual(health["backend_version"], BACKEND_VERSION)
+
+        status, b2_default = self._req(
+            "GET", "/api/storage/b2", headers={"Origin": "http://127.0.0.1:3000"}
+        )
+        self.assertEqual(status, 200)
+        self.assertFalse(b2_default["enabled"])
+        status, same_origin_settings = self._req(
+            "GET", "/api/storage/b2", headers={"Sec-Fetch-Site": "same-origin"}
+        )
+        self.assertEqual(status, 200)
+        self.assertFalse(same_origin_settings["enabled"])
+        status, cross_origin_settings = self._req(
+            "GET", "/api/storage/b2", headers={"Origin": "https://example.com"}
+        )
+        self.assertEqual(status, 422)
+        self.assertEqual(cross_origin_settings["error"]["code"], "B2_INVALID_ORIGIN")
+
+        fake_keyring = fake_keyring_module()
+        with mock.patch.dict(sys.modules, {"keyring": fake_keyring}):
+            status, b2_saved = self._req(
+                "PATCH",
+                "/api/storage/b2",
+                {
+                    "enabled": False,
+                    "bucket_name": "family-backup",
+                    "prefix": "family/tree",
+                    "key_id": "test-key-id",
+                    "application_key": "do-not-return-this-secret",
+                },
+                headers={"Origin": "http://127.0.0.1:3000"},
+            )
+            self.assertEqual(status, 200)
+            self.assertNotIn("do-not-return-this-secret", json.dumps(b2_saved))
+            self.assertNotIn(
+                "do-not-return-this-secret",
+                (self.service.workspace_dir / "cloud-storage.json").read_text(encoding="utf-8"),
+            )
+
+            status, cross_origin = self._req(
+                "DELETE",
+                "/api/storage/b2",
+                headers={"Origin": "https://example.com"},
+            )
+            self.assertEqual(status, 422)
+            self.assertEqual(cross_origin["error"]["code"], "B2_INVALID_ORIGIN")
+
+            status, b2_disconnected = self._req(
+                "DELETE",
+                "/api/storage/b2",
+                headers={"Origin": "http://127.0.0.1:3000"},
+            )
+            self.assertEqual(status, 200)
+            self.assertTrue(b2_disconnected["disconnected"])
+            self.assertFalse((self.service.workspace_dir / "cloud-storage.json").exists())
 
         status, ver = self._req("GET", "/api/version")
         self.assertEqual(status, 200)

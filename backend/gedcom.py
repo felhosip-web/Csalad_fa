@@ -1,4 +1,4 @@
-"""GEDCOM 5.5.1 (.ged) UTF-8 import and export for persons, families, and sources."""
+"""GEDCOM 7 export and GEDCOM 5.5.1/7 import for family trees."""
 
 from __future__ import annotations
 
@@ -44,12 +44,26 @@ def _normalize_gedcom_relation(value: str, field: str) -> str:
     return relation_type
 
 
+def _parse_gedcom_pedi(node: _GedNode, field: str) -> str:
+    value = node.value.strip()
+    if value.upper() == "OTHER":
+        phrases = _child_map(node).get("PHRASE", [])
+        if len(phrases) != 1:
+            raise PackageError(
+                f"A GEDCOM {field} OTHER értékéhez pontosan egy PHRASE mező szükséges.",
+                code="INVALID_GEDCOM_FAMILY",
+            )
+        return _normalize_gedcom_relation(phrases[0].value, field)
+    return _normalize_gedcom_relation(value, field)
+
+
 @dataclass
 class _GedNode:
     level: int
     tag: str
     value: str
     xref: str | None = None
+    escaped_value: bool = False
     children: list[_GedNode] = field(default_factory=list)
 
 
@@ -61,6 +75,8 @@ class ParsedGedcomData:
     relations: list[dict[str, Any]]
     sources: list[dict[str, Any]]
     person_sources: list[dict[str, Any]]
+    metadata: dict[str, dict[str, dict[str, Any]]]
+    extra_records: list[dict[str, Any]]
 
 
 def _format_gedcom_date(normalized: str) -> str:
@@ -178,9 +194,186 @@ def _unescape_gedcom_text(text: str) -> str:
 def _emit_multiline(lines: list[str], level: int, tag: str, text: str) -> None:
     clean = (text or "").replace("\r\n", "\n").replace("\r", "\n")
     rows = clean.split("\n")
-    lines.append(f"{level} {tag} {rows[0]}".rstrip())
+    lines.append(f"{level} {tag} {_escape_gedcom_text(rows[0])}".rstrip())
     for extra in rows[1:]:
-        lines.append(f"{level + 1} CONT {extra}".rstrip())
+        lines.append(f"{level + 1} CONT {_escape_gedcom_text(extra)}".rstrip())
+
+
+def _escape_gedcom_line_value(value: str) -> str:
+    return f"@{value}" if value.startswith("@") else value
+
+
+def _node_to_data(node: _GedNode, *, exclude_children: set[str] | None = None) -> dict[str, Any]:
+    """Convert a GEDCOM subtree without recursion (imports may contain deep nesting)."""
+    excluded = exclude_children or set()
+    root: dict[str, Any] = {
+        "tag": node.tag, "value": node.value, "xref": node.xref,
+        "escaped_value": node.escaped_value, "children": [],
+    }
+    pending: list[tuple[_GedNode, dict[str, Any]]] = [(node, root)]
+    while pending:
+        current, target = pending.pop()
+        children: list[dict[str, Any]] = []
+        target["children"] = children
+        for child in current.children:
+            if current is node and child.tag in excluded:
+                continue
+            child_data: dict[str, Any] = {
+                "tag": child.tag, "value": child.value, "xref": child.xref,
+                "escaped_value": child.escaped_value, "children": [],
+            }
+            children.append(child_data)
+            pending.append((child, child_data))
+    return root
+
+def _emit_saved_node(lines: list[str], node: dict[str, Any], level: int, parent_tag: str | None = None) -> None:
+    pending = [(node, level, parent_tag)]
+    while pending:
+        current, current_level, current_parent = pending.pop()
+        tag = str(current["tag"])
+        value = str(current.get("value", ""))
+        children = list(current.get("children", []))
+        if current_parent == "NAME" and tag == "TYPE":
+            normalized = value.strip().upper()
+            allowed = {"AKA", "BIRTH", "IMMIGRANT", "MAIDEN", "MARRIED", "PROFESSIONAL", "RELIGIOUS", "OTHER"}
+            if normalized in allowed:
+                value = normalized
+            elif not re.fullmatch(r"_[A-Za-z0-9_]+", value):
+                value = "OTHER"
+                if not any(str(child.get("tag", "")).upper() == "PHRASE" for child in children):
+                    children.append({"tag": "PHRASE", "value": str(current.get("value", "")), "children": []})
+        xref = current.get("xref")
+        if current.get("escaped_value"):
+            _emit_multiline(lines, current_level, tag, value)
+        elif xref:
+            line = f"{current_level} {xref} {tag}"
+            if value:
+                line += f" {_escape_gedcom_line_value(value)}"
+            lines.append(line)
+        elif _GEDCOM_POINTER_RE.fullmatch(value):
+            lines.append(f"{current_level} {tag} {value}")
+        else:
+            _emit_multiline(lines, current_level, tag, value)
+        for child in reversed(children):
+            pending.append((child, current_level + 1, tag))
+
+def _collect_retained_xrefs(value: Any, used: set[str]) -> None:
+    """Reserve retained-record xrefs iteratively before allocating new identifiers."""
+    pending = [value]
+    while pending:
+        current = pending.pop()
+        if isinstance(current, dict):
+            xref = current.get("xref")
+            if "tag" in current and isinstance(xref, str) and _GEDCOM_POINTER_RE.fullmatch(xref):
+                used.add(xref)
+            pending.extend(current.values())
+        elif isinstance(current, (list, tuple)):
+            pending.extend(current)
+
+def _collect_retained_pointer_xrefs(value: Any, pointers: set[str]) -> None:
+    """Collect retained pointer IDs so deleted targets cannot be silently reassigned."""
+    pointer_tags = {"FAMC", "FAMS", "HUSB", "WIFE", "CHIL", "ASSO", "ALIA", "SOUR", "REPO", "SUBM"}
+    pending = [value]
+    while pending:
+        current = pending.pop()
+        if isinstance(current, dict):
+            tag = str(current.get("tag") or "").upper()
+            raw_value = current.get("value")
+            if (
+                tag in pointer_tags
+                and not current.get("escaped_value")
+                and isinstance(raw_value, str)
+                and _GEDCOM_POINTER_RE.fullmatch(raw_value.strip())
+            ):
+                pointers.add(raw_value.strip())
+            pending.extend(current.values())
+        elif isinstance(current, (list, tuple)):
+            pending.extend(current)
+
+
+def _validate_retained_metadata_references(
+    metadata: dict[str, Any], targets: dict[str, set[str]]
+) -> None:
+    """Reject retained pointers whose target record is no longer present."""
+    pointer_targets = {
+        "FAMC": "FAM", "FAMS": "FAM", "HUSB": "INDI", "WIFE": "INDI",
+        "CHIL": "INDI", "ASSO": "INDI", "ALIA": "INDI",
+        "SOUR": "SOUR", "REPO": "REPO", "SUBM": "SUBM",
+    }
+    pending: list[Any] = [metadata]
+    while pending:
+        current = pending.pop()
+        if isinstance(current, dict):
+            tag = str(current.get("tag") or "").upper()
+            value = current.get("value")
+            target_kind = pointer_targets.get(tag)
+            if (
+                target_kind
+                and not current.get("escaped_value")
+                and isinstance(value, str)
+                and _GEDCOM_POINTER_RE.fullmatch(value.strip())
+                and value.strip() not in targets.get(target_kind, set())
+            ):
+                raise PackageError(
+                    f"A megőrzött GEDCOM {tag} hivatkozás célrekordja már nem létezik: {value.strip()}.",
+                    code="UNRESOLVED_GEDCOM_REFERENCE",
+                )
+            pending.extend(current.values())
+        elif isinstance(current, (list, tuple)):
+            pending.extend(current)
+
+
+def _allocate_xref(
+    preferred: str | None,
+    prefix: str,
+    index: int,
+    used: set[str],
+) -> str:
+    if preferred and re.fullmatch(r"@[^@\s]+@", preferred) and preferred not in used:
+        used.add(preferred)
+        return preferred
+    candidate_index = index
+    candidate = f"@{prefix}{candidate_index}@"
+    while candidate in used:
+        candidate_index += 1
+        candidate = f"@{prefix}{candidate_index}@"
+    used.add(candidate)
+    return candidate
+
+
+def _emit_event(
+    lines: list[str],
+    tag: str,
+    normalized_date: str,
+    event_data: dict[str, Any] | None,
+    *,
+    value: str = "",
+) -> None:
+    data = event_data or {}
+    extras = data.get("extra_structures", [])
+    original_date = str(data.get("raw_date", ""))
+    parsed_original_date = str(data.get("normalized_date", ""))
+    date_value = (
+        original_date
+        if original_date and normalized_date == parsed_original_date
+        else _format_gedcom_date(normalized_date)
+    )
+    date_extras = (
+        data.get("date_extra_structures", [])
+        if normalized_date == parsed_original_date else []
+    )
+    if not date_value and not extras and not date_extras and not value:
+        return
+    line = f"1 {tag}"
+    if value:
+        line += f" {_escape_gedcom_line_value(value)}"
+    lines.append(line)
+    if date_value:
+        _emit_multiline(lines, 2, "DATE", date_value)
+        for date_extra in date_extras:
+            _emit_saved_node(lines, date_extra, 3, "DATE")
+    for extra in extras:
+        _emit_saved_node(lines, extra, 2)
 
 
 def export_gedcom_text(
@@ -191,10 +384,42 @@ def export_gedcom_text(
     relations: list[ParentChild],
     sources: list[SourceRecord],
     person_sources: list[PersonSourceLink],
+    gedcom_metadata: dict[str, dict[str, dict[str, Any]]] | None = None,
 ) -> str:
-    """Serialize the active family tree into UTF-8 GEDCOM 5.5.1 text."""
-    person_xref: dict[str, str] = {p.id: f"@I{idx + 1}@" for idx, p in enumerate(persons)}
-    source_xref: dict[str, str] = {s.id: f"@S{idx + 1}@" for idx, s in enumerate(sources)}
+    """Serialize the active family tree into UTF-8 FamilySearch GEDCOM 7 text."""
+    metadata = gedcom_metadata or {}
+    person_metadata = metadata.get("person", {})
+    union_metadata = metadata.get("union", {})
+    source_metadata = metadata.get("source", {})
+    used_xrefs: set[str] = set()
+    _collect_retained_xrefs(metadata, used_xrefs)
+    person_xref = {
+        p.id: _allocate_xref(
+            person_metadata.get(p.id, {}).get("original_xref"),
+            "I",
+            idx + 1,
+            used_xrefs,
+        )
+        for idx, p in enumerate(persons)
+    }
+    source_xref = {
+        s.id: _allocate_xref(
+            source_metadata.get(s.id, {}).get("original_xref"),
+            "S",
+            idx + 1,
+            used_xrefs,
+        )
+        for idx, s in enumerate(sources)
+    }
+    active_original_xrefs = set(person_xref.values()) | set(source_xref.values())
+    active_original_xrefs.update(
+        str(union_metadata.get(union.id, {}).get("original_xref"))
+        for union in unions
+        if union_metadata.get(union.id, {}).get("original_xref")
+    )
+    retained_pointer_xrefs: set[str] = set()
+    _collect_retained_pointer_xrefs(metadata, retained_pointer_xrefs)
+    used_xrefs.update(retained_pointer_xrefs - active_original_xrefs)
 
     # Build family groups: existing unions + synthetic single-parent families for unlinked relations
     families: list[dict[str, Any]] = []
@@ -205,7 +430,13 @@ def export_gedcom_text(
         union_to_fam_idx[u.id] = fam_idx
         families.append(
             {
-                "xref": f"@F{fam_idx + 1}@",
+                "xref": _allocate_xref(
+                    union_metadata.get(u.id, {}).get("original_xref"),
+                    "F",
+                    fam_idx + 1,
+                    used_xrefs,
+                ),
+                "union_id": u.id,
                 "partner1_id": u.partner1_id,
                 "partner2_id": u.partner2_id,
                 "status": u.status,
@@ -234,11 +465,12 @@ def export_gedcom_text(
         else:
             if rel.parent_id not in single_parent_fam_idx:
                 fam_idx = len(families)
-                xref = f"@F{fam_idx + 1}@"
+                xref = _allocate_xref(None, "F", fam_idx + 1, used_xrefs)
                 single_parent_fam_idx[rel.parent_id] = fam_idx
                 families.append(
                     {
                         "xref": xref,
+                        "union_id": None,
                         "partner1_id": rel.parent_id,
                         "partner2_id": None,
                         "status": "unknown",
@@ -263,63 +495,132 @@ def export_gedcom_text(
         if link.source_id in source_xref:
             sources_by_person.setdefault(link.person_id, []).append(link)
 
+    retained_targets = {
+        "INDI": set(person_xref.values()),
+        "FAM": {str(fam["xref"]) for fam in families},
+        "SOUR": set(source_xref.values()),
+        "REPO": {
+            str(record.get("xref"))
+            for record in metadata.get("dataset", {}).get("root", {}).get("extra_records", [])
+            if str(record.get("tag", "")).upper() == "REPO" and record.get("xref")
+        },
+        "SUBM": {
+            str(record.get("xref"))
+            for record in metadata.get("dataset", {}).get("root", {}).get("extra_records", [])
+            if str(record.get("tag", "")).upper() == "SUBM" and record.get("xref")
+        },
+    }
+    validation_metadata = dict(metadata)
+    validation_persons: dict[str, dict[str, Any]] = {}
+    person_by_id_for_validation = {person.id: person for person in persons}
+    for person_id, person_data in person_metadata.items():
+        filtered = dict(person_data)
+        person = person_by_id_for_validation.get(person_id)
+        if person is not None and person.is_living:
+            filtered["events"] = {
+                tag: event for tag, event in person_data.get("events", {}).items()
+                if tag != "DEAT"
+            }
+            filtered["extra_structures"] = [
+                node for node in person_data.get("extra_structures", [])
+                if str(node.get("tag", "")).upper() != "DEAT"
+            ]
+        validation_persons[person_id] = filtered
+    validation_metadata["person"] = validation_persons
+    _validate_retained_metadata_references(validation_metadata, retained_targets)
+
     lines: list[str] = [
         "0 HEAD",
         "1 SOUR Csaladfa",
         f"2 VERS {BACKEND_VERSION}",
         "2 NAME Családfa",
         "1 GEDC",
-        "2 VERS 5.5.1",
-        "2 FORM LINEAGE-LINKED",
-        "1 CHAR UTF-8",
-        f"1 _TREE {tree_name or 'Új családfa'}",
-        f"1 NOTE {tree_name or 'Új családfa'}",
+        "2 VERS 7.0.0",
+        "1 SCHMA",
+        "2 TAG _TREE https://github.com/felhosip-web/Csalad_fa/gedcom/v1/tree-name",
+        "2 TAG _USTAT https://github.com/felhosip-web/Csalad_fa/gedcom/v1/union-status",
+        "2 TAG _TYPE https://github.com/felhosip-web/Csalad_fa/gedcom/v1/source-type",
     ]
+    _emit_multiline(lines, 1, "_TREE", tree_name or "Új családfa")
 
     for p in persons:
         xref = person_xref[p.id]
         lines.append(f"0 {xref} INDI")
-        lines.append(f"1 NAME {_format_gedcom_name(p.full_name)}")
-        if p.birth_name.strip():
-            lines.append(f"1 NAME {_format_gedcom_name(p.birth_name)}")
-            lines.append("2 TYPE maiden")
+        person_data = person_metadata.get(p.id, {})
+        saved_names = person_data.get("names", [])
+        if (
+            saved_names
+            and p.full_name == person_data.get("original_full_name", "")
+            and p.birth_name == person_data.get("original_birth_name", "")
+        ):
+            for name_data in saved_names:
+                _emit_saved_node(lines, name_data["node"], 1)
+        else:
+            _emit_multiline(lines, 1, "NAME", _format_gedcom_name(p.full_name))
+            if p.birth_name.strip():
+                _emit_multiline(lines, 1, "NAME", _format_gedcom_name(p.birth_name))
+                lines.append("2 TYPE MAIDEN")
+            for name_data in saved_names:
+                if name_data.get("normalized") not in (
+                    person_data.get("original_full_name", ""),
+                    person_data.get("original_birth_name", ""),
+                ):
+                    _emit_saved_node(lines, name_data["node"], 1)
 
         sex = "M" if p.gender == "male" else "F" if p.gender == "female" else "X" if p.gender == "other" else "U"
         lines.append(f"1 SEX {sex}")
 
-        if p.birth_date:
-            lines.append("1 BIRT")
-            lines.append(f"2 DATE {_format_gedcom_date(p.birth_date)}")
-
-        if p.death_date:
-            lines.append("1 DEAT")
-            lines.append(f"2 DATE {_format_gedcom_date(p.death_date)}")
-        elif not p.is_living:
-            lines.append("1 DEAT Y")
+        person_events = person_data.get("events", {})
+        _emit_event(lines, "BIRT", p.birth_date, person_events.get("BIRT"))
+        death_event = None if p.is_living else person_events.get("DEAT")
+        if not p.is_living and (p.death_date or death_event or not p.is_living):
+            _emit_event(
+                lines,
+                "DEAT",
+                p.death_date,
+                death_event,
+                value="Y" if not p.is_living and not p.death_date else "",
+            )
 
         if p.notes.strip():
-            _emit_multiline(lines, 1, "NOTE", _escape_gedcom_text(p.notes))
+            _emit_multiline(lines, 1, "NOTE", p.notes)
+
+        for extra in person_data.get("extra_structures", []):
+            if p.is_living and str(extra.get("tag", "")).upper() == "DEAT":
+                continue
+            _emit_saved_node(lines, extra, 1)
 
         for fam_xref, rel_type in person_famc.get(p.id, []):
             lines.append(f"1 FAMC {fam_xref}")
             pedi = {
-                "biological": "birth",
-                "adoptive": "adopted",
-                "foster": "foster",
+                "biological": "BIRTH",
+                "adoptive": "ADOPTED",
+                "foster": "FOSTER",
             }.get(rel_type)
             if pedi:
                 lines.append(f"2 PEDI {pedi}")
+            elif rel_type in {"step", "guardian"}:
+                lines.append("2 PEDI OTHER")
+                _emit_multiline(lines, 3, "PHRASE", rel_type)
+            for extra in person_data.get("family_links", {}).get("FAMC", {}).get(fam_xref, []):
+                _emit_saved_node(lines, extra, 2)
 
         for fam_xref in dict.fromkeys(person_fams.get(p.id, [])):
             lines.append(f"1 FAMS {fam_xref}")
+            for extra in person_data.get("family_links", {}).get("FAMS", {}).get(fam_xref, []):
+                _emit_saved_node(lines, extra, 2)
 
+        citation_metadata = person_data.get("citations", {})
         for link in sources_by_person.get(p.id, []):
             lines.append(f"1 SOUR {source_xref[link.source_id]}")
             if link.citation_note.strip():
                 _emit_multiline(lines, 2, "PAGE", link.citation_note.strip())
+            for extra in citation_metadata.get(link.source_id, []):
+                _emit_saved_node(lines, extra, 2)
 
     for fam in families:
         lines.append(f"0 {fam['xref']} FAM")
+        union_data = union_metadata.get(fam["union_id"], {}) if fam["union_id"] else {}
         p1_id = fam["partner1_id"]
         p2_id = fam["partner2_id"]
         p1 = person_by_id.get(p1_id) if p1_id else None
@@ -337,40 +638,81 @@ def export_gedcom_text(
 
         status = fam["status"]
         if status and status != "unknown":
-            lines.append(f"1 _USTAT {status}")
+            _emit_multiline(lines, 1, "_USTAT", status)
 
         if status in ("married", "divorced", "widowed", "separated", "partner") or fam["start_date"]:
             if status != "unknown" or fam["start_date"]:
-                lines.append("1 MARR")
-                if fam["start_date"]:
-                    lines.append(f"2 DATE {_format_gedcom_date(fam['start_date'])}")
+                _emit_event(
+                    lines,
+                    "MARR",
+                    fam["start_date"],
+                    union_data.get("events", {}).get("MARR"),
+                    value="Y",
+                )
 
         if status == "divorced" or fam["end_date"]:
-            lines.append("1 DIV")
-            if fam["end_date"]:
-                lines.append(f"2 DATE {_format_gedcom_date(fam['end_date'])}")
+            _emit_event(
+                lines,
+                "DIV",
+                fam["end_date"],
+                union_data.get("events", {}).get("DIV"),
+                value="Y",
+            )
 
         if fam["notes"].strip():
-            _emit_multiline(lines, 1, "NOTE", _escape_gedcom_text(fam["notes"]))
+            _emit_multiline(lines, 1, "NOTE", fam["notes"])
+
+        for extra in union_data.get("extra_structures", []):
+            _emit_saved_node(lines, extra, 1)
 
         for child_id, rel_type in fam["children"]:
             if child_id in person_xref:
                 lines.append(f"1 CHIL {person_xref[child_id]}")
-                if rel_type and rel_type != "biological":
-                    lines.append(f"2 _PEDI {rel_type}")
+
 
     for s in sources:
         xref = source_xref[s.id]
+        source_data = source_metadata.get(s.id, {})
         lines.append(f"0 {xref} SOUR")
-        _emit_multiline(lines, 1, "TITL", s.title)
+        _emit_multiline(lines, 1, source_data.get("title_tag", "TITL"), s.title)
         if s.reference.strip():
-            _emit_multiline(lines, 1, "PUBL", s.reference)
-        lines.append(f"1 _TYPE {s.source_type}")
+            _emit_multiline(lines, 1, source_data.get("reference_tag", "PUBL"), s.reference)
+        _emit_multiline(lines, 1, "_TYPE", s.source_type)
         if s.notes.strip():
-            _emit_multiline(lines, 1, "NOTE", _escape_gedcom_text(s.notes))
+            _emit_multiline(lines, 1, "NOTE", s.notes)
+        for extra in source_data.get("extra_structures", []):
+            _emit_saved_node(lines, extra, 1)
 
+    for extra_record in metadata.get("dataset", {}).get("root", {}).get("extra_records", []):
+        _emit_saved_node(lines, extra_record, 0)
     lines.append("0 TRLR")
-    return "\n".join(lines) + "\n"
+    return "\ufeff" + "\n".join(lines) + "\n"
+
+
+def _header_value(text: str, parent_tag: str, target_tag: str) -> str:
+    stack: list[tuple[int, str]] = []
+    for raw_line in text.lstrip("\ufeff").splitlines():
+        match = _GED_LINE_RE.match(raw_line)
+        if not match:
+            continue
+        level, tag = int(match.group(1)), match.group(3).upper()
+        value = match.group(4) or ""
+        if level == 0:
+            if tag != "HEAD":
+                break
+            stack = [(0, tag)]
+            continue
+        while stack and stack[-1][0] >= level:
+            stack.pop()
+        parent = stack[-1][1] if stack else ""
+        if parent == parent_tag and tag == target_tag:
+            return value.strip()
+        stack.append((level, tag))
+    return ""
+
+
+def _is_gedcom7_header(text: str) -> bool:
+    return _header_value(text, "GEDC", "VERS") in {"7.0", "7.0.0"}
 
 
 def _decode_gedcom_bytes(raw_bytes: bytes) -> str:
@@ -380,6 +722,21 @@ def _decode_gedcom_bytes(raw_bytes: bytes) -> str:
             code="EMPTY_GEDCOM",
             hint="Válassz ki egy érvényes, adatokat tartalmazó .ged fájlt.",
         )
+    if raw_bytes.startswith((b"\xff\xfe", b"\xfe\xff")):
+        try:
+            decoded = raw_bytes.decode("utf-16")
+            if _is_gedcom7_header(decoded):
+                raise PackageError(
+                    "A GEDCOM 7 fájl nem érvényes UTF-8 kódolású.",
+                    code="INVALID_GEDCOM_ENCODING",
+                )
+            return decoded
+        except UnicodeDecodeError as exc:
+            raise PackageError(
+                "A GEDCOM fájl karakterkódolása nem értelmezhető.",
+                code="INVALID_GEDCOM_ENCODING",
+                hint="Mentsd el a fájlt UTF-8 kódolással, majd próbáld meg újra.",
+            ) from exc
     if b"\x00" in raw_bytes:
         raise PackageError(
             "A kiválasztott fájl nem szöveges GEDCOM (.ged) formátumú.",
@@ -389,14 +746,37 @@ def _decode_gedcom_bytes(raw_bytes: bytes) -> str:
     try:
         return raw_bytes.decode("utf-8-sig")
     except UnicodeDecodeError as exc:
+        header_preview = raw_bytes.decode("ascii", errors="replace")
+        if _is_gedcom7_header(header_preview):
+            raise PackageError(
+                "A GEDCOM 7 fájl nem érvényes UTF-8 kódolású.",
+                code="INVALID_GEDCOM_ENCODING",
+                hint="A GEDCOM 7 kötelező UTF-8 kódolást használ.",
+            ) from exc
+        charset = _header_value(header_preview, "HEAD", "CHAR").upper()
+        encoding = {
+            "ANSI": "cp1250", "WINDOWS-1250": "cp1250",
+            "WINDOWS-1252": "cp1252", "IBMPC": "cp437", "ASCII": "ascii",
+        }.get(charset)
+        if charset == "ANSEL":
+            raise PackageError(
+                "Az ANSEL kódolású GEDCOM fájl közvetlen importja nem támogatott.",
+                code="UNSUPPORTED_GEDCOM_ENCODING",
+            ) from exc
+        for candidate in ((encoding,) if encoding else ("cp1250", "cp1252")):
+            try:
+                return raw_bytes.decode(candidate)
+            except UnicodeDecodeError:
+                continue
         raise PackageError(
-            "A GEDCOM fájl karakterkódolása nem UTF-8.",
+            "A GEDCOM fájl karakterkódolása nem értelmezhető.",
             code="INVALID_GEDCOM_ENCODING",
-            hint="Mentsd el a GEDCOM fájlt UTF-8 kódolással, majd próbáld meg újra.",
         ) from exc
 
 
-def _parse_gedcom_tree(text: str) -> list[_GedNode]:
+def _parse_gedcom_tree(
+    text: str, *, strict: bool = False, version7: bool = False
+) -> list[_GedNode]:
     roots: list[_GedNode] = []
     stack: list[_GedNode] = []
     trailer_seen = False
@@ -419,6 +799,15 @@ def _parse_gedcom_tree(text: str) -> list[_GedNode]:
         xref = match.group(2)
         tag = match.group(3).upper()
         value = (match.group(4) or "").rstrip("\r\n")
+        if version7 and tag == "CONC":
+            raise PackageError(
+                f"A GEDCOM 7 fájl {line_number}. sora a GEDCOM 5.5.1 CONC tagjét használja.",
+                code="INVALID_GEDCOM",
+                hint="A GEDCOM 7 sorfolytatáshoz CONT tagot használ.",
+            )
+        escaped_value = bool(version7 and "@@" in value)
+        if escaped_value:
+            value = value.replace("@@", "@")
 
         if level > 0 and stack and level > stack[-1].level + 1:
             raise PackageError(
@@ -437,11 +826,15 @@ def _parse_gedcom_tree(text: str) -> list[_GedNode]:
                     if stack[-1].value
                     else value
                 )
+                stack[-1].escaped_value = stack[-1].escaped_value or escaped_value
             else:
                 stack[-1].value = f"{stack[-1].value}{value}"
+                stack[-1].escaped_value = stack[-1].escaped_value or escaped_value
             continue
 
-        node = _GedNode(level=level, tag=tag, value=value, xref=xref)
+        node = _GedNode(
+            level=level, tag=tag, value=value, xref=xref, escaped_value=escaped_value
+        )
         if level == 0:
             if tag == "TRLR":
                 trailer_seen = True
@@ -449,6 +842,12 @@ def _parse_gedcom_tree(text: str) -> list[_GedNode]:
             stack = [node]
             continue
 
+        if strict and (not stack or level > stack[-1].level + 1):
+            raise PackageError(
+                f"A GEDCOM fájl {line_number}. sora hibás szintű.",
+                code="INVALID_GEDCOM",
+                hint="Minden alminta szintje legfeljebb eggyel lehet mélyebb az előzőnél.",
+            )
         while stack and stack[-1].level >= level:
             stack.pop()
         if not stack:
@@ -472,47 +871,39 @@ def _parse_gedcom_tree(text: str) -> list[_GedNode]:
         )
 
     header = _child_map(roots[0])
-    for required_tag in ("SOUR", "GEDC", "CHAR"):
-        if len(header.get(required_tag, [])) != 1:
-            raise PackageError(
-                f"A GEDCOM HEAD rekordból hiányzik vagy ismétlődik a kötelező {required_tag} mező.",
-                code="INVALID_GEDCOM",
-            )
-    if not header["SOUR"][0].value.strip() or not header["CHAR"][0].value.strip():
-        raise PackageError(
-            "A GEDCOM HEAD rekord kötelező SOUR vagy CHAR mezője üres.",
-            code="INVALID_GEDCOM",
-        )
+    if len(header.get("SOUR", [])) > 1 or (version7 and len(header.get("SOUR", [])) != 1):
+        raise PackageError("A GEDCOM HEAD/SOUR mező hiányzik vagy ismétlődik.", code="INVALID_GEDCOM")
+    if header.get("SOUR") and not header["SOUR"][0].value.strip():
+        raise PackageError("A GEDCOM HEAD/SOUR mező üres.", code="INVALID_GEDCOM")
+    if len(header.get("GEDC", [])) != 1:
+        raise PackageError("A GEDCOM HEAD/GEDC mező hiányzik vagy ismétlődik.", code="INVALID_GEDCOM")
     gedc = _child_map(header["GEDC"][0])
-    if len(gedc.get("VERS", [])) != 1 or len(gedc.get("FORM", [])) != 1:
-        raise PackageError(
-            "A GEDCOM HEAD/GEDC rekordból hiányzik a VERS vagy FORM mező.",
-            code="INVALID_GEDCOM",
-        )
-    if gedc["VERS"][0].value.strip() not in {"5.5", "5.5.1"}:
-        raise PackageError(
-            "A GEDCOM-verzió nem támogatott; csak az 5.5 és 5.5.1 formátum értelmezhető.",
-            code="UNSUPPORTED_GEDCOM_VERSION",
-        )
-    if gedc["FORM"][0].value.strip().upper() != "LINEAGE-LINKED":
-        raise PackageError(
-            "A GEDCOM fájl nem LINEAGE-LINKED formátumú.",
-            code="UNSUPPORTED_GEDCOM_FORMAT",
-        )
-    if header["CHAR"][0].value.strip().upper() != "UTF-8":
-        raise PackageError(
-            "A GEDCOM import jelenleg csak UTF-8 karakterkódolású fájlt tud biztonságosan feldolgozni.",
-            code="UNSUPPORTED_GEDCOM_ENCODING",
-        )
+    if len(gedc.get("VERS", [])) != 1:
+        raise PackageError("A GEDCOM HEAD/GEDC/VERS mező hiányzik vagy ismétlődik.", code="INVALID_GEDCOM")
+    version = gedc["VERS"][0].value.strip()
+    if version7:
+        if version not in {"7.0", "7.0.0"}:
+            raise PackageError("A GEDCOM 7 verziómezője nem támogatott.", code="UNSUPPORTED_GEDCOM_VERSION")
+    else:
+        if version not in {"5.5", "5.5.1"}:
+            raise PackageError("A GEDCOM-verzió nem támogatott.", code="UNSUPPORTED_GEDCOM_VERSION")
+        if len(gedc.get("FORM", [])) > 1:
+            raise PackageError("A GEDCOM HEAD/GEDC/FORM mező ismétlődik.", code="INVALID_GEDCOM")
+        if gedc.get("FORM") and gedc["FORM"][0].value.strip().upper() != "LINEAGE-LINKED":
+            raise PackageError("A GEDCOM fájl nem LINEAGE-LINKED formátumú.", code="UNSUPPORTED_GEDCOM_FORMAT")
+        if len(header.get("CHAR", [])) != 1:
+            raise PackageError("A GEDCOM HEAD/CHAR mező hiányzik vagy ismétlődik.", code="INVALID_GEDCOM")
+        if header["CHAR"][0].value.strip().upper() not in {"UTF-8", "ANSI", "WINDOWS-1250", "WINDOWS-1252", "IBMPC", "ASCII"}:
+            raise PackageError("A GEDCOM karakterkódolása nem támogatott.", code="UNSUPPORTED_GEDCOM_ENCODING")
 
-    supported_roots = {"HEAD", "INDI", "FAM", "SOUR", "SUBM", "TRLR"}
+    supported_roots = {"HEAD", "INDI", "FAM", "SOUR", "SUBM", "REPO", "TRLR"}
     for node in roots:
         if node.tag not in supported_roots:
             raise PackageError(
                 f"A GEDCOM {node.tag} felső szintű rekordját ez az import nem tudja biztonságosan feldolgozni.",
                 code="UNSUPPORTED_GEDCOM_RECORD",
             )
-        if node.tag in {"INDI", "FAM", "SOUR", "SUBM"} and not node.xref:
+        if node.tag in {"INDI", "FAM", "SOUR", "SUBM", "REPO"} and not node.xref:
             raise PackageError(
                 f"A GEDCOM {node.tag} rekordból hiányzik a kötelező XREF azonosító.",
                 code="INVALID_GEDCOM",
@@ -543,6 +934,27 @@ def _child_map(node: _GedNode) -> dict[str, list[_GedNode]]:
     return grouped
 
 
+def _event_metadata(nodes: list[_GedNode]) -> dict[str, Any]:
+    if not nodes:
+        return {}
+    node = nodes[0]
+    children = _child_map(node)
+    date_nodes = children.get("DATE", [])
+    raw_date = date_nodes[0].value if date_nodes else ""
+    return {
+        "raw_date": raw_date,
+        "normalized_date": _parse_gedcom_date(raw_date),
+        "value": node.value,
+        "date_extra_structures": (
+            [_node_to_data(child) for child in date_nodes[0].children]
+            if date_nodes else []
+        ),
+        "extra_structures": [
+            _node_to_data(child) for child in node.children if child.tag != "DATE"
+        ],
+    }
+
+
 def _infer_source_type(title: str, raw_type: str = "") -> str:
     clean = raw_type.strip().lower()
     if clean in ALLOWED_SOURCE_TYPES:
@@ -570,6 +982,7 @@ def _validate_record_references(roots: list[_GedNode]) -> None:
         if (
             node.tag == "NOTE"
             and root_tag in {"INDI", "FAM", "SOUR"}
+            and not node.escaped_value
             and _GEDCOM_POINTER_RE.fullmatch(node.value.strip())
         ):
             raise PackageError(
@@ -734,15 +1147,18 @@ def _validate_record_references(roots: list[_GedNode]) -> None:
                         code="INVALID_GEDCOM_FAMILY",
                     )
                 if tag == "FAMC":
-                    pedi_nodes = single_values(membership, "PEDI")
+                    pedi_nodes = single_values(membership, "PEDI") or single_values(membership, "_PEDI")
                     if pedi_nodes:
-                        _normalize_gedcom_relation(pedi_nodes[0].value, "FAMC/PEDI")
+                        if pedi_nodes[0].tag == "PEDI":
+                            _parse_gedcom_pedi(pedi_nodes[0], "FAMC/PEDI")
+                        else:
+                            _normalize_gedcom_relation(pedi_nodes[0].value, "FAMC/PEDI")
 
 def parse_gedcom_bytes(raw_bytes: bytes, *, override_tree_name: str | None = None) -> ParsedGedcomData:
-    """Parse GEDCOM 5.5.1 bytes into normalized persons, unions, parent-child links, and sources."""
+    """Parse GEDCOM 5.5.1 or GEDCOM 7 bytes into the family-tree data model."""
     text = _decode_gedcom_bytes(raw_bytes)
-    roots = _parse_gedcom_tree(text)
-    _validate_record_references(roots)
+    is_gedcom7 = _is_gedcom7_header(text)
+    roots = _parse_gedcom_tree(text, strict=True, version7=is_gedcom7)
     if not roots or not any(r.tag in ("HEAD", "INDI", "FAM", "SOUR") for r in roots):
         raise PackageError(
             "A kiválasztott fájl nem tartalmaz érvényes GEDCOM szerkezetet.",
@@ -750,8 +1166,11 @@ def parse_gedcom_bytes(raw_bytes: bytes, *, override_tree_name: str | None = Non
             hint="Ellenőrizd, hogy szabványos GEDCOM (.ged) fájlt töltöttél-e fel.",
         )
 
+    _validate_record_references(roots)
+
     tree_name = (override_tree_name or "").strip() or "Importált családfa"
     sources: list[dict[str, Any]] = []
+    source_metadata: dict[str, dict[str, Any]] = {}
     source_xref_to_id: dict[str, str] = {}
     inline_source_key_to_id: dict[tuple[str, str], str] = {}
 
@@ -763,25 +1182,42 @@ def parse_gedcom_bytes(raw_bytes: bytes, *, override_tree_name: str | None = Non
             if tree_tag and tree_tag[0].value.strip():
                 tree_name_value = tree_tag[0].value.strip()
                 if tree_tag[0].tag == "NOTE":
-                    tree_name_value = _unescape_gedcom_text(tree_name_value)
+                    tree_name_value = (tree_name_value if is_gedcom7 else _unescape_gedcom_text(tree_name_value))
                 tree_name = tree_name_value[:120]
 
         elif node.tag == "SOUR" and node.xref:
             cmap = _child_map(node)
-            title = (
-                (cmap.get("TITL") or cmap.get("ABBR") or cmap.get("TEXT") or [None])[0]
+            title = next(
+                (cmap[tag][0] for tag in ("TITL", "ABBR", "TEXT") if cmap.get(tag)),
+                None,
             )
             title_val = title.value.strip() if title and title.value.strip() else f"Forrás ({node.xref.strip('@')})"
-            ref_node = (cmap.get("PUBL") or cmap.get("AUTH") or cmap.get("REPO") or [None])[0]
+            ref_node = (cmap.get("PUBL") or cmap.get("AUTH") or [None])[0]
             ref_val = ref_node.value.strip() if ref_node else ""
             raw_type = cmap["_TYPE"][0].value if "_TYPE" in cmap else ""
             note_val = "\n".join(
-                _unescape_gedcom_text(n.value)
+                (n.value if is_gedcom7 else _unescape_gedcom_text(n.value))
                 for n in cmap.get("NOTE", [])
                 if n.value.strip()
             )
             sid = f"ged_src_{len(sources) + 1}"
             source_xref_to_id[node.xref] = sid
+            source_metadata[sid] = {
+                "original_xref": node.xref,
+                "title_tag": title.tag if title else "TITL",
+                "reference_tag": ref_node.tag if ref_node else "PUBL",
+                "extra_structures": [
+                    _node_to_data(child)
+                    for child in node.children
+                    if child.tag
+                    not in {
+                        title.tag if title else "TITL",
+                        ref_node.tag if ref_node else "PUBL",
+                        "NOTE",
+                        "_TYPE",
+                    }
+                ],
+            }
             sources.append(
                 {
                     "id": sid,
@@ -794,6 +1230,7 @@ def parse_gedcom_bytes(raw_bytes: bytes, *, override_tree_name: str | None = Non
 
     # 2. Individuals
     persons: list[dict[str, Any]] = []
+    person_metadata: dict[str, dict[str, Any]] = {}
     indi_xref_to_id: dict[str, str] = {}
     person_sources: list[dict[str, Any]] = []
     seen_person_source: set[tuple[str, str]] = set()
@@ -840,7 +1277,7 @@ def parse_gedcom_bytes(raw_bytes: bytes, *, override_tree_name: str | None = Non
                 death_date = _parse_gedcom_date(d_sub["DATE"][0].value)
 
         notes = "\n".join(
-            _unescape_gedcom_text(n.value)
+            (n.value if is_gedcom7 else _unescape_gedcom_text(n.value))
             for n in cmap.get("NOTE", [])
             if n.value.strip()
         )[:5000]
@@ -860,13 +1297,52 @@ def parse_gedcom_bytes(raw_bytes: bytes, *, override_tree_name: str | None = Non
                 "notes": notes,
             }
         )
+        person_metadata[pid] = {
+            "original_xref": node.xref,
+            "original_full_name": full_name,
+            "original_birth_name": birth_name,
+            "names": [
+                {"normalized": _clean_gedcom_name(name.value), "node": _node_to_data(name)}
+                for name in name_nodes
+            ],
+            "family_links": {
+                tag: {
+                    link.value.strip(): [
+                        _node_to_data(child)
+                        for child in link.children
+                        if tag != "FAMC" or child.tag != "PEDI"
+                    ]
+                    for link in cmap.get(tag, [])
+                    if link.value.strip()
+                }
+                for tag in ("FAMC", "FAMS")
+            },
+            "events": {
+                "BIRT": _event_metadata(cmap.get("BIRT", [])),
+                "DEAT": _event_metadata(cmap.get("DEAT", [])),
+            },
+            "extra_structures": [
+                _node_to_data(child)
+                for child in node.children
+                if child.tag not in {"NAME", "SEX", "BIRT", "DEAT", "NOTE", "FAMC", "FAMS", "SOUR"}
+            ]
+            + [
+                _node_to_data(extra_event)
+                for event_tag in ("BIRT", "DEAT")
+                for extra_event in cmap.get(event_tag, [])[1:]
+            ],
+            "citations": {},
+        }
 
         for famc_node in cmap.get("FAMC", []):
             fam_xref = famc_node.value.strip()
             f_sub = _child_map(famc_node)
-            if fam_xref and "PEDI" in f_sub:
-                mapped_pedi = _normalize_gedcom_relation(
-                    f_sub["PEDI"][0].value, "FAMC/PEDI"
+            if fam_xref and ("PEDI" in f_sub or "_PEDI" in f_sub):
+                pedi_node = (f_sub.get("PEDI") or f_sub.get("_PEDI") or [None])[0]
+                mapped_pedi = (
+                    _parse_gedcom_pedi(pedi_node, "FAMC/PEDI")
+                    if pedi_node.tag == "PEDI"
+                    else _normalize_gedcom_relation(pedi_node.value, "FAMC/PEDI")
                 )
                 indi_famc_pedi[(fam_xref, pid)] = mapped_pedi
 
@@ -903,6 +1379,11 @@ def parse_gedcom_bytes(raw_bytes: bytes, *, override_tree_name: str | None = Non
                         "citation_note": citation_note,
                     }
                 )
+                person_metadata[pid]["citations"][sid] = [
+                    _node_to_data(child)
+                    for child in s_node.children
+                    if child.tag not in {"PAGE", "TEXT"}
+                ]
 
     if not persons:
         raise PackageError(
@@ -913,6 +1394,7 @@ def parse_gedcom_bytes(raw_bytes: bytes, *, override_tree_name: str | None = Non
 
     # 3. Families -> Unions + ParentChild relations
     unions: list[dict[str, Any]] = []
+    union_metadata: dict[str, dict[str, Any]] = {}
     relations: list[dict[str, Any]] = []
     seen_rel: set[tuple[str, str]] = set()
 
@@ -958,14 +1440,13 @@ def parse_gedcom_bytes(raw_bytes: bytes, *, override_tree_name: str | None = Non
             status = "partner" if p2_id else "unknown"
 
         notes = "\n".join(
-            _unescape_gedcom_text(n.value)
+            (n.value if is_gedcom7 else _unescape_gedcom_text(n.value))
             for n in cmap.get("NOTE", [])
             if n.value.strip()
         )[:2000]
 
-        has_union_event = "MARR" in cmap or "DIV" in cmap or bool(raw_ustat) or bool(notes)
         union_id: str | None = None
-        if p1_id and (p2_id is not None or has_union_event):
+        if p1_id:
             union_id = f"ged_uni_{len(unions) + 1}"
             unions.append(
                 {
@@ -978,6 +1459,23 @@ def parse_gedcom_bytes(raw_bytes: bytes, *, override_tree_name: str | None = Non
                     "notes": notes,
                 }
             )
+            union_metadata[union_id] = {
+                "original_xref": node.xref,
+                "events": {
+                    "MARR": _event_metadata(cmap.get("MARR", [])),
+                    "DIV": _event_metadata(cmap.get("DIV", [])),
+                },
+                "extra_structures": [
+                    _node_to_data(child)
+                    for child in node.children
+                    if child.tag not in {"HUSB", "WIFE", "CHIL", "MARR", "DIV", "NOTE", "_USTAT"}
+                ]
+                + [
+                    _node_to_data(extra_event)
+                    for event_tag in ("MARR", "DIV")
+                    for extra_event in cmap.get(event_tag, [])[1:]
+                ],
+            }
 
         fam_xref = node.xref or ""
         for chil_node in cmap.get("CHIL", []):
@@ -1009,6 +1507,11 @@ def parse_gedcom_bytes(raw_bytes: bytes, *, override_tree_name: str | None = Non
                     }
                 )
 
+    extra_records = [
+        _node_to_data(node)
+        for node in roots
+        if node.tag not in {"HEAD", "TRLR", "INDI", "FAM", "SOUR"}
+    ]
     return ParsedGedcomData(
         tree_name=tree_name,
         persons=persons,
@@ -1016,4 +1519,11 @@ def parse_gedcom_bytes(raw_bytes: bytes, *, override_tree_name: str | None = Non
         relations=relations,
         sources=sources,
         person_sources=person_sources,
+        metadata={
+            "person": person_metadata,
+            "union": union_metadata,
+            "source": source_metadata,
+            "dataset": {"root": {"extra_records": extra_records}},
+        },
+        extra_records=extra_records,
     )
