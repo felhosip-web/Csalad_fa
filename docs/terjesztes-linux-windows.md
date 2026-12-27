@@ -68,6 +68,7 @@ A családfa alapértelmezésben helyben marad, és **nem szinkronizál automatik
 
 ### Opcionális Backblaze B2 felhőmentés
 - A **Mentés és megnyitás** fül **Backblaze B2 felhőmentés** szakaszában add meg a privát B2 bucket nevét, az alkalmazáskulcs azonosítóját és kulcsát.
+- Kapcsold be a **Backblaze B2 használata** jelölőnégyzetet, majd kattints a **Mentés és csatlakozás tesztelése** gombra. A beállítások csak sikeres mentés után lépnek életbe.
 - A legkisebb szükséges hozzáférés érdekében olyan alkalmazáskulcsot hozz létre, amely egyetlen bucketre korlátozott, és csak a `listFiles`, `readFiles` és `writeFiles` jogosultságokat kapta meg.
 - Az alkalmazáskulcsot a program a Windows hitelesítőadat-kezelőjében vagy a Linux rendszer hitelesítőadat-tárában tárolja, nem a családfa mappájában. Linuxon a rendszer hitelesítőadat-tárának (Secret Service) futnia kell.
 - A kapcsolat ellenőrzése után a **Mentés a B2-be** gomb új `.ftree` mentést tölt fel; a listából a **Megnyitás** gombbal lehet visszaállítani egy korábbi mentést. A megnyitás lecseréli az aktuális családfát.
