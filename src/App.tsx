@@ -484,6 +484,7 @@ export default function App() {
           <div className="py-2">
             <PackagePanel
               meta={snapshot.meta}
+              workspaceRevision={snapshot.workspace_revision}
               onRefresh={(id, msg) => loadSnapshot(id, msg)}
               onError={showError}
             />

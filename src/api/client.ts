@@ -134,7 +134,7 @@ export const familyApi = {
     return request<{ backups: B2Backup[] }>('/api/storage/b2/backups');
   },
 
-  createB2Backup(settings: B2Settings): Promise<{ backup: B2Backup }> {
+  createB2Backup(settings: B2Settings, workspaceRevision: string): Promise<{ backup: B2Backup }> {
     return request<{ backup: B2Backup }>('/api/storage/b2/backups', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -142,7 +142,7 @@ export const familyApi = {
         bucket_name: settings.bucket_name,
         prefix: settings.prefix,
         key_id: settings.key_id,
-        workspace_revision: settings.workspace_revision,
+        workspace_revision: workspaceRevision,
       }),
     });
   },

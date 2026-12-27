@@ -23,6 +23,7 @@ import { ConfirmDialog } from './ConfirmDialog';
 
 interface PackagePanelProps {
   meta: TreeMeta;
+  workspaceRevision: string;
   onRefresh: (selectId?: string, feedbackMessage?: string) => Promise<void>;
   onError: (
     err: unknown,
@@ -57,7 +58,7 @@ const EMPTY_B2_FORM: B2FormState = {
   application_key: '',
 };
 
-export function PackagePanel({ meta, onRefresh, onError }: PackagePanelProps) {
+export function PackagePanel({ meta, workspaceRevision, onRefresh, onError }: PackagePanelProps) {
   const [treeName, setTreeName] = useState(meta.tree_name);
   const [busy, setBusy] = useState(false);
   const [importWarning, setImportWarning] = useState<string | null>(null);
@@ -348,7 +349,7 @@ export function PackagePanel({ meta, onRefresh, onError }: PackagePanelProps) {
     setBusy(true);
     try {
       if (!b2Settings) throw new Error('A B2-beállítások nem érhetők el. Töltsd újra a panelt.');
-      const { backup } = await familyApi.createB2Backup(b2Settings);
+      const { backup } = await familyApi.createB2Backup(b2Settings, workspaceRevision);
       await onRefresh(undefined, `A családfa mentése elkészült a Backblaze B2-ben: ${backup.file_name}.`);
       try {
         const result = await familyApi.listB2Backups();
@@ -363,6 +364,11 @@ export function PackagePanel({ meta, onRefresh, onError }: PackagePanelProps) {
       }
     } catch (err) {
       await refreshB2SettingsAfterError();
+      try {
+        await onRefresh();
+      } catch {
+        // Refresh the displayed workspace after a stale-context rejection when possible.
+      }
       onError(err, {
         title: 'B2-mentési hiba',
         fallbackMessage: 'Nem sikerült feltölteni a családfa mentését a Backblaze B2-be.',

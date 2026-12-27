@@ -101,6 +101,7 @@ export interface TreeSnapshot {
   parent_child: ParentChild[];
   sources?: SourceRecord[];
   person_sources?: PersonSourceItem[];
+  workspace_revision: string;
   undo?: UndoState;
 }
 

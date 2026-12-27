@@ -186,23 +186,51 @@ class FamilyTreeService:
     def get_tree_snapshot(self, search: str = "") -> dict[str, Any]:
         conn, repo = self._repo()
         try:
-            persons = repo.list_persons(search=search)
+            all_persons = repo.list_persons()
+            persons = all_persons if not search else repo.list_persons(search=search)
             unions = repo.list_unions()
             relations = repo.list_parent_child()
             sources = repo.list_sources()
             person_sources = repo.list_person_sources()
+            gedcom_metadata = repo.list_gedcom_metadata()
             meta = read_workspace_meta(self.workspace_dir)
             meta.tree_name = repo.get_tree_name()
-            meta.person_count = len(repo.list_persons()) if search else len(persons)
+            meta.person_count = len(all_persons)
             meta.union_count = len(unions)
             meta.relation_count = len(relations)
+            stable_data: dict[str, Any] = {
+                "meta": meta.to_dict(),
+                "persons": [person.to_dict() for person in all_persons],
+                "unions": [union.to_dict() for union in unions],
+                "parent_child": [relation.to_dict() for relation in relations],
+                "sources": [source.to_dict() for source in sources],
+                "person_sources": [link.to_dict() for link in person_sources],
+                "gedcom_metadata": gedcom_metadata,
+            }
+            media_dir = self.workspace_dir / "media"
+            if media_dir.is_dir():
+                stable_data["media_files"] = [
+                    {
+                        "path": item.relative_to(media_dir).as_posix(),
+                        "size": item.stat().st_size,
+                        "mtime_ns": item.stat().st_mtime_ns,
+                    }
+                    for item in sorted(media_dir.rglob("*"))
+                    if item.is_file()
+                ]
+            workspace_revision = hashlib.sha256(
+                json.dumps(
+                    stable_data, ensure_ascii=False, sort_keys=True, separators=(",", ":")
+                ).encode("utf-8")
+            ).hexdigest()
             return {
                 "meta": meta.to_dict(),
-                "persons": [p.to_dict() for p in persons],
-                "unions": [u.to_dict() for u in unions],
-                "parent_child": [r.to_dict() for r in relations],
-                "sources": [s.to_dict() for s in sources],
+                "persons": [person.to_dict() for person in persons],
+                "unions": [union.to_dict() for union in unions],
+                "parent_child": [relation.to_dict() for relation in relations],
+                "sources": [source.to_dict() for source in sources],
                 "person_sources": [link.to_dict() for link in person_sources],
+                "workspace_revision": workspace_revision,
                 "undo": {
                     "can_undo": len(self._undo_stack) > 0,
                     "last_label": self._undo_stack[-1].label if self._undo_stack else "",
@@ -887,31 +915,7 @@ class FamilyTreeService:
 
     @_workspace_synchronized
     def _workspace_revision(self) -> str:
-        snapshot = self.get_tree_snapshot()
-        stable_data = {
-            key: snapshot[key]
-            for key in ("meta", "persons", "unions", "parent_child", "sources", "person_sources")
-        }
-        conn, repo = self._repo()
-        try:
-            stable_data["gedcom_metadata"] = repo.list_gedcom_metadata()
-        finally:
-            conn.close()
-        media_dir = self.workspace_dir / "media"
-        if media_dir.is_dir():
-            stable_data["media_files"] = [
-                {
-                    "path": item.relative_to(media_dir).as_posix(),
-                    "size": item.stat().st_size,
-                    "mtime_ns": item.stat().st_mtime_ns,
-                }
-                for item in sorted(media_dir.rglob("*"))
-                if item.is_file()
-            ]
-        encoded = json.dumps(
-            stable_data, ensure_ascii=False, sort_keys=True, separators=(",", ":")
-        ).encode("utf-8")
-        return hashlib.sha256(encoded).hexdigest()
+        return str(self.get_tree_snapshot()["workspace_revision"])
 
     def _b2_settings_with_revision(self, settings: dict[str, Any]) -> dict[str, Any]:
         return {**settings, "workspace_revision": self._workspace_revision()}
