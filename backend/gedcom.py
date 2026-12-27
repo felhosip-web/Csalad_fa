@@ -181,9 +181,9 @@ def _unescape_gedcom_text(text: str) -> str:
 def _emit_multiline(lines: list[str], level: int, tag: str, text: str) -> None:
     clean = (text or "").replace("\r\n", "\n").replace("\r", "\n")
     rows = clean.split("\n")
-    lines.append(f"{level} {tag} {_escape_gedcom_line_value(rows[0])}".rstrip())
+    lines.append(f"{level} {tag} {_escape_gedcom_text(rows[0])}".rstrip())
     for extra in rows[1:]:
-        lines.append(f"{level + 1} CONT {_escape_gedcom_line_value(extra)}".rstrip())
+        lines.append(f"{level + 1} CONT {_escape_gedcom_text(extra)}".rstrip())
 
 
 def _escape_gedcom_line_value(value: str) -> str:
@@ -446,7 +446,7 @@ def export_gedcom_text(
             )
 
         if p.notes.strip():
-            _emit_multiline(lines, 1, "NOTE", _escape_gedcom_text(p.notes))
+            _emit_multiline(lines, 1, "NOTE", p.notes)
 
         for extra in person_data.get("extra_structures", []):
             if p.is_living and str(extra.get("tag", "")).upper() == "DEAT":
@@ -520,7 +520,7 @@ def export_gedcom_text(
             )
 
         if fam["notes"].strip():
-            _emit_multiline(lines, 1, "NOTE", _escape_gedcom_text(fam["notes"]))
+            _emit_multiline(lines, 1, "NOTE", fam["notes"])
 
         for extra in union_data.get("extra_structures", []):
             _emit_saved_node(lines, extra, 1)
@@ -528,8 +528,6 @@ def export_gedcom_text(
         for child_id, rel_type in fam["children"]:
             if child_id in person_xref:
                 lines.append(f"1 CHIL {person_xref[child_id]}")
-                if rel_type in {"step", "guardian"}:
-                    lines.append(f"2 _PEDI {rel_type.upper()}")
                 if rel_type in {"step", "guardian"}:
                     lines.append(f"2 _PEDI {rel_type.upper()}")
 
@@ -542,12 +540,38 @@ def export_gedcom_text(
             _emit_multiline(lines, 1, source_data.get("reference_tag", "PUBL"), s.reference)
         _emit_multiline(lines, 1, "_TYPE", s.source_type)
         if s.notes.strip():
-            _emit_multiline(lines, 1, "NOTE", _escape_gedcom_text(s.notes))
+            _emit_multiline(lines, 1, "NOTE", s.notes)
 
     for extra_record in metadata.get("dataset", {}).get("root", {}).get("extra_records", []):
         _emit_saved_node(lines, extra_record, 0)
     lines.append("0 TRLR")
     return "\ufeff" + "\n".join(lines) + "\n"
+
+
+def _header_value(text: str, parent_tag: str, target_tag: str) -> str:
+    stack: list[tuple[int, str]] = []
+    for raw_line in text.lstrip("\ufeff").splitlines():
+        match = _GED_LINE_RE.match(raw_line)
+        if not match:
+            continue
+        level, tag = int(match.group(1)), match.group(3).upper()
+        value = match.group(4) or ""
+        if level == 0:
+            if tag != "HEAD":
+                break
+            stack = [(0, tag)]
+            continue
+        while stack and stack[-1][0] >= level:
+            stack.pop()
+        parent = stack[-1][1] if stack else ""
+        if parent == parent_tag and tag == target_tag:
+            return value.strip()
+        stack.append((level, tag))
+    return ""
+
+
+def _is_gedcom7_header(text: str) -> bool:
+    return _header_value(text, "GEDC", "VERS") in {"7.0", "7.0.0"}
 
 
 def _decode_gedcom_bytes(raw_bytes: bytes) -> str:
@@ -559,7 +583,13 @@ def _decode_gedcom_bytes(raw_bytes: bytes) -> str:
         )
     if raw_bytes.startswith((b"\xff\xfe", b"\xfe\xff")):
         try:
-            return raw_bytes.decode("utf-16")
+            decoded = raw_bytes.decode("utf-16")
+            if _is_gedcom7_header(decoded):
+                raise PackageError(
+                    "A GEDCOM 7 fájl nem érvényes UTF-8 kódolású.",
+                    code="INVALID_GEDCOM_ENCODING",
+                )
+            return decoded
         except UnicodeDecodeError as exc:
             raise PackageError(
                 "A GEDCOM fájl karakterkódolása nem értelmezhető.",
@@ -575,10 +605,31 @@ def _decode_gedcom_bytes(raw_bytes: bytes) -> str:
     try:
         return raw_bytes.decode("utf-8-sig")
     except UnicodeDecodeError as exc:
+        header_preview = raw_bytes.decode("ascii", errors="replace")
+        if _is_gedcom7_header(header_preview):
+            raise PackageError(
+                "A GEDCOM 7 fájl nem érvényes UTF-8 kódolású.",
+                code="INVALID_GEDCOM_ENCODING",
+                hint="A GEDCOM 7 kötelező UTF-8 kódolást használ.",
+            ) from exc
+        charset = _header_value(header_preview, "HEAD", "CHAR").upper()
+        encoding = {
+            "ANSI": "cp1250", "WINDOWS-1250": "cp1250",
+            "WINDOWS-1252": "cp1252", "IBMPC": "cp437", "ASCII": "ascii",
+        }.get(charset)
+        if charset == "ANSEL":
+            raise PackageError(
+                "Az ANSEL kódolású GEDCOM fájl közvetlen importja nem támogatott.",
+                code="UNSUPPORTED_GEDCOM_ENCODING",
+            ) from exc
+        for candidate in ((encoding,) if encoding else ("cp1250", "cp1252")):
+            try:
+                return raw_bytes.decode(candidate)
+            except UnicodeDecodeError:
+                continue
         raise PackageError(
-            "A GEDCOM fájl karakterkódolása nem UTF-8.",
+            "A GEDCOM fájl karakterkódolása nem értelmezhető.",
             code="INVALID_GEDCOM_ENCODING",
-            hint="Mentsd el a GEDCOM fájlt UTF-8 kódolással, majd próbáld meg újra.",
         ) from exc
 
 
@@ -613,9 +664,9 @@ def _parse_gedcom_tree(
                 code="INVALID_GEDCOM",
                 hint="A GEDCOM 7 sorfolytatáshoz CONT tagot használ.",
             )
-        escaped_value = bool(version7 and value.startswith("@@"))
+        escaped_value = bool(version7 and "@@" in value)
         if escaped_value:
-            value = value[1:]
+            value = value.replace("@@", "@")
 
         if level > 0 and stack and level > stack[-1].level + 1:
             raise PackageError(
@@ -634,8 +685,10 @@ def _parse_gedcom_tree(
                     if stack[-1].value
                     else value
                 )
+                stack[-1].escaped_value = stack[-1].escaped_value or escaped_value
             else:
                 stack[-1].value = f"{stack[-1].value}{value}"
+                stack[-1].escaped_value = stack[-1].escaped_value or escaped_value
             continue
 
         node = _GedNode(
@@ -677,40 +730,32 @@ def _parse_gedcom_tree(
         )
 
     header = _child_map(roots[0])
-    for required_tag in ("SOUR", "GEDC", "CHAR"):
+    for required_tag in ("SOUR", "GEDC"):
         if len(header.get(required_tag, [])) != 1:
             raise PackageError(
                 f"A GEDCOM HEAD rekordból hiányzik vagy ismétlődik a kötelező {required_tag} mező.",
                 code="INVALID_GEDCOM",
             )
-    if not header["SOUR"][0].value.strip() or not header["CHAR"][0].value.strip():
-        raise PackageError(
-            "A GEDCOM HEAD rekord kötelező SOUR vagy CHAR mezője üres.",
-            code="INVALID_GEDCOM",
-        )
+    if not header["SOUR"][0].value.strip():
+        raise PackageError("A GEDCOM HEAD/SOUR mező üres.", code="INVALID_GEDCOM")
     gedc = _child_map(header["GEDC"][0])
-    if len(gedc.get("VERS", [])) != 1 or len(gedc.get("FORM", [])) != 1:
-        raise PackageError(
-            "A GEDCOM HEAD/GEDC rekordból hiányzik a VERS vagy FORM mező.",
-            code="INVALID_GEDCOM",
-        )
-    if gedc["VERS"][0].value.strip() not in {"5.5", "5.5.1", "7.0"}:
-        raise PackageError(
-            "A GEDCOM-verzió nem támogatott; csak az 5.5, 5.5.1 és 7.0 formátum értelmezhető.",
-            code="UNSUPPORTED_GEDCOM_VERSION",
-        )
-    if gedc["FORM"][0].value.strip().upper() != "LINEAGE-LINKED":
-        raise PackageError(
-            "A GEDCOM fájl nem LINEAGE-LINKED formátumú.",
-            code="UNSUPPORTED_GEDCOM_FORMAT",
-        )
-    if header["CHAR"][0].value.strip().upper() != "UTF-8":
-        raise PackageError(
-            "A GEDCOM import jelenleg csak UTF-8 karakterkódolású fájlt tud biztonságosan feldolgozni.",
-            code="UNSUPPORTED_GEDCOM_ENCODING",
-        )
+    if len(gedc.get("VERS", [])) != 1:
+        raise PackageError("A GEDCOM HEAD/GEDC/VERS mező hiányzik vagy ismétlődik.", code="INVALID_GEDCOM")
+    version = gedc["VERS"][0].value.strip()
+    if version7:
+        if version not in {"7.0", "7.0.0"}:
+            raise PackageError("A GEDCOM 7 verziómezője nem támogatott.", code="UNSUPPORTED_GEDCOM_VERSION")
+    else:
+        if version not in {"5.5", "5.5.1"} or len(gedc.get("FORM", [])) != 1:
+            raise PackageError("A GEDCOM-verzió vagy FORM mező nem támogatott.", code="UNSUPPORTED_GEDCOM_VERSION")
+        if gedc["FORM"][0].value.strip().upper() != "LINEAGE-LINKED":
+            raise PackageError("A GEDCOM fájl nem LINEAGE-LINKED formátumú.", code="UNSUPPORTED_GEDCOM_FORMAT")
+        if len(header.get("CHAR", [])) != 1:
+            raise PackageError("A GEDCOM HEAD/CHAR mező hiányzik vagy ismétlődik.", code="INVALID_GEDCOM")
+        if header["CHAR"][0].value.strip().upper() not in {"UTF-8", "ANSI", "WINDOWS-1250", "WINDOWS-1252", "IBMPC", "ASCII"}:
+            raise PackageError("A GEDCOM karakterkódolása nem támogatott.", code="UNSUPPORTED_GEDCOM_ENCODING")
 
-    supported_roots = {"HEAD", "INDI", "FAM", "SOUR", "SUBM", "TRLR"}
+    supported_roots = {"HEAD", "INDI", "FAM", "SOUR", "SUBM", "REPO", "TRLR"}
     for node in roots:
         if node.tag not in supported_roots:
             raise PackageError(
@@ -746,6 +791,23 @@ def _child_map(node: _GedNode) -> dict[str, list[_GedNode]]:
     for ch in node.children:
         grouped.setdefault(ch.tag, []).append(ch)
     return grouped
+
+
+def _event_metadata(nodes: list[_GedNode]) -> dict[str, Any]:
+    if not nodes:
+        return {}
+    node = nodes[0]
+    children = _child_map(node)
+    date_nodes = children.get("DATE", [])
+    raw_date = date_nodes[0].value if date_nodes else ""
+    return {
+        "raw_date": raw_date,
+        "normalized_date": _parse_gedcom_date(raw_date),
+        "value": node.value,
+        "extra_structures": [
+            _node_to_data(child) for child in node.children if child.tag != "DATE"
+        ],
+    }
 
 
 def _infer_source_type(title: str, raw_type: str = "") -> str:
@@ -946,7 +1008,8 @@ def _validate_record_references(roots: list[_GedNode]) -> None:
 def parse_gedcom_bytes(raw_bytes: bytes, *, override_tree_name: str | None = None) -> ParsedGedcomData:
     """Parse GEDCOM 5.5.1 or GEDCOM 7 bytes into the family-tree data model."""
     text = _decode_gedcom_bytes(raw_bytes)
-    roots = _parse_gedcom_tree(text)
+    is_gedcom7 = _is_gedcom7_header(text)
+    roots = _parse_gedcom_tree(text, strict=True, version7=is_gedcom7)
     if not roots or not any(r.tag in ("HEAD", "INDI", "FAM", "SOUR") for r in roots):
         raise PackageError(
             "A kiválasztott fájl nem tartalmaz érvényes GEDCOM szerkezetet.",
@@ -954,12 +1017,6 @@ def parse_gedcom_bytes(raw_bytes: bytes, *, override_tree_name: str | None = Non
             hint="Ellenőrizd, hogy szabványos GEDCOM (.ged) fájlt töltöttél-e fel.",
         )
 
-    header = _child_map(roots[0])
-    gedc_nodes = header.get("GEDC", [])
-    gedc_vers = _child_map(gedc_nodes[0]).get("VERS", []) if len(gedc_nodes) == 1 else []
-    is_gedcom7 = bool(gedc_vers and gedc_vers[0].value.strip() == "7.0")
-    if is_gedcom7:
-        roots = _parse_gedcom_tree(text, version7=True)
     _validate_record_references(roots)
 
     tree_name = (override_tree_name or "").strip() or "Importált családfa"

@@ -79,6 +79,7 @@ class FamilyTreeService:
         self.workspace_dir = Path(workspace_dir)
         with workspace_operation(self.workspace_dir):
             self.db_path = initialize_workspace(self.workspace_dir)
+        self.b2_storage = BackblazeB2Storage(self.workspace_dir)
         self._undo_stack: list[_UndoSnapshot] = []
 
     def _repo(self) -> tuple[Any, FamilyRepository]:
@@ -863,6 +864,43 @@ class FamilyTreeService:
             "tree": self.get_tree_snapshot(),
             "warning": warning,
         }
+
+    @_workspace_synchronized
+    def get_b2_settings(self) -> dict[str, Any]:
+        return self.b2_storage.get_settings()
+
+    @_workspace_synchronized
+    def save_b2_settings(self, payload: dict[str, Any]) -> dict[str, Any]:
+        return self.b2_storage.save_settings(payload)
+
+    @_workspace_synchronized
+    def test_b2_connection(self) -> dict[str, Any]:
+        return self.b2_storage.test_connection()
+
+    @_workspace_synchronized
+    def list_b2_backups(self) -> list[dict[str, Any]]:
+        return self.b2_storage.list_backups()
+
+    @_workspace_synchronized
+    def create_b2_backup(self) -> dict[str, Any]:
+        with tempfile.TemporaryDirectory(prefix="ftree_b2_upload_") as tmp_dir:
+            archive_path = Path(tmp_dir) / "backup.ftree"
+            self.export_package(archive_path)
+            tree_name = str(self.get_tree_snapshot()["meta"]["tree_name"])
+            return self.b2_storage.upload_backup(tree_name, archive_path)
+
+    @_workspace_synchronized
+    def restore_b2_backup(self, file_name: str) -> dict[str, Any]:
+        with tempfile.TemporaryDirectory(prefix="ftree_b2_download_") as tmp_dir:
+            archive_path = Path(tmp_dir) / "restore.ftree"
+            self.b2_storage.download_backup(file_name, archive_path)
+            restored = self.import_package(archive_path)
+        restored["backup"] = {"file_name": file_name}
+        return restored
+
+    @_workspace_synchronized
+    def disconnect_b2(self) -> None:
+        self.b2_storage.disconnect()
 
     @_workspace_synchronized
     def export_gedcom(self) -> str:

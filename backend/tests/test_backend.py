@@ -1023,7 +1023,7 @@ class SchemaAndServiceTests(unittest.TestCase):
         self.assertNotIn("1 CHAR", ged_text)
         self.assertIn("Kovács–Nagy családfa", ged_text)
         self.assertIn("Nagymama visszaemlékezése", ged_text)
-        self.assertIn("2 PEDI adopted", ged_text)
+        self.assertIn("2 PEDI ADOPTED", ged_text)
 
         # Invalid/empty GEDCOM must raise PackageError and keep target workspace untouched
         ws_other = Path(self.tmp.name) / "ws_ged"
@@ -2535,14 +2535,14 @@ class BackblazeB2Tests(unittest.TestCase):
         response.__enter__.return_value = response
         response.read.return_value = json.dumps(
             {
-                "apiUrl": "https://api.example.test",
-                "downloadUrl": "https://download.example.test",
                 "authorizationToken": "token",
-                "allowed": {
+                "apiInfo": {"storageApi": {
+                    "apiUrl": "https://api.example.test",
+                    "downloadUrl": "https://download.example.test",
                     "bucketId": "bucket-id",
                     "bucketName": "family-backup",
                     "capabilities": ["listFiles", "readFiles"],
-                },
+                }},
             }
         ).encode("utf-8")
         with mock.patch("backend.cloud_storage.urlopen", return_value=response):
@@ -2560,14 +2560,14 @@ class BackblazeB2Tests(unittest.TestCase):
         response.__enter__.return_value = response
         response.read.return_value = json.dumps(
             {
-                "apiUrl": "https://api.example.test",
-                "downloadUrl": "https://download.example.test",
                 "authorizationToken": "token",
-                "allowed": {
+                "apiInfo": {"storageApi": {
+                    "apiUrl": "https://api.example.test",
+                    "downloadUrl": "https://download.example.test",
                     "bucketId": "other-bucket-id",
                     "bucketName": "other-bucket",
                     "capabilities": ["listFiles", "readFiles", "writeFiles"],
-                },
+                }},
             }
         ).encode("utf-8")
         with mock.patch("backend.cloud_storage.urlopen", return_value=response):
