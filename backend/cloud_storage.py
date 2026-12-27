@@ -12,7 +12,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 from urllib.error import HTTPError, URLError
-from urllib.parse import quote, urlsplit
+from urllib.parse import quote, unquote, urlsplit
 from urllib.request import Request, urlopen
 from uuid import uuid4
 
@@ -264,7 +264,7 @@ class BackblazeB2Client:
             return self._read_json(response)
 
     def download_file_by_id(
-        self, file_id: str, expected_bucket_id: str, target_path: Path
+        self, file_id: str, expected_bucket_id: str, expected_file_name: str, target_path: Path
     ) -> None:
         self._authorize()
         if not file_id or self.bucket_id != expected_bucket_id:
@@ -279,6 +279,13 @@ class BackblazeB2Client:
         try:
             response = self._open(request)
             with response, target_path.open("wb") as target:
+                response_file_id = response.headers.get("X-Bz-File-Id")
+                response_file_name = unquote(response.headers.get("X-Bz-File-Name", ""))
+                if response_file_id != file_id or response_file_name != expected_file_name:
+                    raise ValidationError(
+                        "A B2 által visszaadott fájl nem egyezik a kiválasztott mentéssel.",
+                        code="B2_BACKUP_IDENTITY_MISMATCH",
+                    )
                 declared_size = int(response.headers.get("Content-Length", "0") or 0)
                 if declared_size > MAX_CLOUD_ARCHIVE_BYTES:
                     raise ValidationError("A kiválasztott B2-mentés nagyobb a megengedett 250 MB-nál.", code="B2_ARCHIVE_TOO_LARGE")
@@ -677,7 +684,7 @@ class BackblazeB2Storage:
                     "A kiválasztott B2-mentés nem tartozik ehhez a családfa-tárhelyhez.",
                     code="B2_BACKUP_NOT_ALLOWED",
                 )
-            client.download_file_by_id(file_id, bucket_id, target_path)
+            client.download_file_by_id(file_id, bucket_id, file_name, target_path)
         except Exception:
             self._connection_tested = False
             raise
