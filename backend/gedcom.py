@@ -270,6 +270,38 @@ def _collect_retained_xrefs(value: Any, used: set[str]) -> None:
         elif isinstance(current, (list, tuple)):
             pending.extend(current)
 
+def _validate_retained_metadata_references(
+    metadata: dict[str, Any], targets: dict[str, set[str]]
+) -> None:
+    """Reject retained pointers whose target record is no longer present."""
+    pointer_targets = {
+        "FAMC": "FAM", "FAMS": "FAM", "HUSB": "INDI", "WIFE": "INDI",
+        "CHIL": "INDI", "ASSO": "INDI", "ALIA": "INDI",
+        "SOUR": "SOUR", "REPO": "REPO", "SUBM": "SUBM",
+    }
+    pending: list[Any] = [metadata]
+    while pending:
+        current = pending.pop()
+        if isinstance(current, dict):
+            tag = str(current.get("tag") or "").upper()
+            value = current.get("value")
+            target_kind = pointer_targets.get(tag)
+            if (
+                target_kind
+                and not current.get("escaped_value")
+                and isinstance(value, str)
+                and _GEDCOM_POINTER_RE.fullmatch(value.strip())
+                and value.strip() not in targets.get(target_kind, set())
+            ):
+                raise PackageError(
+                    f"A megőrzött GEDCOM {tag} hivatkozás célrekordja már nem létezik: {value.strip()}.",
+                    code="UNRESOLVED_GEDCOM_REFERENCE",
+                )
+            pending.extend(current.values())
+        elif isinstance(current, (list, tuple)):
+            pending.extend(current)
+
+
 def _allocate_xref(
     preferred: str | None,
     prefix: str,
@@ -426,6 +458,23 @@ def export_gedcom_text(
     for link in person_sources:
         if link.source_id in source_xref:
             sources_by_person.setdefault(link.person_id, []).append(link)
+
+    retained_targets = {
+        "INDI": set(person_xref.values()),
+        "FAM": {str(fam["xref"]) for fam in families},
+        "SOUR": set(source_xref.values()),
+        "REPO": {
+            str(record.get("xref"))
+            for record in metadata.get("extra_records", [])
+            if str(record.get("tag", "")).upper() == "REPO" and record.get("xref")
+        },
+        "SUBM": {
+            str(record.get("xref"))
+            for record in metadata.get("extra_records", [])
+            if str(record.get("tag", "")).upper() == "SUBM" and record.get("xref")
+        },
+    }
+    _validate_retained_metadata_references(metadata, retained_targets)
 
     lines: list[str] = [
         "0 HEAD",
