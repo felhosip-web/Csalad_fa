@@ -1339,6 +1339,52 @@ class SchemaAndServiceTests(unittest.TestCase):
         self.assertEqual(ctx.exception.code, "INVALID_GEDCOM")
 
 
+    def test_unknown_parent_slot_crud_resolve_undo_and_ftree_roundtrip(self) -> None:
+        child = self.service.create_person({"full_name": "Ismeretlen szülő gyermeke"})
+        slot = self.service.add_unknown_parent_slot({"child_id": child["id"]})
+        snapshot = self.service.get_tree_snapshot()
+        self.assertEqual(len(snapshot["unknown_parent_slots"]), 1)
+        self.assertEqual(snapshot["unknown_parent_slots"][0]["id"], slot["id"])
+
+        archive = Path(self.tmp.name) / "unknown-parent.ftree"
+        self.service.export_package(archive)
+        restored = FamilyTreeService(Path(self.tmp.name) / "unknown-parent-restored")
+        restored.import_package(archive)
+        self.assertEqual(
+            restored.get_tree_snapshot()["unknown_parent_slots"][0]["child_id"],
+            child["id"],
+        )
+
+        parent = self.service.create_person({"full_name": "Később azonosított szülő"})
+        resolved = self.service.resolve_unknown_parent_slot(
+            slot["id"], {"parent_id": parent["id"]}
+        )
+        self.assertEqual(resolved["relation"]["parent_id"], parent["id"])
+        self.assertEqual(self.service.get_tree_snapshot()["unknown_parent_slots"], [])
+        self.service.undo_last_action()
+        self.assertEqual(len(self.service.get_tree_snapshot()["unknown_parent_slots"]), 1)
+        self.assertEqual(len(self.service.get_tree_snapshot()["parent_child"]), 0)
+
+    def test_unknown_parent_slot_gedcom_roundtrip(self) -> None:
+        child = self.service.create_person({"full_name": "GEDCOM ismeretlen szülő gyermeke"})
+        self.service.add_unknown_parent_slot({"child_id": child["id"]})
+        exported = self.service.export_gedcom()
+        self.assertIn("1 _UNKP Y", exported)
+
+        restored = FamilyTreeService(Path(self.tmp.name) / "unknown-parent-gedcom")
+        restored.import_gedcom(exported.encode("utf-8"))
+        snapshot = restored.get_tree_snapshot()
+        self.assertEqual(len(snapshot["unknown_parent_slots"]), 1)
+        restored_child = next(
+            person for person in snapshot["persons"]
+            if person["full_name"] == "GEDCOM ismeretlen szülő gyermeke"
+        )
+        self.assertEqual(
+            snapshot["unknown_parent_slots"][0]["child_id"], restored_child["id"]
+        )
+        self.assertEqual(snapshot["parent_child"], [])
+
+
 class WorkspaceAtomicityTests(unittest.TestCase):
     def setUp(self) -> None:
         self.tmp = tempfile.TemporaryDirectory()
@@ -2872,6 +2918,39 @@ class HTTPServerIntegrationTests(unittest.TestCase):
                 return resp.status, json.loads(resp.read().decode("utf-8"))
         except urllib.error.HTTPError as err:
             return err.code, json.loads(err.read().decode("utf-8"))
+
+    def test_unknown_parent_http_endpoints(self) -> None:
+        child = self.service.create_person({"full_name": "HTTP ismeretlen szülő gyermeke"})
+        parent = self.service.create_person({"full_name": "HTTP később ismert szülő"})
+
+        status, created = self._req(
+            "POST",
+            "/api/unknown-parent-slots",
+            {"child_id": child["id"], "relation_type": "biological"},
+        )
+        self.assertEqual(status, 201)
+        slot_id = created["unknown_parent_slot"]["id"]
+
+        status, resolved = self._req(
+            "POST",
+            f"/api/unknown-parent-slots/{slot_id}/resolve",
+            {"parent_id": parent["id"]},
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(resolved["relation"]["parent_id"], parent["id"])
+
+        status, created_again = self._req(
+            "POST",
+            "/api/unknown-parent-slots",
+            {"child_id": child["id"], "relation_type": "adoptive"},
+        )
+        self.assertEqual(status, 201)
+        second_slot_id = created_again["unknown_parent_slot"]["id"]
+        status, deleted = self._req(
+            "DELETE", f"/api/unknown-parent-slots/{second_slot_id}"
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(deleted["deleted"]["id"], second_slot_id)
 
     def test_media_socket_writes_do_not_hold_workspace_lock(self) -> None:
         (self.service.workspace_dir / "media" / "large.bin").write_bytes(b"x" * (128 * 1024))

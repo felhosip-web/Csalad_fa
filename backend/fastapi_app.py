@@ -277,6 +277,21 @@ def create_relation(payload: dict[str, Any] = Body(...)) -> dict[str, Any]:
     return {"relation": service.add_parent_child(payload)}
 
 
+@app.post("/api/unknown-parent-slots", status_code=201)
+def create_unknown_parent_slot(payload: dict[str, Any] = Body(...)) -> dict[str, Any]:
+    return {"unknown_parent_slot": service.add_unknown_parent_slot(payload)}
+
+
+@app.delete("/api/unknown-parent-slots/{slot_id}")
+def delete_unknown_parent_slot(slot_id: str) -> dict[str, Any]:
+    return service.delete_unknown_parent_slot(slot_id)
+
+
+@app.post("/api/unknown-parent-slots/{slot_id}/resolve")
+def resolve_unknown_parent_slot(slot_id: str, payload: dict[str, Any] = Body(...)) -> dict[str, Any]:
+    return service.resolve_unknown_parent_slot(slot_id, payload)
+
+
 @app.delete("/api/relations/{child_id}/{parent_id}")
 def delete_relation(child_id: str, parent_id: str) -> dict[str, Any]:
     return service.delete_parent_child(child_id, parent_id)

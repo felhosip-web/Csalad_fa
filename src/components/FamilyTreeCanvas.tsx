@@ -19,7 +19,7 @@ import {
   Undo2,
   UserPlus,
 } from 'lucide-react';
-import type { ParentChild, Person, UndoState, UnionRecord } from '../types/family';
+import type { ParentChild, Person, UndoState, UnionRecord, UnknownParentSlot } from '../types/family';
 import type { RelativeGeneration } from '../utils/generations';
 import { computeGenerationBandSegments, formatGeneration } from '../utils/generations';
 import { classifyBirthGeneration, type BirthGenerationTone } from '../utils/birthGenerations';
@@ -38,6 +38,8 @@ interface FamilyTreeCanvasProps {
   persons: Person[];
   unions: UnionRecord[];
   relations: ParentChild[];
+  unknownParentSlots: UnknownParentSlot[];
+  onAddUnknownParent: (childId: string) => void | Promise<void>;
   relativeGenerations: Record<string, RelativeGeneration>;
   showGenerationBands: boolean;
   showBirthGenerationLabels: boolean;
@@ -128,6 +130,8 @@ export function FamilyTreeCanvas({
   persons,
   unions,
   relations,
+  unknownParentSlots,
+  onAddUnknownParent,
   relativeGenerations,
   showGenerationBands,
   showBirthGenerationLabels,
@@ -981,6 +985,20 @@ export function FamilyTreeCanvas({
                 isInFocus ? 'opacity-100' : 'opacity-40 hover:opacity-85'
               }`}
             >
+              {unknownParentSlots.some((slot) => slot.child_id === person.id) && (
+                <>
+                  <div
+                    title="A gyermek egyik szülője ismeretlenként van rögzítve."
+                    className="absolute -top-[52px] left-1/2 z-10 -translate-x-1/2 whitespace-nowrap rounded-lg border-2 border-dashed border-slate-400 bg-slate-100 px-3 py-1.5 text-[11px] font-semibold text-slate-700 shadow-sm"
+                  >
+                    Ismeretlen szülő
+                  </div>
+                  <div
+                    aria-hidden="true"
+                    className="absolute -top-6 left-1/2 z-0 h-6 border-l-2 border-dashed border-slate-400"
+                  />
+                </>
+              )}
               {isCollapsedAncestor && (
                 <span
                   title={`Közös vér szerinti ős: legalább ${pedigreePathLabel} vezet hozzá a kijelölt személytől.`}
@@ -1094,6 +1112,18 @@ export function FamilyTreeCanvas({
                   >
                     <Plus className="h-3 w-3 text-emerald-700" />
                     Szülő
+                  </button>
+                  <button
+                    type="button"
+                    title="Ismeretlen szülői hely rögzítése ehhez a gyermekhez"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      void onAddUnknownParent(person.id);
+                    }}
+                    className="inline-flex items-center gap-1 rounded-lg px-2 py-1 text-[11px] font-medium text-slate-700 hover:bg-slate-100 whitespace-nowrap"
+                  >
+                    <Plus className="h-3 w-3 text-slate-500" />
+                    Ismeretlen szülő
                   </button>
                   <button
                     type="button"

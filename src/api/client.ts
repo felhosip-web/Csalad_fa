@@ -3,6 +3,7 @@ import type {
   Gender,
   HealthResponse,
   ParentChild,
+  UnknownParentSlot,
   Person,
   PersonBundle,
   PersonSourceItem,
@@ -352,6 +353,36 @@ export const familyApi = {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(payload),
     });
+  },
+
+  createUnknownParentSlot(payload: {
+    child_id: string;
+    union_id?: string | null;
+    relation_type?: RelationType;
+  }): Promise<{ unknown_parent_slot: UnknownParentSlot }> {
+    return request<{ unknown_parent_slot: UnknownParentSlot }>('/api/unknown-parent-slots', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+  },
+
+  deleteUnknownParentSlot(slotId: string): Promise<{ deleted: { id: string } }> {
+    return request<{ deleted: { id: string } }>(
+      '/api/unknown-parent-slots/' + encodeURIComponent(slotId),
+      { method: 'DELETE' },
+    );
+  },
+
+  resolveUnknownParentSlot(slotId: string, payload: { parent_id: string; union_id?: string | null }): Promise<{ resolved_slot_id: string; relation: ParentChild }> {
+    return request<{ resolved_slot_id: string; relation: ParentChild }>(
+      '/api/unknown-parent-slots/' + encodeURIComponent(slotId) + '/resolve',
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      },
+    );
   },
 
   deleteRelation(childId: string, parentId: string): Promise<void> {

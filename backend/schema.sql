@@ -1,4 +1,4 @@
--- Családfa SQLite Schema (v3)
+-- Családfa SQLite Schema (v4)
 -- Foreign keys must also be enabled per connection: PRAGMA foreign_keys = ON;
 
 CREATE TABLE IF NOT EXISTS schema_migrations (
@@ -52,6 +52,24 @@ CREATE TABLE IF NOT EXISTS parent_child (
     PRIMARY KEY (child_id, parent_id),
     CHECK (child_id != parent_id)
 );
+
+CREATE TABLE IF NOT EXISTS unknown_parent_slots (
+    id TEXT PRIMARY KEY,
+    child_id TEXT NOT NULL REFERENCES persons(id) ON DELETE CASCADE,
+    union_id TEXT REFERENCES unions(id) ON DELETE SET NULL,
+    relation_type TEXT NOT NULL DEFAULT 'biological'
+        CHECK (relation_type IN ('biological', 'adoptive', 'step', 'foster', 'guardian')),
+    created_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_unknown_parent_slots_child
+    ON unknown_parent_slots(child_id);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_unknown_parent_slots_union_type
+    ON unknown_parent_slots(child_id, union_id, relation_type)
+    WHERE union_id IS NOT NULL;
+CREATE UNIQUE INDEX IF NOT EXISTS idx_unknown_parent_slots_unlinked_type
+    ON unknown_parent_slots(child_id, relation_type)
+    WHERE union_id IS NULL;
 
 CREATE TABLE IF NOT EXISTS sources (
     id TEXT PRIMARY KEY,

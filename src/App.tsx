@@ -499,6 +499,15 @@ export default function App() {
                 showBirthGenerationLabels={showBirthGenerationLabels}
                 unions={snapshot.unions}
                 relations={snapshot.parent_child}
+                unknownParentSlots={snapshot.unknown_parent_slots ?? []}
+                onAddUnknownParent={async (childId) => {
+                  try {
+                    await familyApi.createUnknownParentSlot({ child_id: childId });
+                    await loadSnapshot(childId, 'Ismeretlen szülő rögzítve.');
+                  } catch (err) {
+                    showError(err, { title: 'Mentési hiba', fallbackMessage: 'Nem sikerült rögzíteni az ismeretlen szülőt.' });
+                  }
+                }}
                 selectedId={selectedId}
                 onPrint={() => setPrintDialogOpen(true)}
                 focusTrigger={focusTrigger}

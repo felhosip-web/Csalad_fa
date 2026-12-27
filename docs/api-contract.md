@@ -5,7 +5,7 @@ Alapértelmezett helyi cím: `http://127.0.0.1:8001` (vagy a Vite/Express proxy-
 ## Rendszer és Csomagkezelés
 
 - `GET /api/health` — Szerver állapot, SQLite motor és `pillow_available` jelző.
-- `GET /api/tree?search=...` — Teljes családfa pillanatkép (`meta`, `persons`, `unions`, `parent_child`).
+- `GET /api/tree?search=...` — Teljes családfa pillanatkép (`meta`, `persons`, `unions`, `parent_child`, `unknown_parent_slots`). Az utóbbiak név nélküli, explicit ismeretlen szülői helyek, nem személyrekordok.
 - `PATCH /api/tree/meta` — `{ "tree_name": "..." }` — Családfa nevének módosítása.
 - `GET /api/package/export` — Aktív munkakönyvtár letöltése egyetlen `.ftree` ZIP fájlként.
 - `POST /api/package/import` — `.ftree` fájl feltöltése (`multipart/form-data` vagy bináris törzs), validálása és betöltése.
@@ -13,7 +13,7 @@ Alapértelmezett helyi cím: `http://127.0.0.1:8001` (vagy a Vite/Express proxy-
 - `POST /api/package/seed-sample` — Több házasságot és féltestvért bemutató minta családfa betöltése.
 - `POST /api/gedcom/import` — GEDCOM 5.5/5.5.1, LINEAGE-LINKED, UTF-8 fájl feltöltése. A kötelező `HEAD`/`SOUR`/`GEDC`/`CHAR` és `TRLR` szerkezet, az egyedi INDI/FAM/SOUR/SUBM XREF-ek és a feloldható személy-, család-, forrás- és opcionális beküldőhivatkozások szükségesek. A beküldőadatok nem részei a családfa-adatmodellnek. Az import ellenőrzi a kölcsönös családi tagságot, a dátumokat és a támogatott kapcsolati értékeket; hibás sorokat és a nem támogatott felső vagy beágyazott rekordokat (például médiaobjektumokat, hivatkozott NOTE rekordokat, valamint a személyhez közvetlenül nem kapcsolt SOUR citationöket) elutasítja. Az inline NOTE mező `@` karakterei szövegként kezelendők, nem pusztán a pointeralak alapján.
 
-A GEDCOM, `.ftree`, üresfa- és mintaadat-csere teljes DB/metaadat/média-generációt készít elő és ellenőriz, mielőtt aktiválja. A csere root journalja mellett a tranzakció saját tartós journal-másolata is megmarad addig, amíg a root journal eltávolítása és annak könyvtárszinkronizálása tartósan nem rögzült. Induláskor a recovery a teljes régi generációt állítja vissza vagy a már ellenőrzött új generációt tartja meg; a helyreállítási hiba nem engedi a workspace használatát.
+A GEDCOM, `.ftree`, üresfa- és mintaadat-csere teljes DB/metaadat/média-generációt készít elő és ellenőriz, mielőtt aktiválja. A hiányzó szülő explicit állapotát a GEDCOM export/import a családi rekord `_UNKP Y` kiterjesztésével őrzi meg; ez alkalmazásspecifikus jelölő, nem hoz létre fiktív `INDI` személyt. A csere root journalja mellett a tranzakció saját tartós journal-másolata is megmarad addig, amíg a root journal eltávolítása és annak könyvtárszinkronizálása tartósan nem rögzült. Induláskor a recovery a teljes régi generációt állítja vissza vagy a már ellenőrzött új generációt tartja meg; a helyreállítási hiba nem engedi a workspace használatát.
 
 ## Személyek (`persons`)
 
@@ -37,4 +37,7 @@ A GEDCOM, `.ftree`, üresfa- és mintaadat-csere teljes DB/metaadat/média-gener
 - `PATCH /api/unions/{id}` — Állapot (`married`, `divorced`, `partner`, `widowed`, `separated`, `unknown`) és dátumok frissítése.
 - `DELETE /api/unions/{id}` — Kapcsolat törlése (a gyerekek `union_id`-ja biztonságosan `NULL`-ra áll).
 - `POST /api/relations` — `{ "child_id", "parent_id", "union_id", "relation_type" }` — Meglévő személyek összekötése ciklusellenőrzéssel.
-- `DELETE /api/relations/{child_id}/{parent_id}` — Szülő-gyermek kapcsolat bontása.
+- \`DELETE /api/relations/{child_id}/{parent_id}\` — Szülő-gyermek kapcsolat bontása.
+- \`POST /api/unknown-parent-slots\` — \`{ "child_id", "union_id": null, "relation_type": "biological" }\` — Explicit ismeretlen szülői hely rögzítése, fiktív személy létrehozása nélkül.
+- \`DELETE /api/unknown-parent-slots/{slot_id}\` — Ismeretlen szülői hely törlése.
+- \`POST /api/unknown-parent-slots/{slot_id}/resolve\` — \`{ "parent_id", "union_id": null }\` — Az ismeretlen szülői hely feloldása egy meglévő személyre; a kapcsolat létrehozása és a placeholder törlése egy tranzakcióban történik.
