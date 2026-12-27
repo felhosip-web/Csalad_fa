@@ -29,6 +29,8 @@ export interface B2Settings {
 
 export interface B2Backup {
   file_name: string;
+  file_id: string;
+  bucket_id: string;
   size: number;
   uploaded_at: number;
 }
@@ -135,12 +137,12 @@ export const familyApi = {
   },
 
   restoreB2Backup(
-    fileName: string,
+    backup: B2Backup,
   ): Promise<{ meta: TreeMeta; tree: TreeSnapshot; warning?: string | null }> {
     return request<{ meta: TreeMeta; tree: TreeSnapshot; warning?: string | null }>('/api/storage/b2/restore', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ file_name: fileName }),
+      body: JSON.stringify({ file_name: backup.file_name, file_id: backup.file_id, bucket_id: backup.bucket_id }),
     });
   },
 

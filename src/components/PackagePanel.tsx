@@ -269,6 +269,7 @@ export function PackagePanel({ meta, onRefresh, onError }: PackagePanelProps) {
           const result = await familyApi.listB2Backups();
           setB2Backups(result.backups);
         } catch (err) {
+          await refreshB2SettingsAfterError();
           onError(err, {
             title: 'B2-kapcsolat tesztelési hiba',
             fallbackMessage: 'A beállítások elmentődtek, de a kapcsolat ellenőrzése sikertelen.',
@@ -324,9 +325,17 @@ export function PackagePanel({ meta, onRefresh, onError }: PackagePanelProps) {
     setBusy(true);
     try {
       const { backup } = await familyApi.createB2Backup();
-      const result = await familyApi.listB2Backups();
-      setB2Backups(result.backups);
       await onRefresh(undefined, `A családfa mentése elkészült a Backblaze B2-ben: ${backup.file_name}.`);
+      try {
+        const result = await familyApi.listB2Backups();
+        setB2Backups(result.backups);
+      } catch (refreshError) {
+        await refreshB2SettingsAfterError();
+        onError(refreshError, {
+          title: "B2-mentéslista frissítési hiba",
+          fallbackMessage: `A mentés sikeresen feltöltődött (${backup.file_name}), de a mentéslista frissítése nem sikerült.`,
+        });
+      }
     } catch (err) {
       await refreshB2SettingsAfterError();
       onError(err, {
@@ -345,7 +354,7 @@ export function PackagePanel({ meta, onRefresh, onError }: PackagePanelProps) {
   async function executeB2Restore(backup: B2Backup) {
     setBusy(true);
     try {
-      const result = await familyApi.restoreB2Backup(backup.file_name);
+      const result = await familyApi.restoreB2Backup(backup);
       setTreeName(result.meta.tree_name);
       setImportWarning(result.warning ?? null);
       setConfirmAction(null);
