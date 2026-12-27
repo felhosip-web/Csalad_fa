@@ -234,13 +234,17 @@ export function FamilyTreeCanvas({
     () =>
       viewportBounds
         ? layout.buses.filter((bus) => {
+            const top = bus.children.reduce(
+              (minY, edge) => Math.min(minY, edge.arrowY),
+              Math.min(bus.anchorY, bus.busY),
+            );
             const bottom = bus.children.reduce(
               (maxY, edge) => Math.max(maxY, edge.arrowY),
-              bus.busY,
+              Math.max(bus.anchorY, bus.busY),
             );
             return overlapsViewport(
               bus.minX,
-              Math.min(bus.anchorY, bus.busY),
+              top,
               bus.maxX,
               bottom,
               viewportBounds,

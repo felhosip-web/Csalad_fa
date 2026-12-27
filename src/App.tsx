@@ -335,7 +335,7 @@ export default function App() {
         !e.altKey &&
         e.key.toLowerCase() === 'z';
       if (!isUndoCombo) return;
-      if (quickAdd || pendingNav || modalError || settingsOpen) return;
+      if (quickAdd || pendingNav || modalError || settingsOpen || printDialogOpen) return;
       if (isEditableTarget(e.target)) return;
       if (!snapshot?.undo?.can_undo || undoBusy) return;
 
@@ -344,7 +344,7 @@ export default function App() {
     }
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [handleUndo, modalError, pendingNav, quickAdd, settingsOpen, snapshot?.undo?.can_undo, undoBusy]);
+  }, [handleUndo, modalError, pendingNav, printDialogOpen, quickAdd, settingsOpen, snapshot?.undo?.can_undo, undoBusy]);
 
   async function handleSeedSample() {
     setModalError(null);

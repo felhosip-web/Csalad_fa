@@ -65,6 +65,7 @@ export function PackagePanel({ meta, onRefresh, onError }: PackagePanelProps) {
   const [b2Settings, setB2Settings] = useState<B2Settings | null>(null);
   const [b2Form, setB2Form] = useState<B2FormState>(EMPTY_B2_FORM);
   const [b2Backups, setB2Backups] = useState<B2Backup[]>([]);
+  const [b2BackupsLoaded, setB2BackupsLoaded] = useState(false);
   const [b2Loading, setB2Loading] = useState(true);
 
   useEffect(() => {
@@ -85,6 +86,19 @@ export function PackagePanel({ meta, onRefresh, onError }: PackagePanelProps) {
           key_id: settings.key_id,
           application_key: '',
         });
+        if (settings.connected) {
+          void familyApi.listB2Backups().then((result) => {
+            if (active) {
+              setB2Backups(result.backups);
+      setB2BackupsLoaded(true);
+              setB2BackupsLoaded(true);
+            }
+          }).catch((err) => {
+            if (active) onError(err, { title: 'B2-mentések betöltési hiba' });
+          });
+        } else {
+          setB2BackupsLoaded(false);
+        }
       })
       .catch((err) => {
         if (active) {
@@ -260,14 +274,22 @@ export function PackagePanel({ meta, onRefresh, onError }: PackagePanelProps) {
     try {
       const saved = await familyApi.saveB2Settings(b2Form);
       setB2Settings(saved);
-      setB2Form((current) => ({ ...current, application_key: '' }));
+      setB2Form({
+        enabled: saved.enabled,
+        bucket_name: saved.bucket_name,
+        prefix: saved.prefix,
+        key_id: saved.key_id,
+        application_key: '',
+      });
       setB2Backups([]);
+      setB2BackupsLoaded(false);
       if (saved.enabled) {
         try {
           const tested = await familyApi.testB2Connection();
           setB2Settings(tested);
           const result = await familyApi.listB2Backups();
           setB2Backups(result.backups);
+      setB2BackupsLoaded(true);
         } catch (err) {
           await refreshB2SettingsAfterError();
           onError(err, {
@@ -294,6 +316,7 @@ export function PackagePanel({ meta, onRefresh, onError }: PackagePanelProps) {
       setB2Settings(tested);
       const result = await familyApi.listB2Backups();
       setB2Backups(result.backups);
+      setB2BackupsLoaded(true);
     } catch (err) {
       await refreshB2SettingsAfterError();
       onError(err, {
@@ -310,6 +333,7 @@ export function PackagePanel({ meta, onRefresh, onError }: PackagePanelProps) {
     try {
       const result = await familyApi.listB2Backups();
       setB2Backups(result.backups);
+      setB2BackupsLoaded(true);
     } catch (err) {
       await refreshB2SettingsAfterError();
       onError(err, {
@@ -329,6 +353,7 @@ export function PackagePanel({ meta, onRefresh, onError }: PackagePanelProps) {
       try {
         const result = await familyApi.listB2Backups();
         setB2Backups(result.backups);
+      setB2BackupsLoaded(true);
       } catch (refreshError) {
         await refreshB2SettingsAfterError();
         onError(refreshError, {
@@ -362,6 +387,11 @@ export function PackagePanel({ meta, onRefresh, onError }: PackagePanelProps) {
     } catch (err) {
       await refreshB2SettingsAfterError();
       setConfirmAction(null);
+      try {
+        await onRefresh();
+      } catch {
+        // Keep the original restore error; refresh is best-effort.
+      }
       onError(err, {
         title: 'B2-mentés megnyitási hiba',
         fallbackMessage: 'Nem sikerült megnyitni a kiválasztott B2-mentést.',
@@ -635,7 +665,7 @@ export function PackagePanel({ meta, onRefresh, onError }: PackagePanelProps) {
                 Kapcsolat tesztelése
               </button>
             )}
-            {b2Settings?.configured && (
+            {(b2Settings?.configured || b2Settings?.application_key_set) && (
               <button
                 type="button"
                 onClick={() => setConfirmAction({ kind: 'disconnect_b2' })}
@@ -683,7 +713,9 @@ export function PackagePanel({ meta, onRefresh, onError }: PackagePanelProps) {
                 </button>
               </div>
             </div>
-            {b2Backups.length === 0 ? (
+            {!b2BackupsLoaded ? (
+              <p className="text-xs text-slate-500">A mentések betöltése még nem fejeződött be.</p>
+            ) : b2Backups.length === 0 ? (
               <p className="text-xs text-slate-500">Még nincs mentés a megadott útvonalon.</p>
             ) : (
               <ul className="divide-y divide-slate-100 rounded-lg border border-slate-200">

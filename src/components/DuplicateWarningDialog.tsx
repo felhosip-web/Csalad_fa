@@ -17,13 +17,16 @@ export function DuplicateWarningDialog({
   confirmLabel = 'Mentés új személyként',
 }: DuplicateWarningDialogProps) {
   const dialogRef = useRef<HTMLDivElement | null>(null);
+  const onCancelRef = useRef(onCancel);
+  useEffect(() => { onCancelRef.current = onCancel; }, [onCancel]);
   useEffect(() => {
+    const previousFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null;
     const dialog = dialogRef.current;
     dialog?.querySelector<HTMLElement>('button')?.focus();
     function handleKeyDown(e: KeyboardEvent) {
       if (e.key === 'Escape') {
         e.stopPropagation();
-        onCancel();
+        onCancelRef.current();
       } else if (e.key === 'Tab' && dialog) {
         const controls = [...dialog.querySelectorAll<HTMLElement>('button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])')];
         if (controls.length === 0) return;
@@ -33,8 +36,11 @@ export function DuplicateWarningDialog({
       }
     }
     window.addEventListener('keydown', handleKeyDown, true);
-    return () => window.removeEventListener('keydown', handleKeyDown, true);
-  }, [onCancel]);
+    return () => {
+      window.removeEventListener('keydown', handleKeyDown, true);
+      if (previousFocus?.isConnected) previousFocus.focus();
+    };
+  }, []);
 
   return (
     <div

@@ -2,6 +2,7 @@ import {
   useCallback,
   useEffect,
   useMemo,
+  useRef,
   useState,
   type ChangeEvent,
   type FormEvent,
@@ -126,6 +127,13 @@ export function PersonEditorDrawer({
   const [saving, setSaving] = useState(false);
   const [confirmState, setConfirmState] = useState<PendingConfirm | null>(null);
   const [duplicateMatches, setDuplicateMatches] = useState<PotentialDuplicate[] | null>(null);
+  const pendingDuplicatePayloadRef = useRef<{
+    personId: string;
+    payload: {
+      full_name: string; birth_name: string; gender: Gender; birth_date: string;
+      death_date: string; is_living: boolean; notes: string;
+    };
+  } | null>(null);
 
   // Forrás hozzáadása űrlap állapot
   const [addingSource, setAddingSource] = useState(false);
@@ -219,6 +227,22 @@ export function PersonEditorDrawer({
   }, [confirmState, duplicateMatches, onClose, requestClose, saving, showCloseButton]);
 
   async function savePerson(skipDuplicateCheck = false) {
+    const submittedPayload = {
+      full_name: fullName,
+      birth_name: birthName,
+      gender,
+      birth_date: birthDate,
+      death_date: isLiving ? '' : deathDate,
+      is_living: isLiving,
+      notes,
+    };
+    const pending = pendingDuplicatePayloadRef.current;
+    if (skipDuplicateCheck && pending?.personId !== person.id) {
+      setDuplicateMatches(null);
+      pendingDuplicatePayloadRef.current = null;
+      return;
+    }
+    const payload = skipDuplicateCheck && pending ? pending.payload : submittedPayload;
     const identityChanged =
       fullName !== initialValues.fullName ||
       birthName !== initialValues.birthName ||
@@ -232,6 +256,7 @@ export function PersonEditorDrawer({
         person.id,
       );
       if (matches.length > 0) {
+        pendingDuplicatePayloadRef.current = { personId: person.id, payload: submittedPayload };
         setDuplicateMatches(matches);
         return;
       }
@@ -239,15 +264,8 @@ export function PersonEditorDrawer({
 
     setSaving(true);
     try {
-      await familyApi.updatePerson(person.id, {
-        full_name: fullName,
-        birth_name: birthName,
-        gender,
-        birth_date: birthDate,
-        death_date: isLiving ? '' : deathDate,
-        is_living: isLiving,
-        notes,
-      });
+      await familyApi.updatePerson(person.id, payload);
+      pendingDuplicatePayloadRef.current = null;
       await onRefresh(person.id, 'A változások elmentve.');
     } catch (err) {
       onError(err, {
@@ -258,6 +276,19 @@ export function PersonEditorDrawer({
       setSaving(false);
     }
   }
+
+  useEffect(() => {
+    if (!duplicateMatches) return;
+    function blockWorkspaceUndo(event: KeyboardEvent) {
+      const undoCombo = (event.ctrlKey || event.metaKey) && !event.shiftKey && !event.altKey && event.key.toLowerCase() === 'z';
+      if (undoCombo) {
+        event.preventDefault();
+        event.stopPropagation();
+      }
+    }
+    window.addEventListener('keydown', blockWorkspaceUndo, true);
+    return () => window.removeEventListener('keydown', blockWorkspaceUndo, true);
+  }, [duplicateMatches]);
 
   function handleSavePerson(e: FormEvent) {
     e.preventDefault();
@@ -1342,7 +1373,10 @@ export function PersonEditorDrawer({
         <DuplicateWarningDialog
           matches={duplicateMatches}
           confirmLabel="Mentés a módosításokkal"
-          onCancel={() => setDuplicateMatches(null)}
+          onCancel={() => {
+            pendingDuplicatePayloadRef.current = null;
+            setDuplicateMatches(null);
+          }}
           onConfirm={() => {
             setDuplicateMatches(null);
             void savePerson(true);

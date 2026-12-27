@@ -37,6 +37,7 @@ export function FamilyTreePrintDialog({
   const [includeTitle, setIncludeTitle] = useState(true);
   const [printActive, setPrintActive] = useState(false);
   const dialogRef = useRef<HTMLElement | null>(null);
+  const previousFocusRef = useRef<HTMLElement | null>(null);
 
   const layout = useMemo(
     () => computeFamilyTreeLayout(persons, unions, relations),
@@ -59,6 +60,7 @@ export function FamilyTreePrintDialog({
 
   useEffect(() => {
     if (!open) return;
+    previousFocusRef.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
     const dialog = dialogRef.current;
     dialog?.querySelector<HTMLElement>('button')?.focus();
     function trapFocus(event: KeyboardEvent) {
@@ -70,7 +72,11 @@ export function FamilyTreePrintDialog({
       else if (!event.shiftKey && document.activeElement === last) { event.preventDefault(); first.focus(); }
     }
     window.addEventListener('keydown', trapFocus, true);
-    return () => window.removeEventListener('keydown', trapFocus, true);
+    return () => {
+      window.removeEventListener('keydown', trapFocus, true);
+      if (previousFocusRef.current?.isConnected) previousFocusRef.current.focus();
+      previousFocusRef.current = null;
+    };
   }, [open]);
 
   useEffect(() => {
