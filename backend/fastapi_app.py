@@ -152,7 +152,11 @@ def create_b2_backup(request: Request) -> dict[str, Any]:
 @app.post("/api/storage/b2/restore")
 def restore_b2_backup(request: Request, payload: dict[str, Any] = Body(...)) -> dict[str, Any]:
     _require_local_b2_origin(request)
-    return service.restore_b2_backup(str(payload.get("file_name") or ""))
+    return service.restore_b2_backup(
+        str(payload.get("file_name") or ""),
+        str(payload.get("file_id") or ""),
+        str(payload.get("bucket_id") or ""),
+    )
 
 
 @app.delete("/api/storage/b2")

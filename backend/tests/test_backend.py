@@ -2632,6 +2632,7 @@ class BackblazeB2Tests(unittest.TestCase):
                 remote_files[file_name] = archive_path.read_bytes()
                 return {
                     "fileName": file_name,
+                    "fileId": f"file-id-{len(remote_files)}",
                     "contentLength": len(remote_files[file_name]),
                     "uploadTimestamp": 1,
                 }
@@ -2644,7 +2645,7 @@ class BackblazeB2Tests(unittest.TestCase):
             def download(file_name: str, target_path: Path) -> None:
                 target_path.write_bytes(remote_files[file_name])
 
-            with mock.patch.object(BackblazeB2Client, "download_file", side_effect=download):
+            with mock.patch.object(BackblazeB2Client, "download_file_by_id", side_effect=lambda file_id, bucket_id, target: download(backup["file_name"], target)):
                 with self.assertRaises(ValidationError):
                     self.service.restore_b2_backup("../outside.ftree")
                 restored = self.service.restore_b2_backup(backup["file_name"])

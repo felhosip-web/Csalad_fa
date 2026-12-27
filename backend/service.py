@@ -890,10 +890,12 @@ class FamilyTreeService:
             return self.b2_storage.upload_backup(tree_name, archive_path)
 
     @_workspace_synchronized
-    def restore_b2_backup(self, file_name: str) -> dict[str, Any]:
+    def restore_b2_backup(
+        self, file_name: str, file_id: str, bucket_id: str
+    ) -> dict[str, Any]:
         with tempfile.TemporaryDirectory(prefix="ftree_b2_download_") as tmp_dir:
             archive_path = Path(tmp_dir) / "restore.ftree"
-            self.b2_storage.download_backup(file_name, archive_path)
+            self.b2_storage.download_backup(file_name, file_id, bucket_id, archive_path)
             restored = self.import_package(archive_path)
         restored["backup"] = {"file_name": file_name}
         return restored

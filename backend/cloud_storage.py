@@ -202,11 +202,15 @@ class BackblazeB2Client:
                     isinstance(name, str)
                     and name.startswith(file_prefix)
                     and name.lower().endswith(".ftree")
+                    and isinstance(item.get("fileId"), str)
+                    and item.get("fileId")
                     and item.get("action") == "upload"
                 ):
                     backups.append(
                         {
                             "file_name": name,
+                            "file_id": item["fileId"],
+                            "bucket_id": self.bucket_id,
                             "size": int(item.get("contentLength") or 0),
                             "uploaded_at": int(item.get("uploadTimestamp") or 0),
                         }
@@ -258,6 +262,34 @@ class BackblazeB2Client:
         )
         with self._open(request) as response:
             return self._read_json(response)
+
+    def download_file_by_id(
+        self, file_id: str, expected_bucket_id: str, target_path: Path
+    ) -> None:
+        self._authorize()
+        if not file_id or self.bucket_id != expected_bucket_id:
+            raise ValidationError(
+                "A kiválasztott B2-mentés tárhelye időközben megváltozott.",
+                code="B2_BACKUP_BUCKET_CHANGED",
+            )
+        request = Request(
+            f"{self.download_url}/b2api/v3/b2_download_file_by_id?fileId={quote(file_id, safe='')}",
+            headers={"Authorization": self.authorization_token},
+        )
+        try:
+            response = self._open(request)
+            with response, target_path.open("wb") as target:
+                declared_size = int(response.headers.get("Content-Length", "0") or 0)
+                if declared_size > MAX_CLOUD_ARCHIVE_BYTES:
+                    raise ValidationError("A kiválasztott B2-mentés nagyobb a megengedett 250 MB-nál.", code="B2_ARCHIVE_TOO_LARGE")
+                total = 0
+                while chunk := response.read(1024 * 1024):
+                    total += len(chunk)
+                    if total > MAX_CLOUD_ARCHIVE_BYTES:
+                        raise ValidationError("A kiválasztott B2-mentés nagyobb a megengedett 250 MB-nál.", code="B2_ARCHIVE_TOO_LARGE")
+                    target.write(chunk)
+        except (HTTPError, URLError, TimeoutError, OSError) as exc:
+            raise _safe_b2_error(exc) from exc
 
     def download_file(self, file_name: str, target_path: Path) -> None:
         self._authorize()
@@ -527,17 +559,33 @@ class BackblazeB2Storage:
                 tree_name, self._validate_prefix(config.get("prefix"))
             )
             uploaded = client.upload_file(file_name, archive_path)
+            expected_size = archive_path.stat().st_size
+            returned_name = uploaded.get("fileName")
+            returned_id = uploaded.get("fileId")
+            returned_size = uploaded.get("contentLength")
+            returned_timestamp = uploaded.get("uploadTimestamp")
+            if (
+                returned_name != file_name or not isinstance(returned_id, str) or not returned_id
+                or isinstance(returned_size, bool) or not isinstance(returned_size, int) or returned_size != expected_size
+                or isinstance(returned_timestamp, bool) or not isinstance(returned_timestamp, int) or returned_timestamp <= 0
+            ):
+                raise BackendError(
+                    "A Backblaze B2 feltöltési válasza hiányos vagy nem egyezik a feltöltött fájllal.",
+                    code="B2_UPLOAD_RESULT_AMBIGUOUS", status_code=502,
+                )
         except Exception:
             self._connection_tested = False
             raise
         self._connection_tested = True
         return {
-            "file_name": str(uploaded.get("fileName") or file_name),
-            "size": int(uploaded.get("contentLength") or archive_path.stat().st_size),
-            "uploaded_at": int(uploaded.get("uploadTimestamp") or 0),
+            "file_name": returned_name, "file_id": returned_id,
+            "bucket_id": client.bucket_id, "size": returned_size,
+            "uploaded_at": returned_timestamp,
         }
 
-    def download_backup(self, file_name: str, target_path: Path) -> None:
+    def download_backup(
+        self, file_name: str, file_id: str, bucket_id: str, target_path: Path
+    ) -> None:
         try:
             client, config = self._require_enabled_config()
             prefix = self._validate_prefix(config.get("prefix"))
@@ -552,7 +600,7 @@ class BackblazeB2Storage:
                     "A kiválasztott B2-mentés nem tartozik ehhez a családfa-tárhelyhez.",
                     code="B2_BACKUP_NOT_ALLOWED",
                 )
-            client.download_file(file_name, target_path)
+            client.download_file_by_id(file_id, bucket_id, target_path)
         except Exception:
             self._connection_tested = False
             raise
