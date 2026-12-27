@@ -437,7 +437,7 @@ class FamilyTreeRequestHandler(BaseHTTPRequestHandler):
 
         if path == "/api/storage/b2/backups":
             self._require_local_origin()
-            self._send_json(201, {"backup": self.service.create_b2_backup()})
+            self._send_json(201, {"backup": self.service.create_b2_backup(self._read_json())})
             return
 
         if path == "/api/storage/b2/restore":

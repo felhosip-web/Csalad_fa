@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from functools import wraps
+import hashlib
+import json
 from pathlib import Path
 import sqlite3
 import shutil
@@ -866,23 +868,55 @@ class FamilyTreeService:
         }
 
     @_workspace_synchronized
+    def _workspace_revision(self) -> str:
+        snapshot = self.get_tree_snapshot()
+        stable_data = {
+            key: snapshot[key]
+            for key in ("meta", "persons", "unions", "parent_child", "sources")
+        }
+        encoded = json.dumps(
+            stable_data, ensure_ascii=False, sort_keys=True, separators=(",", ":")
+        ).encode("utf-8")
+        return hashlib.sha256(encoded).hexdigest()
+
+    def _b2_settings_with_revision(self, settings: dict[str, Any]) -> dict[str, Any]:
+        return {**settings, "workspace_revision": self._workspace_revision()}
+
+    @_workspace_synchronized
     def get_b2_settings(self) -> dict[str, Any]:
-        return self.b2_storage.get_settings()
+        return self._b2_settings_with_revision(self.b2_storage.get_settings())
 
     @_workspace_synchronized
     def save_b2_settings(self, payload: dict[str, Any]) -> dict[str, Any]:
-        return self.b2_storage.save_settings(payload)
+        return self._b2_settings_with_revision(self.b2_storage.save_settings(payload))
 
     @_workspace_synchronized
     def test_b2_connection(self) -> dict[str, Any]:
-        return self.b2_storage.test_connection()
+        return self._b2_settings_with_revision(self.b2_storage.test_connection())
 
     @_workspace_synchronized
     def list_b2_backups(self) -> list[dict[str, Any]]:
         return self.b2_storage.list_backups()
 
     @_workspace_synchronized
-    def create_b2_backup(self) -> dict[str, Any]:
+    def create_b2_backup(self, expected: dict[str, Any]) -> dict[str, Any]:
+        if not isinstance(expected, dict):
+            raise ValidationError(
+                "A B2-mentéshez hiányzik a munkamenet-ellenőrzés.",
+                code="B2_BACKUP_CONTEXT_REQUIRED",
+            )
+        current = self.b2_storage.get_settings()
+        for field in ("bucket_name", "prefix", "key_id"):
+            if str(expected.get(field) or "") != str(current.get(field) or ""):
+                raise ConflictError(
+                    "A B2-kapcsolat beállításai egy másik böngészőfülön megváltoztak. Frissítsd a mentési panelt, majd próbáld újra.",
+                    code="B2_BACKUP_CONTEXT_CHANGED",
+                )
+        if expected.get("workspace_revision") != self._workspace_revision():
+            raise ConflictError(
+                "A családfa egy másik munkamenetben megváltozott. Frissítsd az oldalt a mentés előtt.",
+                code="B2_WORKSPACE_CHANGED",
+            )
         with tempfile.TemporaryDirectory(prefix="ftree_b2_upload_") as tmp_dir:
             archive_path = Path(tmp_dir) / "backup.ftree"
             self.export_package(archive_path)

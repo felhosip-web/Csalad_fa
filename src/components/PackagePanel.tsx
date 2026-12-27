@@ -348,7 +348,8 @@ export function PackagePanel({ meta, onRefresh, onError }: PackagePanelProps) {
   async function handleCreateB2Backup() {
     setBusy(true);
     try {
-      const { backup } = await familyApi.createB2Backup();
+      if (!b2Settings) throw new Error('A B2-beállítások nem érhetők el. Töltsd újra a panelt.');
+      const { backup } = await familyApi.createB2Backup(b2Settings);
       await onRefresh(undefined, `A családfa mentése elkészült a Backblaze B2-ben: ${backup.file_name}.`);
       try {
         const result = await familyApi.listB2Backups();

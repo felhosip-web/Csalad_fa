@@ -149,9 +149,9 @@ def test_b2_connection(request: Request) -> dict[str, Any]:
 
 
 @app.post("/api/storage/b2/backups", status_code=201)
-def create_b2_backup(request: Request) -> dict[str, Any]:
+def create_b2_backup(request: Request, payload: dict[str, Any] = Body(...)) -> dict[str, Any]:
     _require_local_b2_origin(request)
-    return {"backup": service.create_b2_backup()}
+    return {"backup": service.create_b2_backup(payload)}
 
 
 @app.post("/api/storage/b2/restore")

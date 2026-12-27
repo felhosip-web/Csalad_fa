@@ -25,6 +25,8 @@ export interface B2Settings {
   application_key_set: boolean;
   configured: boolean;
   connected: boolean;
+  workspace_revision: string;
+  credential_cleanup_pending?: boolean;
 }
 
 export interface B2Backup {
@@ -132,8 +134,17 @@ export const familyApi = {
     return request<{ backups: B2Backup[] }>('/api/storage/b2/backups');
   },
 
-  createB2Backup(): Promise<{ backup: B2Backup }> {
-    return request<{ backup: B2Backup }>('/api/storage/b2/backups', { method: 'POST' });
+  createB2Backup(settings: B2Settings): Promise<{ backup: B2Backup }> {
+    return request<{ backup: B2Backup }>('/api/storage/b2/backups', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        bucket_name: settings.bucket_name,
+        prefix: settings.prefix,
+        key_id: settings.key_id,
+        workspace_revision: settings.workspace_revision,
+      }),
+    });
   },
 
   restoreB2Backup(

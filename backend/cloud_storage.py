@@ -436,6 +436,7 @@ class BackblazeB2Storage:
             if old_ref and old_ref != current_ref:
                 self._delete_secret(str(old_ref))
             self.pending_secret_path.unlink(missing_ok=True)
+            _fsync_directory(self.workspace_dir)
         except Exception:
             # Keep the journal for a later retry; never discard the only cleanup reference.
             return
@@ -519,6 +520,7 @@ class BackblazeB2Storage:
             "application_key_set": has_application_key,
             "configured": bool(config.get("bucket_name") and key_id and has_application_key),
             "connected": self._connection_tested,
+            "credential_cleanup_pending": self.pending_secret_path.exists(),
         }
 
     def _client(self, config: dict[str, Any] | None = None) -> BackblazeB2Client:
