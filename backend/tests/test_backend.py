@@ -2614,11 +2614,13 @@ class BackblazeB2Tests(unittest.TestCase):
             bucket_name="family-backup",
         )
         client._authorize = mock.Mock()
+        client.bucket_id = "bucket-id"
         client._post_json = mock.Mock(
             side_effect=[
                 {
                     "files": [
                         {
+                            "fileId": "older-file-id",
                             "fileName": "family/tree/older.ftree",
                             "contentLength": 120,
                             "uploadTimestamp": 100,
@@ -2636,6 +2638,7 @@ class BackblazeB2Tests(unittest.TestCase):
                 {
                     "files": [
                         {
+                            "fileId": "newer-file-id",
                             "fileName": "family/tree/newer.ftree",
                             "contentLength": 240,
                             "uploadTimestamp": 200,
