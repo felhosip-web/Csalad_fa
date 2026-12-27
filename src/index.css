@@ -13,3 +13,168 @@
 .tabular-nums {
   font-variant-numeric: tabular-nums;
 }
+
+.family-tree-print-document {
+  display: none;
+  color: #0f172a;
+  font-family: "Plus Jakarta Sans", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+}
+
+.family-tree-print-heading {
+  margin-bottom: 8px;
+  text-align: center;
+}
+
+.family-tree-print-heading h1 {
+  margin: 0;
+  font-size: 18px;
+  font-weight: 700;
+}
+
+.family-tree-print-heading p {
+  margin: 2px 0 0;
+  color: #475569;
+  font-size: 10px;
+}
+
+.family-tree-print-chart {
+  position: relative;
+  margin: 0 auto;
+  overflow: hidden;
+}
+
+.family-tree-print-layer {
+  position: relative;
+  transform-origin: top left;
+  print-color-adjust: exact;
+  -webkit-print-color-adjust: exact;
+}
+
+.family-tree-print-lines {
+  position: absolute;
+  inset: 0;
+  overflow: visible;
+}
+
+.family-tree-print-union-label {
+  position: absolute;
+  z-index: 1;
+  transform: translateX(-50%);
+  border: 1px solid #cbd5e1;
+  border-radius: 3px;
+  background: #fff;
+  padding: 2px 5px;
+  color: #334155;
+  font-size: 9px;
+  white-space: nowrap;
+}
+
+.family-tree-print-person {
+  position: absolute;
+  z-index: 2;
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  overflow: hidden;
+  border: 1px solid #cbd5e1;
+  border-radius: 10px;
+  background: #fff;
+  padding: 8px 10px;
+  box-shadow: 0 1px 3px rgb(15 23 42 / 10%);
+  break-inside: avoid;
+}
+
+.family-tree-print-female {
+  border-color: #fecdd3;
+  background: #fff7f8;
+}
+
+.family-tree-print-male {
+  border-color: #bae6fd;
+  background: #f5fbff;
+}
+
+.family-tree-print-avatar {
+  width: 42px;
+  height: 42px;
+  flex: 0 0 42px;
+  border: 1px solid #cbd5e1;
+  border-radius: 50%;
+  object-fit: cover;
+}
+
+.family-tree-print-initials {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: #f1f5f9;
+  color: #334155;
+  font-size: 12px;
+  font-weight: 700;
+}
+
+.family-tree-print-person-text {
+  display: flex;
+  min-width: 0;
+  flex-direction: column;
+  gap: 2px;
+  font-size: 9px;
+  line-height: 1.25;
+}
+
+.family-tree-print-person-text strong,
+.family-tree-print-birth-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.family-tree-print-person-text strong {
+  font-size: 11px;
+}
+
+.family-tree-print-birth-name,
+.family-tree-print-gender-label {
+  color: #475569;
+}
+
+.family-tree-print-dates {
+  overflow: hidden;
+  font-size: 8px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+@media print {
+  html,
+  body,
+  #root {
+    width: auto !important;
+    min-height: 0 !important;
+    overflow: visible !important;
+    background: #fff !important;
+  }
+
+  body * {
+    visibility: hidden !important;
+  }
+
+  .family-tree-print-document,
+  .family-tree-print-document * {
+    visibility: visible !important;
+  }
+
+  .family-tree-print-document {
+    position: fixed !important;
+    inset: 0 !important;
+    z-index: 99999 !important;
+    display: block !important;
+    overflow: hidden !important;
+    background: #fff !important;
+  }
+
+  .family-tree-print-chart {
+    break-inside: avoid;
+    page-break-inside: avoid;
+  }
+}

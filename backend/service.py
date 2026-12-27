@@ -10,6 +10,7 @@ import shutil
 import tempfile
 from typing import Any
 
+from .cloud_storage import BackblazeB2Storage
 from .db import connect_sqlite
 from .gedcom import export_gedcom_text, parse_gedcom_bytes
 from .media import (
@@ -874,6 +875,7 @@ class FamilyTreeService:
                 relations=repo.list_parent_child(),
                 sources=repo.list_sources(),
                 person_sources=repo.list_person_sources(),
+                gedcom_metadata=repo.list_gedcom_metadata(),
             )
         finally:
             conn.close()
@@ -942,6 +944,11 @@ class FamilyTreeService:
                         source_id=ps["source_id"],
                         citation_note=ps["citation_note"],
                     )
+                for entity_type, entities in parsed.metadata.items():
+                    for entity_id, payload in entities.items():
+                        if entity_type == "dataset" and entity_id == "root" and not payload.get("extra_records"):
+                            continue
+                        tmp_repo.set_gedcom_metadata(entity_type, entity_id, payload)
             finally:
                 tmp_conn.close()
 

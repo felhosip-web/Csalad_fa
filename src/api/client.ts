@@ -17,6 +17,22 @@ import type {
 } from '../types/family';
 import { translateBackendError } from '../utils/hungarian';
 
+export interface B2Settings {
+  enabled: boolean;
+  bucket_name: string;
+  prefix: string;
+  key_id: string;
+  application_key_set: boolean;
+  configured: boolean;
+  connected: boolean;
+}
+
+export interface B2Backup {
+  file_name: string;
+  size: number;
+  uploaded_at: number;
+}
+
 export class ApiError extends Error {
   status: number;
   code: string;
@@ -86,6 +102,50 @@ export const familyApi = {
 
   version(): Promise<VersionResponse> {
     return request<VersionResponse>('/api/version');
+  },
+
+  getB2Settings(): Promise<B2Settings> {
+    return request<B2Settings>('/api/storage/b2');
+  },
+
+  saveB2Settings(payload: {
+    enabled: boolean;
+    bucket_name: string;
+    prefix: string;
+    key_id: string;
+    application_key: string;
+  }): Promise<B2Settings> {
+    return request<B2Settings>('/api/storage/b2', {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+  },
+
+  testB2Connection(): Promise<B2Settings> {
+    return request<B2Settings>('/api/storage/b2/test', { method: 'POST' });
+  },
+
+  listB2Backups(): Promise<{ backups: B2Backup[] }> {
+    return request<{ backups: B2Backup[] }>('/api/storage/b2/backups');
+  },
+
+  createB2Backup(): Promise<{ backup: B2Backup }> {
+    return request<{ backup: B2Backup }>('/api/storage/b2/backups', { method: 'POST' });
+  },
+
+  restoreB2Backup(
+    fileName: string,
+  ): Promise<{ meta: TreeMeta; tree: TreeSnapshot; warning?: string | null }> {
+    return request<{ meta: TreeMeta; tree: TreeSnapshot; warning?: string | null }>('/api/storage/b2/restore', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ file_name: fileName }),
+    });
+  },
+
+  disconnectB2(): Promise<{ disconnected: boolean }> {
+    return request<{ disconnected: boolean }>('/api/storage/b2', { method: 'DELETE' });
   },
 
   getTree(search = ''): Promise<TreeSnapshot> {

@@ -4,6 +4,7 @@ import { familyApi } from './api/client';
 import { ConfirmDialog } from './components/ConfirmDialog';
 import { ErrorModal } from './components/ErrorModal';
 import { FamilyTreeCanvas } from './components/FamilyTreeCanvas';
+import { FamilyTreePrintDialog } from './components/FamilyTreePrintDialog';
 import { Footer, type BackendVersionState } from './components/Footer';
 import { PackagePanel } from './components/PackagePanel';
 import { PersonEditorDrawer } from './components/PersonEditorDrawer';
@@ -71,6 +72,7 @@ export default function App() {
   const [modalError, setModalError] = useState<AppErrorInfo | null>(null);
   const [toast, setToast] = useState<string | null>(null);
   const [quickAdd, setQuickAdd] = useState<QuickAddMode | null>(null);
+  const [printDialogOpen, setPrintDialogOpen] = useState(false);
   const [focusTrigger, setFocusTrigger] = useState<{ personId: string; seq: number } | null>(null);
   const [backendVersionState, setBackendVersionState] = useState<BackendVersionState>({
     status: 'loading',
@@ -497,6 +499,7 @@ export default function App() {
                 unions={snapshot.unions}
                 relations={snapshot.parent_child}
                 selectedId={selectedId}
+                onPrint={() => setPrintDialogOpen(true)}
                 focusTrigger={focusTrigger}
                 undoState={snapshot.undo}
                 undoBusy={undoBusy}
@@ -512,6 +515,7 @@ export default function App() {
               <aside className="fixed inset-y-0 right-0 z-30 w-full max-w-md border-l border-slate-200 bg-white shadow-2xl lg:static lg:z-auto lg:h-[calc(100vh-124px)] lg:w-[410px] lg:shrink-0 lg:overflow-hidden lg:rounded-xl lg:border lg:shadow-sm">
                 <PersonEditorDrawer
                   bundle={bundle}
+                  existingPersons={snapshot.persons}
                   availableSources={snapshot.sources ?? []}
                   showCloseButton
                   onClose={() => {
@@ -660,6 +664,7 @@ export default function App() {
               {bundle ? (
                 <PersonEditorDrawer
                   bundle={bundle}
+                  existingPersons={snapshot.persons}
                   availableSources={snapshot.sources ?? []}
                   onFocusOnTree={(id) => requestSelectPerson(id, false, true)}
                   onSelectPerson={(id) => void performSelectPerson(id, false, false)}

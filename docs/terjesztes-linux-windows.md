@@ -57,7 +57,7 @@ A GitHub **Releases** oldalán (vagy a GitHub Actions **Artifacts** szakaszában
 
 ## 4. Hol tárolódnak az adataid és hogyan ments biztonsági másolatot?
 
-A program az adataidat **nem küldi fel sehova**, minden kizárólag a saját gépeden marad:
+A családfa alapértelmezésben helyben marad, és **nem szinkronizál automatikusan**. Csak akkor kerül adat a Backblaze B2-be, ha külön bekapcsolod, beállítod és kézzel elindítod a felhőmentést. A B2-mentés a teljes családfát és a portrékat tartalmazó `.ftree` csomag.
 
 - **Windows:** `%LOCALAPPDATA%\Csaladfa\workspace` (általában `C:\Users\<Felhasználónév>\AppData\Local\Csaladfa\workspace`)
 - **Linux:** `~/.local/share/csaladfa/workspace`
@@ -65,6 +65,15 @@ A program az adataidat **nem küldi fel sehova**, minden kizárólag a saját g�
 ### Biztonsági mentés és költöztetés (`.ftree` fájl)
 - A felületen válaszd a **Mentés és megnyitás** fület, majd kattints a **Családfa mentése (.ftree)** gombra.
 - Így az egész családfa minden fényképpel együtt egyetlen, **SHA-256 ellenőrzőösszeggel védett** `.ftree` fájlba kerül, amit pendrive-on vagy e-mailben is könnyedén átadhatsz a családtagoknak.
+
+### Opcionális Backblaze B2 felhőmentés
+- A **Mentés és megnyitás** fül **Backblaze B2 felhőmentés** szakaszában add meg a privát B2 bucket nevét, az alkalmazáskulcs azonosítóját és kulcsát.
+- A legkisebb szükséges hozzáférés érdekében olyan alkalmazáskulcsot hozz létre, amely egyetlen bucketre korlátozott, és csak a `listFiles`, `readFiles` és `writeFiles` jogosultságokat kapta meg.
+- Az alkalmazáskulcsot a program a Windows hitelesítőadat-kezelőjében vagy a Linux rendszer hitelesítőadat-tárában tárolja, nem a családfa mappájában. Linuxon a rendszer hitelesítőadat-tárának (Secret Service) futnia kell.
+- A kapcsolat ellenőrzése után a **Mentés a B2-be** gomb új `.ftree` mentést tölt fel; a listából a **Megnyitás** gombbal lehet visszaállítani egy korábbi mentést. A megnyitás lecseréli az aktuális családfát.
+- Egy mentés legfeljebb 250 MB lehet. Az alkalmazás HTTPS-en továbbítja a fájlt, de nem végez külön kliensoldali titkosítást; a bucket legyen privát.
+- A B2-kapcsolat eltávolítása a helyben tárolt alkalmazáskulcsot törli, de a már feltöltött B2-mentéseket nem. A távoli adatokat a Backblaze felületén lehet kezelni.
+- A B2-tárhely külső szolgáltató: a családfa adatainak és képeinek másolata oda kerül. Csak saját, privát bucketet használj, és ellenőrizd a Backblaze-fiókod biztonsági beállításait.
 
 ---
 

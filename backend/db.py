@@ -12,7 +12,7 @@ import weakref
 
 from .validators import utc_now_iso
 
-CURRENT_SCHEMA_VERSION = 2
+CURRENT_SCHEMA_VERSION = 3
 
 
 def _resolve_schema_sql_path() -> Path:
@@ -96,11 +96,44 @@ def _apply_sources_schema(conn: sqlite3.Connection) -> None:
     )
 
 
+def _apply_gedcom_metadata_schema(conn: sqlite3.Connection) -> None:
+    conn.executescript(
+        """
+        CREATE TABLE IF NOT EXISTS gedcom_metadata (
+            entity_type TEXT NOT NULL
+                CHECK (entity_type IN ('dataset', 'person', 'union', 'source')),
+            entity_id TEXT NOT NULL,
+            payload_json TEXT NOT NULL,
+            PRIMARY KEY (entity_type, entity_id)
+        );
+
+        CREATE TRIGGER IF NOT EXISTS delete_person_gedcom_metadata
+        AFTER DELETE ON persons
+        BEGIN
+            DELETE FROM gedcom_metadata WHERE entity_type = 'person' AND entity_id = OLD.id;
+        END;
+
+        CREATE TRIGGER IF NOT EXISTS delete_union_gedcom_metadata
+        AFTER DELETE ON unions
+        BEGIN
+            DELETE FROM gedcom_metadata WHERE entity_type = 'union' AND entity_id = OLD.id;
+        END;
+
+        CREATE TRIGGER IF NOT EXISTS delete_source_gedcom_metadata
+        AFTER DELETE ON sources
+        BEGIN
+            DELETE FROM gedcom_metadata WHERE entity_type = 'source' AND entity_id = OLD.id;
+        END;
+        """
+    )
+
+
 # Ordered list of schema migrations. Future versions append here so older .ftree
 # files migrate seamlessly without breaking existing fields.
 MIGRATIONS: list[Migration] = [
     Migration(version=1, name="initial_family_tree_schema", apply=_apply_initial_schema),
     Migration(version=2, name="sources_and_citations", apply=_apply_sources_schema),
+    Migration(version=3, name="gedcom_metadata", apply=_apply_gedcom_metadata_schema),
 ]
 
 

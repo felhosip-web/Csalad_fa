@@ -18,7 +18,7 @@ from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
-from urllib.parse import parse_qs, unquote, urlparse
+from urllib.parse import parse_qs, unquote, urlparse, urlsplit
 
 from .db import CURRENT_SCHEMA_VERSION
 from .media import CONTENT_TYPES, PILLOW_AVAILABLE, snapshot_media_file
@@ -145,6 +145,18 @@ class FamilyTreeRequestHandler(BaseHTTPRequestHandler):
             raise ValidationError("A kérés adatainak objektum formátumúnak kell lenniük.")
         return parsed
 
+    def _require_local_origin(self) -> None:
+        origin = self.headers.get("Origin")
+        parsed_origin = urlsplit(origin or "")
+        if (
+            parsed_origin.scheme not in ("http", "https")
+            or parsed_origin.hostname not in ("127.0.0.1", "localhost", "::1")
+        ):
+            raise ValidationError(
+                "A B2-műveletet csak a helyi alkalmazásból lehet elindítani.",
+                code="B2_INVALID_ORIGIN",
+            )
+
     def _handle_exception(self, exc: Exception) -> None:
         if isinstance(exc, BackendError):
             logger.warning("Request failed (%s %s) [%s]: %s", self.command, self.path, exc.code, exc.message)
@@ -219,6 +231,14 @@ class FamilyTreeRequestHandler(BaseHTTPRequestHandler):
         if path == "/api/tree":
             search = qs.get("search", [""])[0]
             self._send_json(200, self.service.get_tree_snapshot(search=search))
+            return
+
+        if path == "/api/storage/b2":
+            self._send_json(200, self.service.get_b2_settings())
+            return
+
+        if path == "/api/storage/b2/backups":
+            self._send_json(200, {"backups": self.service.list_b2_backups()})
             return
 
         if path == "/api/persons":
@@ -404,6 +424,23 @@ class FamilyTreeRequestHandler(BaseHTTPRequestHandler):
             self._send_json(200, self.service.undo_last_action())
             return
 
+        if path == "/api/storage/b2/test":
+            self._require_local_origin()
+            self._send_json(200, self.service.test_b2_connection())
+            return
+
+        if path == "/api/storage/b2/backups":
+            self._require_local_origin()
+            self._send_json(201, {"backup": self.service.create_b2_backup()})
+            return
+
+        if path == "/api/storage/b2/restore":
+            self._require_local_origin()
+            payload = self._read_json()
+            file_name = str(payload.get("file_name") or "")
+            self._send_json(200, self.service.restore_b2_backup(file_name))
+            return
+
         if path == "/api/package/import":
             ctype = self.headers.get("Content-Type", "")
             body = self._read_body()
@@ -454,6 +491,11 @@ class FamilyTreeRequestHandler(BaseHTTPRequestHandler):
             self._send_json(200, {"meta": meta})
             return
 
+        if path == "/api/storage/b2":
+            self._require_local_origin()
+            self._send_json(200, self.service.save_b2_settings(self._read_json()))
+            return
+
         if len(parts) == 3 and parts[:2] == ["api", "persons"]:
             person_id = unquote(parts[2])
             updated = self.service.update_person(person_id, self._read_json())
@@ -478,6 +520,12 @@ class FamilyTreeRequestHandler(BaseHTTPRequestHandler):
         parsed = urlparse(self.path)
         path = parsed.path.rstrip("/") or "/"
         parts = [p for p in path.split("/") if p]
+
+        if path == "/api/storage/b2":
+            self._require_local_origin()
+            self.service.disconnect_b2()
+            self._send_json(200, {"disconnected": True})
+            return
 
         if len(parts) == 3 and parts[:2] == ["api", "persons"]:
             person_id = unquote(parts[2])

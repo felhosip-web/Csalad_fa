@@ -1,15 +1,22 @@
 import { useEffect, useState, type ChangeEvent, type FormEvent } from 'react';
 import {
   AlertTriangle,
+  CheckCircle2,
+  Cloud,
+  CloudDownload,
+  CloudUpload,
   Download,
   FileDown,
   FilePlus2,
   FileUp,
+  KeyRound,
+  Link2,
+  LoaderCircle,
   ShieldCheck,
   Sparkles,
   Upload,
 } from 'lucide-react';
-import { familyApi } from '../api/client';
+import { familyApi, type B2Backup, type B2Settings } from '../api/client';
 import type { TreeMeta } from '../types/family';
 import { formatTimestampHu } from '../utils/hungarian';
 import { ConfirmDialog } from './ConfirmDialog';
@@ -30,17 +37,67 @@ interface PackagePanelProps {
 type ConfirmActionState =
   | { kind: 'seed' }
   | { kind: 'new' }
-  | { kind: 'import_gedcom'; file: File };
+  | { kind: 'import_gedcom'; file: File }
+  | { kind: 'restore_b2'; backup: B2Backup }
+  | { kind: 'disconnect_b2' };
+
+interface B2FormState {
+  enabled: boolean;
+  bucket_name: string;
+  prefix: string;
+  key_id: string;
+  application_key: string;
+}
+
+const EMPTY_B2_FORM: B2FormState = {
+  enabled: false,
+  bucket_name: '',
+  prefix: 'csaladfa',
+  key_id: '',
+  application_key: '',
+};
 
 export function PackagePanel({ meta, onRefresh, onError }: PackagePanelProps) {
   const [treeName, setTreeName] = useState(meta.tree_name);
   const [busy, setBusy] = useState(false);
   const [importWarning, setImportWarning] = useState<string | null>(null);
   const [confirmAction, setConfirmAction] = useState<ConfirmActionState | null>(null);
+  const [b2Settings, setB2Settings] = useState<B2Settings | null>(null);
+  const [b2Form, setB2Form] = useState<B2FormState>(EMPTY_B2_FORM);
+  const [b2Backups, setB2Backups] = useState<B2Backup[]>([]);
+  const [b2Loading, setB2Loading] = useState(true);
 
   useEffect(() => {
     setTreeName(meta.tree_name);
   }, [meta.tree_name]);
+
+  useEffect(() => {
+    let active = true;
+    void familyApi
+      .getB2Settings()
+      .then((settings) => {
+        if (!active) return;
+        setB2Settings(settings);
+        setB2Form({
+          enabled: settings.enabled,
+          bucket_name: settings.bucket_name,
+          prefix: settings.prefix,
+          key_id: settings.key_id,
+          application_key: '',
+        });
+      })
+      .catch((err) => {
+        if (active) {
+          onError(err, { title: 'B2 beállítások betöltési hiba' });
+        }
+      })
+      .finally(() => {
+        if (active) setB2Loading(false);
+      });
+    return () => {
+      active = false;
+    };
+  }, [onError]);
 
   const safeFilename =
     (meta.tree_name || 'csaladfa')
@@ -197,13 +254,158 @@ export function PackagePanel({ meta, onRefresh, onError }: PackagePanelProps) {
     }
   }
 
+  async function handleSaveB2Settings(e: FormEvent) {
+    e.preventDefault();
+    setBusy(true);
+    try {
+      const saved = await familyApi.saveB2Settings(b2Form);
+      setB2Settings(saved);
+      setB2Form((current) => ({ ...current, application_key: '' }));
+      setB2Backups([]);
+      if (saved.enabled) {
+        try {
+          const tested = await familyApi.testB2Connection();
+          setB2Settings(tested);
+          const result = await familyApi.listB2Backups();
+          setB2Backups(result.backups);
+        } catch (err) {
+          onError(err, {
+            title: 'B2-kapcsolat tesztelési hiba',
+            fallbackMessage: 'A beállítások elmentődtek, de a kapcsolat ellenőrzése sikertelen.',
+          });
+        }
+      }
+    } catch (err) {
+      onError(err, {
+        title: 'B2 beállítási hiba',
+        fallbackMessage: 'Nem sikerült elmenteni a Backblaze B2 beállításait.',
+      });
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleTestB2Connection() {
+    setBusy(true);
+    try {
+      const tested = await familyApi.testB2Connection();
+      setB2Settings(tested);
+      const result = await familyApi.listB2Backups();
+      setB2Backups(result.backups);
+    } catch (err) {
+      onError(err, {
+        title: 'B2-kapcsolati hiba',
+        fallbackMessage: 'Nem sikerült csatlakozni a Backblaze B2-tárhelyhez.',
+      });
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleRefreshB2Backups() {
+    setBusy(true);
+    try {
+      const result = await familyApi.listB2Backups();
+      setB2Backups(result.backups);
+    } catch (err) {
+      onError(err, {
+        title: 'B2-mentések betöltési hiba',
+        fallbackMessage: 'Nem sikerült lekérni a Backblaze B2-ben tárolt mentéseket.',
+      });
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleCreateB2Backup() {
+    setBusy(true);
+    try {
+      const { backup } = await familyApi.createB2Backup();
+      const result = await familyApi.listB2Backups();
+      setB2Backups(result.backups);
+      await onRefresh(undefined, `A családfa mentése elkészült a Backblaze B2-ben: ${backup.file_name}.`);
+    } catch (err) {
+      onError(err, {
+        title: 'B2-mentési hiba',
+        fallbackMessage: 'Nem sikerült feltölteni a családfa mentését a Backblaze B2-be.',
+      });
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function executeB2Restore(backup: B2Backup) {
+    setBusy(true);
+    try {
+      const result = await familyApi.restoreB2Backup(backup.file_name);
+      setTreeName(result.meta.tree_name);
+      if (result.warning) setImportWarning(result.warning);
+      setConfirmAction(null);
+      await onRefresh(undefined, `Családfa betöltve a B2-mentésből: ${result.meta.tree_name}.`);
+    } catch (err) {
+      setConfirmAction(null);
+      onError(err, {
+        title: 'B2-mentés megnyitási hiba',
+        fallbackMessage: 'Nem sikerült megnyitni a kiválasztott B2-mentést.',
+      });
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function executeB2Disconnect() {
+    setBusy(true);
+    try {
+      await familyApi.disconnectB2();
+      setB2Settings({
+        enabled: false,
+        bucket_name: '',
+        prefix: 'csaladfa',
+        key_id: '',
+        application_key_set: false,
+        configured: false,
+        connected: false,
+      });
+      setB2Form(EMPTY_B2_FORM);
+      setB2Backups([]);
+      setConfirmAction(null);
+    } catch (err) {
+      setConfirmAction(null);
+      onError(err, {
+        title: 'B2-kapcsolat bontási hiba',
+        fallbackMessage: 'Nem sikerült eltávolítani a mentett B2-kapcsolatot.',
+      });
+    } finally {
+      setBusy(false);
+    }
+  }
+
   async function executeResetConfirm() {
     if (!confirmAction) return;
     if (confirmAction.kind === 'import_gedcom') {
       await executeGedcomImport(confirmAction.file);
       return;
     }
+    if (confirmAction.kind === 'restore_b2') {
+      await executeB2Restore(confirmAction.backup);
+      return;
+    }
+    if (confirmAction.kind === 'disconnect_b2') {
+      await executeB2Disconnect();
+      return;
+    }
     await runDirectReset(confirmAction.kind);
+  }
+
+  function formatB2UploadTime(timestamp: number): string {
+    if (!Number.isFinite(timestamp) || timestamp <= 0) return 'Ismeretlen dátum';
+    return formatTimestampHu(new Date(timestamp).toISOString());
+  }
+
+  function formatB2Size(size: number): string {
+    if (size >= 1024 * 1024) return `${(size / (1024 * 1024)).toFixed(1)} MB`;
+    if (size >= 1024) return `${(size / 1024).toFixed(0)} kB`;
+    return `${size} B`;
   }
 
   return (
@@ -277,12 +479,231 @@ export function PackagePanel({ meta, onRefresh, onError }: PackagePanelProps) {
         </div>
       </div>
 
+      <section className="space-y-5 rounded-xl border border-slate-200 bg-white p-5">
+        <div className="flex flex-wrap items-start justify-between gap-3">
+          <div className="flex items-start gap-3">
+            <Cloud className="mt-0.5 h-5 w-5 text-emerald-700" />
+            <div>
+              <h2 className="text-sm font-semibold text-slate-900">Backblaze B2 felhőmentés</h2>
+              <p className="mt-1 max-w-2xl text-xs leading-relaxed text-slate-600">
+                Kézi mentést készíthetsz a B2-tárhelyre, és onnan vissza is töltheted a családfát.
+                A mentés csak a gomb megnyomásakor kerül fel; automatikus szinkronizálás nincs.
+                Egy mentés legfeljebb 250 MB lehet.
+              </p>
+            </div>
+          </div>
+          <span
+            className={`inline-flex items-center gap-1.5 rounded-full px-2.5 py-1 text-xs font-medium ${
+              b2Settings?.connected
+                ? 'bg-emerald-50 text-emerald-800'
+                : b2Settings?.enabled
+                  ? 'bg-amber-50 text-amber-800'
+                  : 'bg-slate-100 text-slate-600'
+            }`}
+          >
+            {b2Settings?.connected ? (
+              <CheckCircle2 className="h-3.5 w-3.5" />
+            ) : (
+              <Link2 className="h-3.5 w-3.5" />
+            )}
+            {b2Settings?.connected
+              ? 'Kapcsolat ellenőrizve'
+              : b2Settings?.enabled
+                ? 'Nincs csatlakoztatva'
+                : 'Kikapcsolva'}
+          </span>
+        </div>
+
+        <form onSubmit={handleSaveB2Settings} className="space-y-4">
+          <label className="flex items-center gap-2 text-sm font-medium text-slate-800">
+            <input
+              type="checkbox"
+              checked={b2Form.enabled}
+              onChange={(event) =>
+                setB2Form((current) => ({ ...current, enabled: event.target.checked }))
+              }
+              disabled={busy || b2Loading}
+              className="h-4 w-4 accent-emerald-700"
+            />
+            Backblaze B2 használata
+          </label>
+
+          <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
+            <label className="text-xs font-medium text-slate-700">
+              Bucket neve
+              <input
+                type="text"
+                required={b2Form.enabled}
+                value={b2Form.bucket_name}
+                onChange={(event) =>
+                  setB2Form((current) => ({ ...current, bucket_name: event.target.value }))
+                }
+                disabled={busy || b2Loading}
+                autoComplete="off"
+                placeholder="pl. csaladfa-mentes"
+                className="mt-1.5 w-full rounded-lg border border-slate-300 px-3 py-2 text-sm text-slate-900 disabled:bg-slate-50"
+              />
+            </label>
+            <label className="text-xs font-medium text-slate-700">
+              Mentési útvonal az objektumtárhelyen
+              <input
+                type="text"
+                value={b2Form.prefix}
+                onChange={(event) =>
+                  setB2Form((current) => ({ ...current, prefix: event.target.value }))
+                }
+                disabled={busy || b2Loading}
+                autoComplete="off"
+                placeholder="csaladfa"
+                className="mt-1.5 w-full rounded-lg border border-slate-300 px-3 py-2 text-sm text-slate-900 disabled:bg-slate-50"
+              />
+            </label>
+            <label className="text-xs font-medium text-slate-700">
+              Alkalmazáskulcs-azonosító
+              <input
+                type="text"
+                required={b2Form.enabled}
+                value={b2Form.key_id}
+                onChange={(event) =>
+                  setB2Form((current) => ({ ...current, key_id: event.target.value }))
+                }
+                disabled={busy || b2Loading}
+                autoComplete="off"
+                className="mt-1.5 w-full rounded-lg border border-slate-300 px-3 py-2 text-sm text-slate-900 disabled:bg-slate-50"
+              />
+            </label>
+            <label className="text-xs font-medium text-slate-700">
+              Alkalmazáskulcs
+              <input
+                type="password"
+                required={
+                  b2Form.enabled &&
+                  (!b2Settings?.application_key_set || b2Form.key_id !== b2Settings.key_id)
+                }
+                value={b2Form.application_key}
+                onChange={(event) =>
+                  setB2Form((current) => ({ ...current, application_key: event.target.value }))
+                }
+                disabled={busy || b2Loading}
+                autoComplete="new-password"
+                placeholder={
+                  b2Settings?.application_key_set
+                    ? 'A kulcs biztonságosan el van mentve'
+                    : 'B2 alkalmazáskulcs'
+                }
+                className="mt-1.5 w-full rounded-lg border border-slate-300 px-3 py-2 text-sm text-slate-900 disabled:bg-slate-50"
+              />
+            </label>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="submit"
+              disabled={busy || b2Loading}
+              className="inline-flex items-center gap-2 rounded-lg bg-emerald-700 px-4 py-2 text-xs font-medium text-white hover:bg-emerald-800 disabled:opacity-50"
+            >
+              {busy ? <LoaderCircle className="h-4 w-4 animate-spin" /> : <KeyRound className="h-4 w-4" />}
+              {b2Form.enabled ? 'Mentés és csatlakozás tesztelése' : 'Beállítások mentése'}
+            </button>
+            {b2Settings?.enabled && b2Settings.configured && !b2Settings.connected && (
+              <button
+                type="button"
+                onClick={() => void handleTestB2Connection()}
+                disabled={busy || b2Loading}
+                className="inline-flex items-center gap-2 rounded-lg border border-slate-300 px-4 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50"
+              >
+                <Link2 className="h-4 w-4" />
+                Kapcsolat tesztelése
+              </button>
+            )}
+            {b2Settings?.configured && (
+              <button
+                type="button"
+                onClick={() => setConfirmAction({ kind: 'disconnect_b2' })}
+                disabled={busy || b2Loading}
+                className="ml-auto rounded-lg px-3 py-2 text-xs font-medium text-red-700 hover:bg-red-50 disabled:opacity-50"
+              >
+                Kapcsolat eltávolítása
+              </button>
+            )}
+          </div>
+
+          <p className="flex items-start gap-2 text-xs leading-relaxed text-slate-500">
+            <ShieldCheck className="mt-0.5 h-4 w-4 shrink-0 text-emerald-700" />
+            Az alkalmazáskulcs az operációs rendszer hitelesítőadat-tárában marad; a beállításfájl
+            nem tartalmazza. A biztonságos kapcsolathoz buckethez korlátozott kulcsot használj
+            listFiles, readFiles és writeFiles jogosultsággal. A feltöltés HTTPS-en történik, de az
+            alkalmazás nem titkosítja külön a mentési csomagot, ezért privát bucketet használj.
+          </p>
+        </form>
+
+        {b2Form.enabled && b2Settings?.configured && b2Settings.connected && (
+          <div className="space-y-3 border-t border-slate-100 pt-4">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <h3 className="text-xs font-semibold text-slate-800">
+                B2-ben tárolt mentések
+              </h3>
+              <div className="flex flex-wrap gap-2">
+                <button
+                  type="button"
+                  onClick={() => void handleRefreshB2Backups()}
+                  disabled={busy}
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 px-3 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50"
+                >
+                  <CloudDownload className="h-4 w-4" />
+                  Mentések frissítése
+                </button>
+                <button
+                  type="button"
+                  onClick={() => void handleCreateB2Backup()}
+                  disabled={busy}
+                  className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-700 px-3 py-2 text-xs font-medium text-white hover:bg-emerald-800 disabled:opacity-50"
+                >
+                  <CloudUpload className="h-4 w-4" />
+                  Mentés a B2-be
+                </button>
+              </div>
+            </div>
+            {b2Backups.length === 0 ? (
+              <p className="text-xs text-slate-500">Még nincs mentés a megadott útvonalon.</p>
+            ) : (
+              <ul className="divide-y divide-slate-100 rounded-lg border border-slate-200">
+                {b2Backups.map((backup) => (
+                  <li
+                    key={backup.file_name}
+                    className="flex flex-wrap items-center justify-between gap-3 px-3 py-2.5"
+                  >
+                    <div className="min-w-0">
+                      <p className="truncate text-xs font-medium text-slate-800">
+                        {backup.file_name}
+                      </p>
+                      <p className="mt-0.5 text-[11px] text-slate-500">
+                        {formatB2UploadTime(backup.uploaded_at)} · {formatB2Size(backup.size)}
+                      </p>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => setConfirmAction({ kind: 'restore_b2', backup })}
+                      disabled={busy}
+                      className="inline-flex shrink-0 items-center gap-1.5 rounded-lg border border-slate-300 px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50"
+                    >
+                      <CloudDownload className="h-3.5 w-3.5" />
+                      Megnyitás
+                    </button>
+                  </li>
+                ))}
+              </ul>
+            )}
+          </div>
+        )}
+      </section>
+
       {/* GEDCOM átjárhatóság */}
       <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
         <div className="space-y-3 rounded-xl border border-slate-200 bg-white p-5">
           <h2 className="text-sm font-semibold text-slate-900">Exportálás GEDCOM (.ged) formátumba</h2>
           <p className="text-xs leading-relaxed text-slate-600">
-            Szabványos UTF-8 szöveges <span className="font-mono">.ged</span> fájlt készít a személyekről, kapcsolatokról és forrásokról, amelyet más családfakutató programok is be tudnak olvasni.
+            GEDCOM 7.0 szabványú, UTF-8 kódolású <span className="font-mono">.ged</span> fájlt készít. A megőrizhető extra GEDCOM-adatok is bekerülnek az exportba.
           </p>
           <button
             type="button"
@@ -299,7 +720,7 @@ export function PackagePanel({ meta, onRefresh, onError }: PackagePanelProps) {
         <div className="space-y-3 rounded-xl border border-slate-200 bg-white p-5">
           <h2 className="text-sm font-semibold text-slate-900">Importálás GEDCOM (.ged) fájlból</h2>
           <p className="text-xs leading-relaxed text-slate-600">
-            Beolvassa más családfa-szoftverből származó <span className="font-mono">.ged</span> fájl személyeit, családjait és forrásait. A betöltés után a Visszavonás gombbal visszaállíthatod az előző állapotot.
+            GEDCOM 7.0 és 5.5.1 fájlokból olvas be személyeket, családokat és forrásokat; a régi ANSI kódolású 5.5.1 fájlokat is kezeli. A betöltés után a Visszavonás gombbal visszaállíthatod az előző állapotot.
           </p>
           <label
             title="Szabványos GEDCOM (.ged) fájl kiválasztása és betöltése"
@@ -424,14 +845,22 @@ export function PackagePanel({ meta, onRefresh, onError }: PackagePanelProps) {
               ? 'Minta családfa betöltése'
               : confirmAction.kind === 'new'
                 ? 'Új üres családfa kezdése'
-                : 'GEDCOM (.ged) fájl betöltése'
+                : confirmAction.kind === 'import_gedcom'
+                  ? 'GEDCOM (.ged) fájl betöltése'
+                  : confirmAction.kind === 'restore_b2'
+                    ? 'B2-mentés megnyitása'
+                    : 'B2-kapcsolat eltávolítása'
           }
           description={
             confirmAction.kind === 'import_gedcom'
               ? `A kiválasztott fájl (${confirmAction.file.name}) betöltésével a jelenlegi családfa tartalma lecserélődik. Ha szeretnéd megőrizni a mostani képeket és adatokat, előtte mentsd el .ftree fájlba (a Visszavonás gombbal is visszaléphetsz).`
-              : 'A jelenleg megnyitott családfa adatai lecserélődnek. Ha meg szeretnéd őrizni a mostani munkádat, előtte mentsd el .ftree fájlba.'
+              : confirmAction.kind === 'restore_b2'
+                ? `A kiválasztott mentés (${confirmAction.backup.file_name}) lecseréli a jelenleg megnyitott családfát. Ha meg szeretnéd őrizni a mostani munkádat, előtte mentsd el.`
+                : confirmAction.kind === 'disconnect_b2'
+                  ? 'A B2 alkalmazáskulcs törlődik az operációs rendszer hitelesítőadat-tárából. A Backblaze-ben tárolt mentések nem törlődnek.'
+                  : 'A jelenleg megnyitott családfa adatai lecserélődnek. Ha meg szeretnéd őrizni a mostani munkádat, előtte mentsd el .ftree fájlba.'
           }
-          confirmLabel="Igen, folytatom"
+          confirmLabel={confirmAction.kind === 'disconnect_b2' ? 'Kapcsolat eltávolítása' : 'Igen, folytatom'}
           cancelLabel="Mégse"
           onCancel={() => setConfirmAction(null)}
           onConfirm={executeResetConfirm}

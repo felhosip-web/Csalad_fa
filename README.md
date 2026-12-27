@@ -5,6 +5,7 @@ Linuxon és Windowson egyaránt futó, számítógéphez kevésbé értő felhas
 ## Fő jellemzők (1. fázis: Architektúra, adatszint és API-szerződés)
 
 - **Egyetlen hordozható `.ftree` fájl**: szabványos ZIP archívum (`family.db` + `media/` + `meta.json`), így a teljes családfa képekkel együtt egyetlen fájlként menthető, másolható és megosztható.
+- **Opcionális Backblaze B2 kézi mentés**: privát bucketbe feltölthető teljes `.ftree` mentés, a korábbi mentések listázásával és visszaállításával. Automatikus szinkronizálás nincs; az alkalmazáskulcsot az operációs rendszer hitelesítőadat-tára védi.
 - **SQLite idegen kulcsokkal és séma-verziózással**: `PRAGMA foreign_keys = ON`, `schema_migrations` tábla, biztonságos előre irányú migrációs keretrendszer.
 - **Több házasság, válás és féltestvérek**: a `unions` és `parent_child.union_id` modell pontosan megkülönbözteti a különböző házasságokból származó gyermekeket és féltestvéreket.
 - **Részleges dátumok elfogadása**: elfogadja a csak évszámot (`1954`), év-hónapot (`1954-06`), teljes dátumot (`1954-06-15`), a magyar pontos formátumot (`1954.06.15.`), valamint a közelítő jelölést (`~1920`, `kb. 1920`).
@@ -21,13 +22,14 @@ Linuxon és Windowson egyaránt futó, számítógéphez kevésbé értő felhas
 │   ├── validators.py       # Részleges dátum- és bemenet-validátorok
 │   ├── db.py               # SQLite kapcsolatkezelő és migrációs motor
 │   ├── media.py            # Pillow portréoptimalizáló és médiaútvonal-védelem
+│   ├── cloud_storage.py    # Opcionális Backblaze B2 kézi mentés
 │   ├── package.py          # .ftree (ZIP) csomagoló és biztonságos kicsomagoló
 │   ├── repository.py       # Paraméterezett SQLite CRUD réteg
 │   ├── service.py          # Üzleti logika (ciklusvédelem, gyors hozzáadás, testvérszámítás)
 │   ├── version.py          # Backend verziószám egyetlen forrása
 │   ├── server.py           # Nulla külső függőséges Python HTTP API szerver
 │   ├── fastapi_app.py      # Opcionális FastAPI + Uvicorn belépési pont
-│   ├── requirements.txt    # Python függőségek (Pillow, FastAPI, Uvicorn, pytest)
+│   ├── requirements.txt    # Python függőségek (Pillow, keyring, FastAPI, Uvicorn, pytest)
 │   └── tests/
 │       └── test_backend.py # Adatszint-, csomag- és HTTP API tesztek
 ├── src/                    # React + TypeScript frontend (Vite)
@@ -65,7 +67,7 @@ python3 -m unittest discover -s backend/tests -v
 npm install
 npm run dev
 ```
-*(Opciónálisan a Python csomagok telepítése portré-átméretezéshez és FastAPI-hoz: `pip install -r backend/requirements.txt`, majd önállóan: `uvicorn backend.fastapi_app:app --host 127.0.0.1 --port 8001` vagy `python -m backend.server --port 8001`.)*
+*(Opcionálisan a Python csomagok telepítése portré-átméretezéshez, biztonságos B2-kulcstároláshoz és FastAPI-hoz: `pip install -r backend/requirements.txt`, majd önállóan: `uvicorn backend.fastapi_app:app --host 127.0.0.1 --port 8001` vagy `python -m backend.server --port 8001`.)*
 
 ### 3. Önálló asztali csomag (végfelhasználóknak, Node.js nélkül)
 A GitHub Releases oldaláról letölthető Linux és Windows csomagok indításához olvasd el a részletes magyar útmutatót:
