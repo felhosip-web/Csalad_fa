@@ -876,6 +876,22 @@ class FamilyTreeService:
             key: snapshot[key]
             for key in ("meta", "persons", "unions", "parent_child", "sources", "person_sources")
         }
+        conn, repo = self._repo()
+        try:
+            stable_data["gedcom_metadata"] = repo.list_gedcom_metadata()
+        finally:
+            conn.close()
+        media_dir = self.workspace_dir / "media"
+        if media_dir.is_dir():
+            stable_data["media_files"] = [
+                {
+                    "path": item.relative_to(media_dir).as_posix(),
+                    "size": item.stat().st_size,
+                    "mtime_ns": item.stat().st_mtime_ns,
+                }
+                for item in sorted(media_dir.rglob("*"))
+                if item.is_file()
+            ]
         encoded = json.dumps(
             stable_data, ensure_ascii=False, sort_keys=True, separators=(",", ":")
         ).encode("utf-8")

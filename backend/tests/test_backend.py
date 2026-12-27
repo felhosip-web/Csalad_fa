@@ -2492,6 +2492,17 @@ class BackblazeB2Tests(unittest.TestCase):
             }
         )
 
+    def test_keyring_delete_failure_keeps_configuration(self) -> None:
+        with mock.patch.dict(sys.modules, {"keyring": self.keyring}):
+            self._configure()
+            self.keyring.delete_password = lambda *_args: (_ for _ in ()).throw(
+                self.keyring.errors.PasswordDeleteError("unlock cancelled")
+            )
+            with self.assertRaises(ValidationError) as error:
+                self.service.disconnect_b2()
+            self.assertEqual(error.exception.code, "B2_KEYRING_DELETE_FAILED")
+            self.assertTrue((self.workspace / "cloud-storage.json").is_file())
+
     def test_application_key_is_only_saved_to_keyring(self) -> None:
         with mock.patch.dict(sys.modules, {"keyring": self.keyring}):
             settings = self.service.save_b2_settings(
@@ -2556,6 +2567,19 @@ class BackblazeB2Tests(unittest.TestCase):
                 )
         self.assertEqual(ctx.exception.code, "B2_KEYRING_UNAVAILABLE")
         self.assertFalse((self.workspace / "cloud-storage.json").exists())
+
+    def test_b2_connection_probe_uses_configured_prefix(self) -> None:
+        client = BackblazeB2Client(
+            key_id="test-key-id", application_key="test-key", bucket_name="family-backup"
+        )
+        client._authorize = mock.Mock()
+        client.bucket_id = "bucket-id"
+        client._post_json = mock.Mock(return_value={})
+        client.test_connection("private/family")
+        client._post_json.assert_called_once_with(
+            "b2_list_file_names",
+            {"bucketId": "bucket-id", "prefix": "private/family/", "maxFileCount": 1},
+        )
 
     def test_b2_connection_requires_all_access_modes(self) -> None:
         client = BackblazeB2Client(
@@ -2691,6 +2715,12 @@ class BackblazeB2Tests(unittest.TestCase):
 
             self.assertEqual(restored["tree"]["meta"]["person_count"], 1)
             self.assertEqual(restored["tree"]["persons"][0]["id"], original["id"])
+
+            stale_context = self.service.get_b2_settings()
+            self.service.create_person({"full_name": "Másik fülön módosítva"})
+            with self.assertRaises(ConflictError) as stale_error:
+                self.service.create_b2_backup(stale_context)
+            self.assertEqual(stale_error.exception.code, "B2_WORKSPACE_CHANGED")
 
     def test_gedcom7_roundtrip_preserves_extensions_dates_and_legacy_ansi_import(self) -> None:
         gedcom7 = (

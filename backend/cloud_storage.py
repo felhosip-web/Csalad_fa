@@ -349,6 +349,7 @@ class BackblazeB2Storage:
         self.settings_path = workspace_dir / "cloud-storage.json"
         self.pending_secret_path = workspace_dir / "cloud-storage.pending.json"
         self._connection_tested = False
+        self._rotation_durability_uncertain = False
 
     def _keyring_username(self, secret_ref: str | None = None) -> str:
         digest = hashlib.sha256(str(self.workspace_dir.resolve()).encode("utf-8")).hexdigest()
@@ -417,7 +418,7 @@ class BackblazeB2Storage:
             ) from exc
 
     def _cleanup_pending_secret_rotation(self) -> None:
-        if not self.pending_secret_path.exists():
+        if self._rotation_durability_uncertain or not self.pending_secret_path.exists():
             return
         try:
             pending = json.loads(self.pending_secret_path.read_text(encoding="utf-8"))
@@ -472,7 +473,14 @@ class BackblazeB2Storage:
                 file.flush()
                 os.fsync(file.fileno())
             os.replace(temp_path, self.settings_path)
-            _fsync_directory(self.workspace_dir)
+            try:
+                _fsync_directory(self.workspace_dir)
+            except OSError:
+                # Do not retire the previous key until a restart can establish
+                # which settings generation actually survived on disk.
+                self._rotation_durability_uncertain = True
+                raise
+            self._rotation_durability_uncertain = False
         except OSError as exc:
             temp_path.unlink(missing_ok=True)
             raise BackendError(

@@ -358,7 +358,10 @@ def _emit_event(
         if original_date and normalized_date == parsed_original_date
         else _format_gedcom_date(normalized_date)
     )
-    date_extras = data.get("date_extra_structures", [])
+    date_extras = (
+        data.get("date_extra_structures", [])
+        if normalized_date == parsed_original_date else []
+    )
     if not date_value and not extras and not date_extras and not value:
         return
     line = f"1 {tag}"
