@@ -270,6 +270,27 @@ def _collect_retained_xrefs(value: Any, used: set[str]) -> None:
         elif isinstance(current, (list, tuple)):
             pending.extend(current)
 
+def _collect_retained_pointer_xrefs(value: Any, pointers: set[str]) -> None:
+    """Collect retained pointer IDs so deleted targets cannot be silently reassigned."""
+    pointer_tags = {"FAMC", "FAMS", "HUSB", "WIFE", "CHIL", "ASSO", "ALIA", "SOUR", "REPO", "SUBM"}
+    pending = [value]
+    while pending:
+        current = pending.pop()
+        if isinstance(current, dict):
+            tag = str(current.get("tag") or "").upper()
+            raw_value = current.get("value")
+            if (
+                tag in pointer_tags
+                and not current.get("escaped_value")
+                and isinstance(raw_value, str)
+                and _GEDCOM_POINTER_RE.fullmatch(raw_value.strip())
+            ):
+                pointers.add(raw_value.strip())
+            pending.extend(current.values())
+        elif isinstance(current, (list, tuple)):
+            pending.extend(current)
+
+
 def _validate_retained_metadata_references(
     metadata: dict[str, Any], targets: dict[str, set[str]]
 ) -> None:
@@ -337,7 +358,8 @@ def _emit_event(
         if original_date and normalized_date == parsed_original_date
         else _format_gedcom_date(normalized_date)
     )
-    if not date_value and not extras and not value:
+    date_extras = data.get("date_extra_structures", [])
+    if not date_value and not extras and not date_extras and not value:
         return
     line = f"1 {tag}"
     if value:
@@ -345,6 +367,8 @@ def _emit_event(
     lines.append(line)
     if date_value:
         _emit_multiline(lines, 2, "DATE", date_value)
+        for date_extra in date_extras:
+            _emit_saved_node(lines, date_extra, 3, "DATE")
     for extra in extras:
         _emit_saved_node(lines, extra, 2)
 
@@ -384,6 +408,15 @@ def export_gedcom_text(
         )
         for idx, s in enumerate(sources)
     }
+    active_original_xrefs = set(person_xref.values()) | set(source_xref.values())
+    active_original_xrefs.update(
+        str(union_metadata.get(union.id, {}).get("original_xref"))
+        for union in unions
+        if union_metadata.get(union.id, {}).get("original_xref")
+    )
+    retained_pointer_xrefs: set[str] = set()
+    _collect_retained_pointer_xrefs(metadata, retained_pointer_xrefs)
+    used_xrefs.update(retained_pointer_xrefs - active_original_xrefs)
 
     # Build family groups: existing unions + synthetic single-parent families for unlinked relations
     families: list[dict[str, Any]] = []
@@ -465,16 +498,33 @@ def export_gedcom_text(
         "SOUR": set(source_xref.values()),
         "REPO": {
             str(record.get("xref"))
-            for record in (metadata.get("extra_records") or [])
+            for record in metadata.get("dataset", {}).get("root", {}).get("extra_records", [])
             if str(record.get("tag", "")).upper() == "REPO" and record.get("xref")
         },
         "SUBM": {
             str(record.get("xref"))
-            for record in metadata.get("extra_records", [])
+            for record in metadata.get("dataset", {}).get("root", {}).get("extra_records", [])
             if str(record.get("tag", "")).upper() == "SUBM" and record.get("xref")
         },
     }
-    _validate_retained_metadata_references(metadata, retained_targets)
+    validation_metadata = dict(metadata)
+    validation_persons: dict[str, dict[str, Any]] = {}
+    person_by_id_for_validation = {person.id: person for person in persons}
+    for person_id, person_data in person_metadata.items():
+        filtered = dict(person_data)
+        person = person_by_id_for_validation.get(person_id)
+        if person is not None and person.is_living:
+            filtered["events"] = {
+                tag: event for tag, event in person_data.get("events", {}).items()
+                if tag != "DEAT"
+            }
+            filtered["extra_structures"] = [
+                node for node in person_data.get("extra_structures", [])
+                if str(node.get("tag", "")).upper() != "DEAT"
+            ]
+        validation_persons[person_id] = filtered
+    validation_metadata["person"] = validation_persons
+    _validate_retained_metadata_references(validation_metadata, retained_targets)
 
     lines: list[str] = [
         "0 HEAD",
@@ -756,6 +806,11 @@ def _parse_gedcom_tree(
         if escaped_value:
             value = value.replace("@@", "@")
 
+        if level > 128:
+            raise PackageError(
+                "A GEDCOM struktúra túl mély a biztonságos importáláshoz.",
+                code="GEDCOM_NESTING_LIMIT",
+            )
         if level > 0 and stack and level > stack[-1].level + 1:
             raise PackageError(
                 f"A GEDCOM rekord szintje hibás ({line_number}. sor).",
@@ -892,6 +947,10 @@ def _event_metadata(nodes: list[_GedNode]) -> dict[str, Any]:
         "raw_date": raw_date,
         "normalized_date": _parse_gedcom_date(raw_date),
         "value": node.value,
+        "date_extra_structures": (
+            [_node_to_data(child) for child in date_nodes[0].children]
+            if date_nodes else []
+        ),
         "extra_structures": [
             _node_to_data(child) for child in node.children if child.tag != "DATE"
         ],
@@ -1125,7 +1184,7 @@ def parse_gedcom_bytes(raw_bytes: bytes, *, override_tree_name: str | None = Non
             if tree_tag and tree_tag[0].value.strip():
                 tree_name_value = tree_tag[0].value.strip()
                 if tree_tag[0].tag == "NOTE":
-                    tree_name_value = _unescape_gedcom_text(tree_name_value)
+                    tree_name_value = (tree_name_value if version7 else _unescape_gedcom_text(tree_name_value))
                 tree_name = tree_name_value[:120]
 
         elif node.tag == "SOUR" and node.xref:
@@ -1139,7 +1198,7 @@ def parse_gedcom_bytes(raw_bytes: bytes, *, override_tree_name: str | None = Non
             ref_val = ref_node.value.strip() if ref_node else ""
             raw_type = cmap["_TYPE"][0].value if "_TYPE" in cmap else ""
             note_val = "\n".join(
-                _unescape_gedcom_text(n.value)
+                (n.value if version7 else _unescape_gedcom_text(n.value))
                 for n in cmap.get("NOTE", [])
                 if n.value.strip()
             )
@@ -1220,7 +1279,7 @@ def parse_gedcom_bytes(raw_bytes: bytes, *, override_tree_name: str | None = Non
                 death_date = _parse_gedcom_date(d_sub["DATE"][0].value)
 
         notes = "\n".join(
-            _unescape_gedcom_text(n.value)
+            (n.value if version7 else _unescape_gedcom_text(n.value))
             for n in cmap.get("NOTE", [])
             if n.value.strip()
         )[:5000]
@@ -1322,7 +1381,6 @@ def parse_gedcom_bytes(raw_bytes: bytes, *, override_tree_name: str | None = Non
                         "citation_note": citation_note,
                     }
                 )
-            if sid:
                 person_metadata[pid]["citations"][sid] = [
                     _node_to_data(child)
                     for child in s_node.children
@@ -1384,14 +1442,14 @@ def parse_gedcom_bytes(raw_bytes: bytes, *, override_tree_name: str | None = Non
             status = "partner" if p2_id else "unknown"
 
         notes = "\n".join(
-            _unescape_gedcom_text(n.value)
+            (n.value if version7 else _unescape_gedcom_text(n.value))
             for n in cmap.get("NOTE", [])
             if n.value.strip()
         )[:2000]
 
         has_union_event = "MARR" in cmap or "DIV" in cmap or bool(raw_ustat) or bool(notes)
         union_id: str | None = None
-        if p1_id and (p2_id is not None or has_union_event):
+        if p1_id:
             union_id = f"ged_uni_{len(unions) + 1}"
             unions.append(
                 {
