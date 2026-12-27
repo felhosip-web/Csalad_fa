@@ -50,6 +50,7 @@ class _GedNode:
     tag: str
     value: str
     xref: str | None = None
+    escaped_value: bool = False
     children: list[_GedNode] = field(default_factory=list)
 
 
@@ -195,6 +196,7 @@ def _node_to_data(node: _GedNode, *, exclude_children: set[str] | None = None) -
         "tag": node.tag,
         "value": node.value,
         "xref": node.xref,
+        "escaped_value": node.escaped_value,
         "children": [
             _node_to_data(child)
             for child in node.children
@@ -207,7 +209,9 @@ def _emit_saved_node(lines: list[str], node: dict[str, Any], level: int) -> None
     tag = str(node["tag"])
     value = str(node.get("value", ""))
     xref = node.get("xref")
-    if xref:
+    if node.get("escaped_value"):
+        _emit_multiline(lines, level, tag, value)
+    elif xref:
         line = f"{level} {xref} {tag}"
         if value:
             line += f" {_escape_gedcom_line_value(value)}"
@@ -419,8 +423,8 @@ def export_gedcom_text(
 
         person_events = person_data.get("events", {})
         _emit_event(lines, "BIRT", p.birth_date, person_events.get("BIRT"))
-        death_event = person_events.get("DEAT")
-        if p.death_date or death_event or not p.is_living:
+        death_event = None if p.is_living else person_events.get("DEAT")
+        if not p.is_living and (p.death_date or death_event or not p.is_living):
             _emit_event(
                 lines,
                 "DEAT",
@@ -433,17 +437,21 @@ def export_gedcom_text(
             _emit_multiline(lines, 1, "NOTE", _escape_gedcom_text(p.notes))
 
         for extra in person_data.get("extra_structures", []):
+            if p.is_living and str(extra.get("tag", "")).upper() == "DEAT":
+                continue
             _emit_saved_node(lines, extra, 1)
 
         for fam_xref, rel_type in person_famc.get(p.id, []):
             lines.append(f"1 FAMC {fam_xref}")
             pedi = {
-                "biological": "birth",
-                "adoptive": "adopted",
-                "foster": "foster",
+                "biological": "BIRTH",
+                "adoptive": "ADOPTED",
+                "foster": "FOSTER",
             }.get(rel_type)
             if pedi:
                 lines.append(f"2 PEDI {pedi}")
+            elif rel_type in {"step", "guardian"}:
+                lines.append(f"2 _PEDI {rel_type.upper()}")
             for extra in person_data.get("family_links", {}).get("FAMC", {}).get(fam_xref, []):
                 _emit_saved_node(lines, extra, 2)
 
@@ -508,6 +516,8 @@ def export_gedcom_text(
         for child_id, rel_type in fam["children"]:
             if child_id in person_xref:
                 lines.append(f"1 CHIL {person_xref[child_id]}")
+                if rel_type in {"step", "guardian"}:
+                    lines.append(f"2 _PEDI {rel_type.upper()}")
 
     for s in sources:
         xref = source_xref[s.id]
@@ -589,7 +599,8 @@ def _parse_gedcom_tree(
                 code="INVALID_GEDCOM",
                 hint="A GEDCOM 7 sorfolytatáshoz CONT tagot használ.",
             )
-        if version7 and value.startswith("@@"):
+        escaped_value = bool(version7 and value.startswith("@@"))
+        if escaped_value:
             value = value[1:]
 
         if level > 0 and stack and level > stack[-1].level + 1:
@@ -613,7 +624,9 @@ def _parse_gedcom_tree(
                 stack[-1].value = f"{stack[-1].value}{value}"
             continue
 
-        node = _GedNode(level=level, tag=tag, value=value, xref=xref)
+        node = _GedNode(
+            level=level, tag=tag, value=value, xref=xref, escaped_value=escaped_value
+        )
         if level == 0:
             if tag == "TRLR":
                 trailer_seen = True
@@ -667,9 +680,9 @@ def _parse_gedcom_tree(
             "A GEDCOM HEAD/GEDC rekordból hiányzik a VERS vagy FORM mező.",
             code="INVALID_GEDCOM",
         )
-    if gedc["VERS"][0].value.strip() not in {"5.5", "5.5.1"}:
+    if gedc["VERS"][0].value.strip() not in {"5.5", "5.5.1", "7.0"}:
         raise PackageError(
-            "A GEDCOM-verzió nem támogatott; csak az 5.5 és 5.5.1 formátum értelmezhető.",
+            "A GEDCOM-verzió nem támogatott; csak az 5.5, 5.5.1 és 7.0 formátum értelmezhető.",
             code="UNSUPPORTED_GEDCOM_VERSION",
         )
     if gedc["FORM"][0].value.strip().upper() != "LINEAGE-LINKED":
@@ -920,13 +933,20 @@ def parse_gedcom_bytes(raw_bytes: bytes, *, override_tree_name: str | None = Non
     """Parse GEDCOM 5.5.1 or GEDCOM 7 bytes into the family-tree data model."""
     text = _decode_gedcom_bytes(raw_bytes)
     roots = _parse_gedcom_tree(text)
-    _validate_record_references(roots)
     if not roots or not any(r.tag in ("HEAD", "INDI", "FAM", "SOUR") for r in roots):
         raise PackageError(
             "A kiválasztott fájl nem tartalmaz érvényes GEDCOM szerkezetet.",
             code="INVALID_GEDCOM",
             hint="Ellenőrizd, hogy szabványos GEDCOM (.ged) fájlt töltöttél-e fel.",
         )
+
+    header = _child_map(roots[0])
+    gedc_nodes = header.get("GEDC", [])
+    gedc_vers = _child_map(gedc_nodes[0]).get("VERS", []) if len(gedc_nodes) == 1 else []
+    is_gedcom7 = bool(gedc_vers and gedc_vers[0].value.strip() == "7.0")
+    if is_gedcom7:
+        roots = _parse_gedcom_tree(text, version7=True)
+    _validate_record_references(roots)
 
     tree_name = (override_tree_name or "").strip() or "Importált családfa"
     sources: list[dict[str, Any]] = []
@@ -1097,9 +1117,10 @@ def parse_gedcom_bytes(raw_bytes: bytes, *, override_tree_name: str | None = Non
         for famc_node in cmap.get("FAMC", []):
             fam_xref = famc_node.value.strip()
             f_sub = _child_map(famc_node)
-            if fam_xref and "PEDI" in f_sub:
+            if fam_xref and ("PEDI" in f_sub or "_PEDI" in f_sub):
+                pedi_node = (f_sub.get("PEDI") or f_sub.get("_PEDI") or [None])[0]
                 mapped_pedi = _normalize_gedcom_relation(
-                    f_sub["PEDI"][0].value, "FAMC/PEDI"
+                    pedi_node.value, "FAMC/PEDI"
                 )
                 indi_famc_pedi[(fam_xref, pid)] = mapped_pedi
 
