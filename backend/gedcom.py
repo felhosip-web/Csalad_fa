@@ -465,7 +465,7 @@ def export_gedcom_text(
         "SOUR": set(source_xref.values()),
         "REPO": {
             str(record.get("xref"))
-            for record in metadata.get("extra_records", [])
+            for record in (metadata.get("extra_records") or [])
             if str(record.get("tag", "")).upper() == "REPO" and record.get("xref")
         },
         "SUBM": {
@@ -506,7 +506,7 @@ def export_gedcom_text(
             _emit_multiline(lines, 1, "NAME", _format_gedcom_name(p.full_name))
             if p.birth_name.strip():
                 _emit_multiline(lines, 1, "NAME", _format_gedcom_name(p.birth_name))
-                lines.append("2 TYPE maiden")
+                lines.append("2 TYPE MAIDEN")
             for name_data in saved_names:
                 if name_data.get("normalized") not in (
                     person_data.get("original_full_name", ""),
