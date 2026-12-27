@@ -1050,24 +1050,36 @@ export function getPedigreeCollapseSet(
     }
   }
 
+  // Process the reachable biological graph topologically, independent of canvas positions.
+  const reachable = new Set<string>();
+  const discover = [selectedId];
+  while (discover.length) {
+    const childId = discover.pop()!;
+    if (reachable.has(childId)) continue;
+    reachable.add(childId);
+    for (const parentId of parentsByChild.get(childId) ?? []) discover.push(parentId);
+  }
+  const remainingChildren = new Map<string, number>();
+  for (const id of reachable) remainingChildren.set(id, 0);
+  for (const childId of reachable) for (const parentId of parentsByChild.get(childId) ?? []) {
+    if (reachable.has(parentId)) remainingChildren.set(parentId, (remainingChildren.get(parentId) ?? 0) + 1);
+  }
   result.pathCounts.set(selectedId, 1);
-  const nodesByGeneration = [...layout.nodes].sort(
-    (a, b) => b.generation - a.generation,
-  );
-  for (const node of nodesByGeneration) {
-    const pathCount = result.pathCounts.get(node.person.id);
-    if (pathCount === undefined) continue;
-
-    for (const parentId of parentsByChild.get(node.person.id) ?? []) {
-      const parent = layout.nodeById.get(parentId);
-      if (!parent || parent.generation >= node.generation) continue;
-      const currentCount = result.pathCounts.get(parentId) ?? 0;
-      result.pathCounts.set(
-        parentId,
-        Math.min(MAX_PEDIGREE_PATH_COUNT, currentCount + pathCount),
-      );
+  const ready = [...reachable].filter((id) => remainingChildren.get(id) === 0);
+  let processed = 0;
+  while (ready.length) {
+    const childId = ready.shift()!;
+    processed += 1;
+    const count = result.pathCounts.get(childId) ?? 0;
+    for (const parentId of parentsByChild.get(childId) ?? []) {
+      if (!reachable.has(parentId)) continue;
+      result.pathCounts.set(parentId, Math.min(MAX_PEDIGREE_PATH_COUNT, (result.pathCounts.get(parentId) ?? 0) + count));
+      const next = (remainingChildren.get(parentId) ?? 1) - 1;
+      remainingChildren.set(parentId, next);
+      if (next === 0) ready.push(parentId);
     }
   }
+  if (processed !== reachable.size) return result;
 
   const sharedAncestors = [...result.pathCounts]
     .filter(([personId, count]) => personId !== selectedId && count > 1)

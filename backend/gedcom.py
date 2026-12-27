@@ -224,6 +224,17 @@ def _emit_saved_node(lines: list[str], node: dict[str, Any], level: int) -> None
         _emit_saved_node(lines, child, level + 1)
 
 
+def _collect_retained_xrefs(value: Any, used: set[str]) -> None:
+    """Reserve xrefs embedded in retained records before allocating new ones."""
+    if isinstance(value, dict):
+        xref = value.get("xref")
+        if "tag" in value and isinstance(xref, str) and _GEDCOM_POINTER_RE.fullmatch(xref):
+            used.add(xref)
+        for child in value.values(): _collect_retained_xrefs(child, used)
+    elif isinstance(value, (list, tuple)):
+        for child in value: _collect_retained_xrefs(child, used)
+
+
 def _allocate_xref(
     preferred: str | None,
     prefix: str,
@@ -287,6 +298,7 @@ def export_gedcom_text(
     union_metadata = metadata.get("union", {})
     source_metadata = metadata.get("source", {})
     used_xrefs: set[str] = set()
+    _collect_retained_xrefs(metadata, used_xrefs)
     person_xref = {
         p.id: _allocate_xref(
             person_metadata.get(p.id, {}).get("original_xref"),
@@ -516,6 +528,8 @@ def export_gedcom_text(
         for child_id, rel_type in fam["children"]:
             if child_id in person_xref:
                 lines.append(f"1 CHIL {person_xref[child_id]}")
+                if rel_type in {"step", "guardian"}:
+                    lines.append(f"2 _PEDI {rel_type.upper()}")
                 if rel_type in {"step", "guardian"}:
                     lines.append(f"2 _PEDI {rel_type.upper()}")
 
@@ -925,7 +939,7 @@ def _validate_record_references(roots: list[_GedNode]) -> None:
                         code="INVALID_GEDCOM_FAMILY",
                     )
                 if tag == "FAMC":
-                    pedi_nodes = single_values(membership, "PEDI")
+                    pedi_nodes = single_values(membership, "PEDI") or single_values(membership, "_PEDI")
                     if pedi_nodes:
                         _normalize_gedcom_relation(pedi_nodes[0].value, "FAMC/PEDI")
 

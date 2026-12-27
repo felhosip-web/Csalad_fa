@@ -204,7 +204,7 @@ export default function App() {
         setModalError(null);
         const [snap, fullSnap] = await Promise.all([
           familyApi.getTree(query),
-          query.trim() && feedbackMessage ? familyApi.getTree('').catch(() => null) : Promise.resolve(null),
+          query.trim() ? familyApi.getTree('').catch(() => null) : Promise.resolve(null),
         ]);
         if (requestId !== snapshotRequestSeqRef.current) return;
 
@@ -515,7 +515,7 @@ export default function App() {
               <aside className="fixed inset-y-0 right-0 z-30 w-full max-w-md border-l border-slate-200 bg-white shadow-2xl lg:static lg:z-auto lg:h-[calc(100vh-124px)] lg:w-[410px] lg:shrink-0 lg:overflow-hidden lg:rounded-xl lg:border lg:shadow-sm">
                 <PersonEditorDrawer
                   bundle={bundle}
-                  existingPersons={snapshot.persons}
+                  existingPersons={allPersons}
                   availableSources={snapshot.sources ?? []}
                   showCloseButton
                   onClose={() => {
@@ -664,7 +664,7 @@ export default function App() {
               {bundle ? (
                 <PersonEditorDrawer
                   bundle={bundle}
-                  existingPersons={snapshot.persons}
+                  existingPersons={allPersons}
                   availableSources={snapshot.sources ?? []}
                   onFocusOnTree={(id) => requestSelectPerson(id, false, true)}
                   onSelectPerson={(id) => void performSelectPerson(id, false, false)}
@@ -706,12 +706,23 @@ export default function App() {
       {quickAdd && (
         <QuickAddModal
           mode={quickAdd}
-          existingPersons={snapshot?.persons ?? []}
+          existingPersons={allPersons}
           onClose={() => setQuickAdd(null)}
           onCreated={async (createdId, msg) => {
             await loadSnapshot(createdId, msg);
           }}
           onError={showError}
+        />
+      )}
+
+      {printDialogOpen && snapshot && (
+        <FamilyTreePrintDialog
+          open={printDialogOpen}
+          treeName={snapshot.meta.tree_name}
+          persons={allPersons}
+          unions={snapshot.unions}
+          relations={snapshot.parent_child}
+          onClose={() => setPrintDialogOpen(false)}
         />
       )}
 
