@@ -191,49 +191,61 @@ def _escape_gedcom_line_value(value: str) -> str:
 
 
 def _node_to_data(node: _GedNode, *, exclude_children: set[str] | None = None) -> dict[str, Any]:
+    """Convert a GEDCOM subtree without recursion (imports may contain deep nesting)."""
     excluded = exclude_children or set()
-    return {
-        "tag": node.tag,
-        "value": node.value,
-        "xref": node.xref,
-        "escaped_value": node.escaped_value,
-        "children": [
-            _node_to_data(child)
-            for child in node.children
-            if child.tag not in excluded
-        ],
+    root: dict[str, Any] = {
+        "tag": node.tag, "value": node.value, "xref": node.xref,
+        "escaped_value": node.escaped_value, "children": [],
     }
-
+    pending: list[tuple[_GedNode, dict[str, Any]]] = [(node, root)]
+    while pending:
+        current, target = pending.pop()
+        children: list[dict[str, Any]] = []
+        target["children"] = children
+        for child in current.children:
+            if current is node and child.tag in excluded:
+                continue
+            child_data: dict[str, Any] = {
+                "tag": child.tag, "value": child.value, "xref": child.xref,
+                "escaped_value": child.escaped_value, "children": [],
+            }
+            children.append(child_data)
+            pending.append((child, child_data))
+    return root
 
 def _emit_saved_node(lines: list[str], node: dict[str, Any], level: int) -> None:
-    tag = str(node["tag"])
-    value = str(node.get("value", ""))
-    xref = node.get("xref")
-    if node.get("escaped_value"):
-        _emit_multiline(lines, level, tag, value)
-    elif xref:
-        line = f"{level} {xref} {tag}"
-        if value:
-            line += f" {_escape_gedcom_line_value(value)}"
-        lines.append(line)
-    elif re.fullmatch(r"@[^@\s]+@", value):
-        lines.append(f"{level} {tag} {value}")
-    else:
-        _emit_multiline(lines, level, tag, value)
-    for child in node.get("children", []):
-        _emit_saved_node(lines, child, level + 1)
-
+    pending = [(node, level)]
+    while pending:
+        current, current_level = pending.pop()
+        tag = str(current["tag"])
+        value = str(current.get("value", ""))
+        xref = current.get("xref")
+        if current.get("escaped_value"):
+            _emit_multiline(lines, current_level, tag, value)
+        elif xref:
+            line = f"{current_level} {xref} {tag}"
+            if value:
+                line += f" {_escape_gedcom_line_value(value)}"
+            lines.append(line)
+        elif _GEDCOM_POINTER_RE.fullmatch(value):
+            lines.append(f"{current_level} {tag} {value}")
+        else:
+            _emit_multiline(lines, current_level, tag, value)
+        for child in reversed(current.get("children", [])):
+            pending.append((child, current_level + 1))
 
 def _collect_retained_xrefs(value: Any, used: set[str]) -> None:
-    """Reserve xrefs embedded in retained records before allocating new ones."""
-    if isinstance(value, dict):
-        xref = value.get("xref")
-        if "tag" in value and isinstance(xref, str) and _GEDCOM_POINTER_RE.fullmatch(xref):
-            used.add(xref)
-        for child in value.values(): _collect_retained_xrefs(child, used)
-    elif isinstance(value, (list, tuple)):
-        for child in value: _collect_retained_xrefs(child, used)
-
+    """Reserve retained-record xrefs iteratively before allocating new identifiers."""
+    pending = [value]
+    while pending:
+        current = pending.pop()
+        if isinstance(current, dict):
+            xref = current.get("xref")
+            if "tag" in current and isinstance(xref, str) and _GEDCOM_POINTER_RE.fullmatch(xref):
+                used.add(xref)
+            pending.extend(current.values())
+        elif isinstance(current, (list, tuple)):
+            pending.extend(current)
 
 def _allocate_xref(
     preferred: str | None,
@@ -477,6 +489,8 @@ def export_gedcom_text(
             lines.append(f"1 SOUR {source_xref[link.source_id]}")
             if link.citation_note.strip():
                 _emit_multiline(lines, 2, "PAGE", link.citation_note.strip())
+            for extra in citation_metadata.get(link.source_id, []):
+                _emit_saved_node(lines, extra, 2)
 
     for fam in families:
         lines.append(f"0 {fam['xref']} FAM")
@@ -541,6 +555,8 @@ def export_gedcom_text(
         _emit_multiline(lines, 1, "_TYPE", s.source_type)
         if s.notes.strip():
             _emit_multiline(lines, 1, "NOTE", s.notes)
+        for extra in source_data.get("extra_structures", []):
+            _emit_saved_node(lines, extra, 1)
 
     for extra_record in metadata.get("dataset", {}).get("root", {}).get("extra_records", []):
         _emit_saved_node(lines, extra_record, 0)
@@ -762,7 +778,7 @@ def _parse_gedcom_tree(
                 f"A GEDCOM {node.tag} felső szintű rekordját ez az import nem tudja biztonságosan feldolgozni.",
                 code="UNSUPPORTED_GEDCOM_RECORD",
             )
-        if node.tag in {"INDI", "FAM", "SOUR", "SUBM"} and not node.xref:
+        if node.tag in {"INDI", "FAM", "SOUR", "SUBM", "REPO"} and not node.xref:
             raise PackageError(
                 f"A GEDCOM {node.tag} rekordból hiányzik a kötelező XREF azonosító.",
                 code="INVALID_GEDCOM",
