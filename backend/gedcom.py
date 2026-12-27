@@ -809,11 +809,6 @@ def _parse_gedcom_tree(
         if escaped_value:
             value = value.replace("@@", "@")
 
-        if level > 128:
-            raise PackageError(
-                "A GEDCOM struktúra túl mély a biztonságos importáláshoz.",
-                code="GEDCOM_NESTING_LIMIT",
-            )
         if level > 0 and stack and level > stack[-1].level + 1:
             raise PackageError(
                 f"A GEDCOM rekord szintje hibás ({line_number}. sor).",
@@ -1187,7 +1182,7 @@ def parse_gedcom_bytes(raw_bytes: bytes, *, override_tree_name: str | None = Non
             if tree_tag and tree_tag[0].value.strip():
                 tree_name_value = tree_tag[0].value.strip()
                 if tree_tag[0].tag == "NOTE":
-                    tree_name_value = (tree_name_value if version7 else _unescape_gedcom_text(tree_name_value))
+                    tree_name_value = (tree_name_value if is_gedcom7 else _unescape_gedcom_text(tree_name_value))
                 tree_name = tree_name_value[:120]
 
         elif node.tag == "SOUR" and node.xref:
@@ -1201,7 +1196,7 @@ def parse_gedcom_bytes(raw_bytes: bytes, *, override_tree_name: str | None = Non
             ref_val = ref_node.value.strip() if ref_node else ""
             raw_type = cmap["_TYPE"][0].value if "_TYPE" in cmap else ""
             note_val = "\n".join(
-                (n.value if version7 else _unescape_gedcom_text(n.value))
+                (n.value if is_gedcom7 else _unescape_gedcom_text(n.value))
                 for n in cmap.get("NOTE", [])
                 if n.value.strip()
             )
@@ -1282,7 +1277,7 @@ def parse_gedcom_bytes(raw_bytes: bytes, *, override_tree_name: str | None = Non
                 death_date = _parse_gedcom_date(d_sub["DATE"][0].value)
 
         notes = "\n".join(
-            (n.value if version7 else _unescape_gedcom_text(n.value))
+            (n.value if is_gedcom7 else _unescape_gedcom_text(n.value))
             for n in cmap.get("NOTE", [])
             if n.value.strip()
         )[:5000]
@@ -1445,7 +1440,7 @@ def parse_gedcom_bytes(raw_bytes: bytes, *, override_tree_name: str | None = Non
             status = "partner" if p2_id else "unknown"
 
         notes = "\n".join(
-            (n.value if version7 else _unescape_gedcom_text(n.value))
+            (n.value if is_gedcom7 else _unescape_gedcom_text(n.value))
             for n in cmap.get("NOTE", [])
             if n.value.strip()
         )[:2000]

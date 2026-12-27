@@ -1326,6 +1326,13 @@ class SchemaAndServiceTests(unittest.TestCase):
         parsed = parse_gedcom_bytes(deeply_nested.encode("utf-8"))
         self.assertEqual(len(parsed.persons), 1)
 
+        deep_service = FamilyTreeService(Path(self.tmp.name) / "deep-json")
+        before = deep_service.get_tree_snapshot()
+        with self.assertRaises(PackageError) as depth_error:
+            deep_service.import_gedcom(deeply_nested.encode("utf-8"))
+        self.assertEqual(depth_error.exception.code, "GEDCOM_NESTING_LIMIT")
+        self.assertEqual(deep_service.get_tree_snapshot(), before)
+
         malformed = GEDCOM_HEADER + "0 @I1@ INDI\n1 _EXT\n3 _SKIP\n0 TRLR\n"
         with self.assertRaises(PackageError) as ctx:
             parse_gedcom_bytes(malformed.encode("utf-8"))

@@ -65,6 +65,22 @@ class _UndoSnapshot:
 MAX_UNDO_STEPS = 25
 
 
+def _validate_json_nesting_depth(value: Any, *, max_depth: int = 250) -> None:
+    """Reject metadata too deep for Python's recursive JSON encoder, iteratively."""
+    pending = [(value, 0)]
+    while pending:
+        current, depth = pending.pop()
+        if depth > max_depth:
+            raise PackageError(
+                "A GEDCOM struktúra túl mély a biztonságos adatmentéshez.",
+                code="GEDCOM_NESTING_LIMIT",
+            )
+        if isinstance(current, dict):
+            pending.extend((child, depth + 1) for child in current.values())
+        elif isinstance(current, (list, tuple)):
+            pending.extend((child, depth + 1) for child in current)
+
+
 def _workspace_synchronized(method):
     @wraps(method)
     def synchronized(self, *args, **kwargs):
@@ -977,6 +993,7 @@ class FamilyTreeService:
         self, raw_bytes: bytes, *, tree_name: str | None = None
     ) -> dict[str, Any]:
         parsed = parse_gedcom_bytes(raw_bytes, override_tree_name=tree_name)
+        _validate_json_nesting_depth(parsed.metadata)
 
         with tempfile.TemporaryDirectory(prefix="ftree_ged_") as tmp_dir:
             tmp_ws = Path(tmp_dir) / "ws"

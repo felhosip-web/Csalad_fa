@@ -413,6 +413,8 @@ export function PackagePanel({ meta, onRefresh, onError }: PackagePanelProps) {
         application_key_set: false,
         configured: false,
         connected: false,
+        workspace_revision: '',
+        credential_cleanup_pending: false,
       });
       setB2Form(EMPTY_B2_FORM);
       setB2Backups([]);
