@@ -2512,6 +2512,38 @@ class BackblazeB2Tests(unittest.TestCase):
             self.assertEqual(self.keyring.secrets, {})
             self.assertFalse((self.workspace / "cloud-storage.json").exists())
 
+    def test_secret_rotation_uses_separate_slots_and_removes_old_secret(self) -> None:
+        with mock.patch.dict(sys.modules, {"keyring": self.keyring}):
+            first = self.service.save_b2_settings({
+                "enabled": False, "bucket_name": "family-backup", "prefix": "family/tree",
+                "key_id": "old-key-id", "application_key": "old-secret",
+            })
+            old_config = json.loads((self.workspace / "cloud-storage.json").read_text(encoding="utf-8"))
+            old_ref = old_config["secret_ref"]
+            second = self.service.save_b2_settings({
+                "enabled": False, "bucket_name": "family-backup", "prefix": "family/tree",
+                "key_id": "new-key-id", "application_key": "new-secret",
+            })
+            new_config = json.loads((self.workspace / "cloud-storage.json").read_text(encoding="utf-8"))
+            self.assertNotEqual(old_ref, new_config["secret_ref"])
+            self.assertEqual(second["key_id"], "new-key-id")
+            self.assertEqual(len(self.keyring.secrets), 1)
+            self.assertEqual(
+                self.keyring.get_password("Csaladfa-Backblaze-B2", self.service.b2_storage._keyring_username(new_config["secret_ref"])),
+                "new-secret",
+            )
+            self.service.disconnect_b2()
+            self.assertEqual(self.keyring.secrets, {})
+
+    def test_interrupted_initial_secret_write_is_cleaned_from_pending_journal(self) -> None:
+        storage = self.service.b2_storage
+        with mock.patch.dict(sys.modules, {"keyring": self.keyring}):
+            storage._write_pending_secret_rotation({"new_secret_ref": "orphan-ref", "old_secret_ref": None})
+            storage._set_secret("orphan-ref", "orphan-secret")
+            storage.get_settings()
+            self.assertEqual(self.keyring.secrets, {})
+            self.assertFalse(storage.pending_secret_path.exists())
+
     def test_application_key_is_not_saved_without_a_secure_keyring(self) -> None:
         with mock.patch.dict(sys.modules, {"keyring": None}):
             with self.assertRaises(ValidationError) as ctx:
@@ -2633,6 +2665,7 @@ class BackblazeB2Tests(unittest.TestCase):
                 return {
                     "fileName": file_name,
                     "fileId": f"file-id-{len(remote_files)}",
+                    "bucketId": "bucket-id",
                     "contentLength": len(remote_files[file_name]),
                     "uploadTimestamp": 1,
                 }

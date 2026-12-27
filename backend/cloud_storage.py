@@ -634,8 +634,10 @@ class BackblazeB2Storage:
             returned_id = uploaded.get("fileId")
             returned_size = uploaded.get("contentLength")
             returned_timestamp = uploaded.get("uploadTimestamp")
+            returned_bucket_id = uploaded.get("bucketId")
             if (
                 returned_name != file_name or not isinstance(returned_id, str) or not returned_id
+                or not isinstance(returned_bucket_id, str) or not returned_bucket_id
                 or isinstance(returned_size, bool) or not isinstance(returned_size, int) or returned_size != expected_size
                 or isinstance(returned_timestamp, bool) or not isinstance(returned_timestamp, int) or returned_timestamp <= 0
             ):
@@ -649,7 +651,7 @@ class BackblazeB2Storage:
         self._connection_tested = True
         return {
             "file_name": returned_name, "file_id": returned_id,
-            "bucket_id": client.bucket_id, "size": returned_size,
+            "bucket_id": returned_bucket_id, "size": returned_size,
             "uploaded_at": returned_timestamp,
         }
 
@@ -678,6 +680,11 @@ class BackblazeB2Storage:
 
     def disconnect(self) -> None:
         self._cleanup_pending_secret_rotation()
+        if self.pending_secret_path.exists():
+            raise ValidationError(
+                "A félbeszakadt B2-kulcsrotációt nem sikerült biztonságosan lezárni; a hitelesítőadatok megőrzése érdekében a bontás megszakadt.",
+                code="B2_KEYRING_CLEANUP_FAILED",
+            )
         config = self._read_config()
         key_id = str(config.get("key_id") or "")
         secret_ref = config.get("secret_ref") or ("legacy" if key_id else None)
