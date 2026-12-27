@@ -2686,7 +2686,7 @@ class BackblazeB2Tests(unittest.TestCase):
             with mock.patch.object(BackblazeB2Client, "download_file_by_id", side_effect=lambda file_id, bucket_id, file_name, target: download(file_name, target)):
                 with self.assertRaises(ValidationError):
                     self.service.restore_b2_backup("../outside.ftree", "file-id", "bucket-id")
-                restored = self.service.restore_b2_backup(backup["file_name"])
+                restored = self.service.restore_b2_backup(backup["file_name"], backup["file_id"], backup["bucket_id"])
 
             self.assertEqual(restored["tree"]["meta"]["person_count"], 1)
             self.assertEqual(restored["tree"]["persons"][0]["id"], original["id"])
