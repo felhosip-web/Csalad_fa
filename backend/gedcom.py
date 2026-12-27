@@ -44,6 +44,19 @@ def _normalize_gedcom_relation(value: str, field: str) -> str:
     return relation_type
 
 
+def _parse_gedcom_pedi(node: _GedNode, field: str) -> str:
+    value = node.value.strip()
+    if value.upper() == "OTHER":
+        phrases = _child_map(node).get("PHRASE", [])
+        if len(phrases) != 1:
+            raise PackageError(
+                f"A GEDCOM {field} OTHER értékéhez pontosan egy PHRASE mező szükséges.",
+                code="INVALID_GEDCOM_FAMILY",
+            )
+        return _normalize_gedcom_relation(phrases[0].value, field)
+    return _normalize_gedcom_relation(value, field)
+
+
 @dataclass
 class _GedNode:
     level: int
@@ -213,12 +226,22 @@ def _node_to_data(node: _GedNode, *, exclude_children: set[str] | None = None) -
             pending.append((child, child_data))
     return root
 
-def _emit_saved_node(lines: list[str], node: dict[str, Any], level: int) -> None:
-    pending = [(node, level)]
+def _emit_saved_node(lines: list[str], node: dict[str, Any], level: int, parent_tag: str | None = None) -> None:
+    pending = [(node, level, parent_tag)]
     while pending:
-        current, current_level = pending.pop()
+        current, current_level, current_parent = pending.pop()
         tag = str(current["tag"])
         value = str(current.get("value", ""))
+        children = list(current.get("children", []))
+        if current_parent == "NAME" and tag == "TYPE":
+            normalized = value.strip().upper()
+            allowed = {"AKA", "BIRTH", "IMMIGRANT", "MAIDEN", "MARRIED", "PROFESSIONAL", "OTHER"}
+            if normalized in allowed:
+                value = normalized
+            elif not re.fullmatch(r"_[A-Za-z0-9_]+", value):
+                value = "OTHER"
+                if not any(str(child.get("tag", "")).upper() == "PHRASE" for child in children):
+                    children.append({"tag": "PHRASE", "value": str(current.get("value", "")), "children": []})
         xref = current.get("xref")
         if current.get("escaped_value"):
             _emit_multiline(lines, current_level, tag, value)
@@ -231,8 +254,8 @@ def _emit_saved_node(lines: list[str], node: dict[str, Any], level: int) -> None
             lines.append(f"{current_level} {tag} {value}")
         else:
             _emit_multiline(lines, current_level, tag, value)
-        for child in reversed(current.get("children", [])):
-            pending.append((child, current_level + 1))
+        for child in reversed(children):
+            pending.append((child, current_level + 1, tag))
 
 def _collect_retained_xrefs(value: Any, used: set[str]) -> None:
     """Reserve retained-record xrefs iteratively before allocating new identifiers."""
@@ -475,7 +498,8 @@ def export_gedcom_text(
             if pedi:
                 lines.append(f"2 PEDI {pedi}")
             elif rel_type in {"step", "guardian"}:
-                lines.append(f"2 _PEDI {rel_type.upper()}")
+                lines.append("2 PEDI OTHER")
+                _emit_multiline(lines, 3, "PHRASE", rel_type)
             for extra in person_data.get("family_links", {}).get("FAMC", {}).get(fam_xref, []):
                 _emit_saved_node(lines, extra, 2)
 
@@ -542,8 +566,7 @@ def export_gedcom_text(
         for child_id, rel_type in fam["children"]:
             if child_id in person_xref:
                 lines.append(f"1 CHIL {person_xref[child_id]}")
-                if rel_type in {"step", "guardian"}:
-                    lines.append(f"2 _PEDI {rel_type.upper()}")
+
 
     for s in sources:
         xref = source_xref[s.id]
@@ -1019,7 +1042,10 @@ def _validate_record_references(roots: list[_GedNode]) -> None:
                 if tag == "FAMC":
                     pedi_nodes = single_values(membership, "PEDI") or single_values(membership, "_PEDI")
                     if pedi_nodes:
-                        _normalize_gedcom_relation(pedi_nodes[0].value, "FAMC/PEDI")
+                        if pedi_nodes[0].tag == "PEDI":
+                            _parse_gedcom_pedi(pedi_nodes[0], "FAMC/PEDI")
+                        else:
+                            _normalize_gedcom_relation(pedi_nodes[0].value, "FAMC/PEDI")
 
 def parse_gedcom_bytes(raw_bytes: bytes, *, override_tree_name: str | None = None) -> ParsedGedcomData:
     """Parse GEDCOM 5.5.1 or GEDCOM 7 bytes into the family-tree data model."""
@@ -1206,8 +1232,10 @@ def parse_gedcom_bytes(raw_bytes: bytes, *, override_tree_name: str | None = Non
             f_sub = _child_map(famc_node)
             if fam_xref and ("PEDI" in f_sub or "_PEDI" in f_sub):
                 pedi_node = (f_sub.get("PEDI") or f_sub.get("_PEDI") or [None])[0]
-                mapped_pedi = _normalize_gedcom_relation(
-                    pedi_node.value, "FAMC/PEDI"
+                mapped_pedi = (
+                    _parse_gedcom_pedi(pedi_node, "FAMC/PEDI")
+                    if pedi_node.tag == "PEDI"
+                    else _normalize_gedcom_relation(pedi_node.value, "FAMC/PEDI")
                 )
                 indi_famc_pedi[(fam_xref, pid)] = mapped_pedi
 
