@@ -2621,6 +2621,7 @@ class BackblazeB2Tests(unittest.TestCase):
                     "files": [
                         {
                             "fileId": "older-file-id",
+                            "bucketId": "bucket-id",
                             "fileName": "family/tree/older.ftree",
                             "contentLength": 120,
                             "uploadTimestamp": 100,
@@ -2639,6 +2640,7 @@ class BackblazeB2Tests(unittest.TestCase):
                     "files": [
                         {
                             "fileId": "newer-file-id",
+                            "bucketId": "bucket-id",
                             "fileName": "family/tree/newer.ftree",
                             "contentLength": 240,
                             "uploadTimestamp": 200,
@@ -2683,7 +2685,7 @@ class BackblazeB2Tests(unittest.TestCase):
 
             with mock.patch.object(BackblazeB2Client, "download_file_by_id", side_effect=lambda file_id, bucket_id, file_name, target: download(file_name, target)):
                 with self.assertRaises(ValidationError):
-                    self.service.restore_b2_backup("../outside.ftree")
+                    self.service.restore_b2_backup("../outside.ftree", "file-id", "bucket-id")
                 restored = self.service.restore_b2_backup(backup["file_name"])
 
             self.assertEqual(restored["tree"]["meta"]["person_count"], 1)
