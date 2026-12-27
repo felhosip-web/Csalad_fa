@@ -21,6 +21,19 @@ from .models import BackendError, ValidationError
 B2_AUTHORIZE_URL = "https://api.backblazeb2.com/b2api/v3/b2_authorize_account"
 MAX_CLOUD_ARCHIVE_BYTES = 250 * 1024 * 1024
 KEYRING_SERVICE = "Csaladfa-Backblaze-B2"
+
+
+def _fsync_directory(directory: Path) -> None:
+    """Persist directory-entry updates on POSIX; Windows has no portable equivalent."""
+    if os.name == "nt":
+        return
+    descriptor = os.open(directory, os.O_RDONLY)
+    try:
+        os.fsync(descriptor)
+    finally:
+        os.close(descriptor)
+
+
 _BUCKET_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9.-]{4,48}[A-Za-z0-9]$")
 
 
@@ -174,11 +187,12 @@ class BackblazeB2Client:
         with self._open(request) as response:
             return self._read_json(response)
 
-    def test_connection(self) -> None:
+    def test_connection(self, prefix: str = "") -> None:
         self._authorize()
+        file_prefix = f"{prefix}/" if prefix else ""
         self._post_json(
             "b2_list_file_names",
-            {"bucketId": self.bucket_id, "prefix": "", "maxFileCount": 1},
+            {"bucketId": self.bucket_id, "prefix": file_prefix, "maxFileCount": 1},
         )
 
     def list_backups(self, prefix: str) -> list[dict[str, Any]]:
@@ -370,9 +384,11 @@ class BackblazeB2Storage:
             return
         keyring = _keyring_module()
         try:
-            keyring.delete_password(KEYRING_SERVICE, self._keyring_username(secret_ref))
-        except keyring.errors.PasswordDeleteError:
-            pass
+            username = self._keyring_username(secret_ref)
+            # Some OS keyrings use PasswordDeleteError for cancelled unlock prompts too.
+            if keyring.get_password(KEYRING_SERVICE, username) is None:
+                return
+            keyring.delete_password(KEYRING_SERVICE, username)
         except Exception as exc:
             raise ValidationError(
                 "Nem sikerült eltávolítani a B2 alkalmazáskulcsát az operációs rendszer tárából.",
@@ -391,6 +407,7 @@ class BackblazeB2Storage:
                 file.flush()
                 os.fsync(file.fileno())
             os.replace(temp_path, self.pending_secret_path)
+            _fsync_directory(self.workspace_dir)
         except OSError as exc:
             temp_path.unlink(missing_ok=True)
             raise BackendError(
@@ -454,6 +471,7 @@ class BackblazeB2Storage:
                 file.flush()
                 os.fsync(file.fileno())
             os.replace(temp_path, self.settings_path)
+            _fsync_directory(self.workspace_dir)
         except OSError as exc:
             temp_path.unlink(missing_ok=True)
             raise BackendError(
@@ -602,8 +620,9 @@ class BackblazeB2Storage:
     def test_connection(self) -> dict[str, Any]:
         self._connection_tested = False
         try:
-            client = self._client()
-            client.test_connection()
+            config = self._read_config()
+            client = self._client(config)
+            client.test_connection(self._validate_prefix(config.get("prefix")))
         except Exception:
             self._connection_tested = False
             raise
@@ -693,8 +712,13 @@ class BackblazeB2Storage:
     def disconnect(self) -> None:
         self._cleanup_pending_secret_rotation()
         if self.pending_secret_path.exists():
+            # Stop remote use, but retain both credential references and the recovery journal.
+            config = self._read_config()
+            config["enabled"] = False
+            self._write_config(config)
+            self._connection_tested = False
             raise ValidationError(
-                "A félbeszakadt B2-kulcsrotációt nem sikerült biztonságosan lezárni; a hitelesítőadatok megőrzése érdekében a bontás megszakadt.",
+                "A B2-kapcsolat használatát leállítottuk, de a régi kulcs törlése még nem fejeződött be. A helyreállítási napló megmaradt; próbáld később újra a kapcsolat eltávolítását.",
                 code="B2_KEYRING_CLEANUP_FAILED",
             )
         config = self._read_config()

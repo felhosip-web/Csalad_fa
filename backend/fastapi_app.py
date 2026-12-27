@@ -23,7 +23,7 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from .db import CURRENT_SCHEMA_VERSION
 from .media import CONTENT_TYPES, PILLOW_AVAILABLE, snapshot_media_file
-from .models import BackendError, PackageError, format_error_payload
+from .models import BackendError, PackageError, ValidationError, format_error_payload
 from .service import FamilyTreeService
 from .version import BACKEND_VERSION
 
@@ -110,7 +110,10 @@ def get_tree(search: str = Query(default="")) -> dict[str, Any]:
 
 
 def _require_local_b2_origin(request: Request) -> None:
-    origin = urlsplit(request.headers.get("origin", ""))
+    origin_header = request.headers.get("origin")
+    if not origin_header and request.headers.get("sec-fetch-site") == "same-origin":
+        return
+    origin = urlsplit(origin_header or "")
     if (
         origin.scheme not in ("http", "https")
         or origin.hostname not in ("127.0.0.1", "localhost", "::1")
@@ -122,12 +125,14 @@ def _require_local_b2_origin(request: Request) -> None:
 
 
 @app.get("/api/storage/b2")
-def get_b2_settings() -> dict[str, Any]:
+def get_b2_settings(request: Request) -> dict[str, Any]:
+    _require_local_b2_origin(request)
     return service.get_b2_settings()
 
 
 @app.get("/api/storage/b2/backups")
-def list_b2_backups() -> dict[str, Any]:
+def list_b2_backups(request: Request) -> dict[str, Any]:
+    _require_local_b2_origin(request)
     return {"backups": service.list_b2_backups()}
 
 

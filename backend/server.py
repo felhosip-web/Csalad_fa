@@ -174,24 +174,28 @@ class FamilyTreeRequestHandler(BaseHTTPRequestHandler):
 
     # --- HTTP Verb Dispatchers ---
     def do_GET(self) -> None:  # noqa: N802
+        self.close_connection = True
         try:
             self._route_get()
         except Exception as exc:  # noqa: BLE001
             self._handle_exception(exc)
 
     def do_POST(self) -> None:  # noqa: N802
+        self.close_connection = True
         try:
             self._route_post()
         except Exception as exc:  # noqa: BLE001
             self._handle_exception(exc)
 
     def do_PATCH(self) -> None:  # noqa: N802
+        self.close_connection = True
         try:
             self._route_patch()
         except Exception as exc:  # noqa: BLE001
             self._handle_exception(exc)
 
     def do_DELETE(self) -> None:  # noqa: N802
+        self.close_connection = True
         try:
             self._route_delete()
         except Exception as exc:  # noqa: BLE001
@@ -234,10 +238,12 @@ class FamilyTreeRequestHandler(BaseHTTPRequestHandler):
             return
 
         if path == "/api/storage/b2":
+            self._require_local_origin()
             self._send_json(200, self.service.get_b2_settings())
             return
 
         if path == "/api/storage/b2/backups":
+            self._require_local_origin()
             self._send_json(200, {"backups": self.service.list_b2_backups()})
             return
 
@@ -438,7 +444,11 @@ class FamilyTreeRequestHandler(BaseHTTPRequestHandler):
             self._require_local_origin()
             payload = self._read_json()
             file_name = str(payload.get("file_name") or "")
-            self._send_json(200, self.service.restore_b2_backup(file_name))
+            file_id = str(payload.get("file_id") or "")
+            bucket_id = str(payload.get("bucket_id") or "")
+            self._send_json(
+                200, self.service.restore_b2_backup(file_name, file_id, bucket_id)
+            )
             return
 
         if path == "/api/package/import":
