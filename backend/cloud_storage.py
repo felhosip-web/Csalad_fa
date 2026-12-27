@@ -520,6 +520,11 @@ class BackblazeB2Storage:
 
     def save_settings(self, payload: dict[str, Any]) -> dict[str, Any]:
         self._cleanup_pending_secret_rotation()
+        if self.pending_secret_path.exists():
+            raise ValidationError(
+                "A korábbi B2-kulcsrotáció helyreállítása még nem fejeződött be; új beállítás nem menthető.",
+                code="B2_KEYRING_CLEANUP_FAILED",
+            )
         previous = self._read_config()
         enabled = payload.get("enabled", previous.get("enabled", False))
         if not isinstance(enabled, bool):
