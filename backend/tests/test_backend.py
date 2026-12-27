@@ -2962,6 +2962,16 @@ class HTTPServerIntegrationTests(unittest.TestCase):
         )
         self.assertEqual(status, 200)
         self.assertFalse(b2_default["enabled"])
+        status, same_origin_settings = self._req(
+            "GET", "/api/storage/b2", headers={"Sec-Fetch-Site": "same-origin"}
+        )
+        self.assertEqual(status, 200)
+        self.assertFalse(same_origin_settings["enabled"])
+        status, cross_origin_settings = self._req(
+            "GET", "/api/storage/b2", headers={"Origin": "https://example.com"}
+        )
+        self.assertEqual(status, 422)
+        self.assertEqual(cross_origin_settings["error"]["code"], "B2_INVALID_ORIGIN")
 
         fake_keyring = fake_keyring_module()
         with mock.patch.dict(sys.modules, {"keyring": fake_keyring}):

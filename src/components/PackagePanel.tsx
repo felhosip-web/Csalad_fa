@@ -373,7 +373,19 @@ export function PackagePanel({ meta, onRefresh, onError }: PackagePanelProps) {
   }
 
   async function refreshB2SettingsAfterError() {
-    try { setB2Settings(await familyApi.getB2Settings()); } catch { /* retain original error */ }
+    try {
+      const settings = await familyApi.getB2Settings();
+      setB2Settings(settings);
+      setB2Form({
+        enabled: settings.enabled,
+        bucket_name: settings.bucket_name,
+        prefix: settings.prefix,
+        key_id: settings.key_id,
+        application_key: '',
+      });
+    } catch {
+      // Retain the original operation error and the last known form state.
+    }
   }
 
   async function executeB2Restore(backup: B2Backup) {

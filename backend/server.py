@@ -147,6 +147,8 @@ class FamilyTreeRequestHandler(BaseHTTPRequestHandler):
 
     def _require_local_origin(self) -> None:
         origin = self.headers.get("Origin")
+        if not origin and self.headers.get("Sec-Fetch-Site") == "same-origin":
+            return
         parsed_origin = urlsplit(origin or "")
         if (
             parsed_origin.scheme not in ("http", "https")
