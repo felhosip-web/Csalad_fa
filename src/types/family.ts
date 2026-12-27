@@ -100,6 +100,7 @@ export interface TreeSnapshot {
   unions: UnionRecord[];
   parent_child: ParentChild[];
   sources?: SourceRecord[];
+  person_sources?: PersonSourceItem[];
   undo?: UndoState;
 }
 

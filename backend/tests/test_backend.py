@@ -2676,7 +2676,8 @@ class BackblazeB2Tests(unittest.TestCase):
                 }
 
             with mock.patch.object(BackblazeB2Client, "upload_file", side_effect=upload):
-                backup = self.service.create_b2_backup()
+                backup_context = self.service.get_b2_settings()
+                backup = self.service.create_b2_backup(backup_context)
 
             self.service.create_person({"full_name": "Új Személy"})
 
@@ -2919,7 +2920,9 @@ class HTTPServerIntegrationTests(unittest.TestCase):
         self.assertEqual(health["version"], BACKEND_VERSION)
         self.assertEqual(health["backend_version"], BACKEND_VERSION)
 
-        status, b2_default = self._req("GET", "/api/storage/b2")
+        status, b2_default = self._req(
+            "GET", "/api/storage/b2", headers={"Origin": "http://127.0.0.1:3000"}
+        )
         self.assertEqual(status, 200)
         self.assertFalse(b2_default["enabled"])
 

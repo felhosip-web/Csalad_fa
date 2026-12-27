@@ -1447,7 +1447,6 @@ def parse_gedcom_bytes(raw_bytes: bytes, *, override_tree_name: str | None = Non
             if n.value.strip()
         )[:2000]
 
-        has_union_event = "MARR" in cmap or "DIV" in cmap or bool(raw_ustat) or bool(notes)
         union_id: str | None = None
         if p1_id:
             union_id = f"ged_uni_{len(unions) + 1}"

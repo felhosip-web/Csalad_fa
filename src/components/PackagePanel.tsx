@@ -90,7 +90,6 @@ export function PackagePanel({ meta, onRefresh, onError }: PackagePanelProps) {
           void familyApi.listB2Backups().then((result) => {
             if (active) {
               setB2Backups(result.backups);
-      setB2BackupsLoaded(true);
               setB2BackupsLoaded(true);
             }
           }).catch((err) => {
@@ -289,7 +288,7 @@ export function PackagePanel({ meta, onRefresh, onError }: PackagePanelProps) {
           setB2Settings(tested);
           const result = await familyApi.listB2Backups();
           setB2Backups(result.backups);
-      setB2BackupsLoaded(true);
+          setB2BackupsLoaded(true);
         } catch (err) {
           await refreshB2SettingsAfterError();
           onError(err, {
@@ -354,7 +353,7 @@ export function PackagePanel({ meta, onRefresh, onError }: PackagePanelProps) {
       try {
         const result = await familyApi.listB2Backups();
         setB2Backups(result.backups);
-      setB2BackupsLoaded(true);
+        setB2BackupsLoaded(true);
       } catch (refreshError) {
         await refreshB2SettingsAfterError();
         onError(refreshError, {
@@ -535,6 +534,11 @@ export function PackagePanel({ meta, onRefresh, onError }: PackagePanelProps) {
             <Cloud className="mt-0.5 h-5 w-5 text-emerald-700" />
             <div>
               <h2 className="text-sm font-semibold text-slate-900">Backblaze B2 felhőmentés</h2>
+              {b2Settings?.credential_cleanup_pending && (
+                <p role="status" className="mt-2 text-xs text-amber-800">
+                  A régi B2-kulcs törlése még függőben van. A távoli mentés le van tiltva, a helyreállítási napló megmaradt; próbáld később újra eltávolítani a kapcsolatot.
+                </p>
+              )}
               <p className="mt-1 max-w-2xl text-xs leading-relaxed text-slate-600">
                 Kézi mentést készíthetsz a B2-tárhelyre, és onnan vissza is töltheted a családfát.
                 A mentés csak a gomb megnyomásakor kerül fel; automatikus szinkronizálás nincs.

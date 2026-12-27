@@ -174,6 +174,7 @@ class FamilyTreeService:
             unions = repo.list_unions()
             relations = repo.list_parent_child()
             sources = repo.list_sources()
+            person_sources = repo.list_person_sources()
             meta = read_workspace_meta(self.workspace_dir)
             meta.tree_name = repo.get_tree_name()
             meta.person_count = len(repo.list_persons()) if search else len(persons)
@@ -185,6 +186,7 @@ class FamilyTreeService:
                 "unions": [u.to_dict() for u in unions],
                 "parent_child": [r.to_dict() for r in relations],
                 "sources": [s.to_dict() for s in sources],
+                "person_sources": [link.to_dict() for link in person_sources],
                 "undo": {
                     "can_undo": len(self._undo_stack) > 0,
                     "last_label": self._undo_stack[-1].label if self._undo_stack else "",
@@ -872,7 +874,7 @@ class FamilyTreeService:
         snapshot = self.get_tree_snapshot()
         stable_data = {
             key: snapshot[key]
-            for key in ("meta", "persons", "unions", "parent_child", "sources")
+            for key in ("meta", "persons", "unions", "parent_child", "sources", "person_sources")
         }
         encoded = json.dumps(
             stable_data, ensure_ascii=False, sort_keys=True, separators=(",", ":")
