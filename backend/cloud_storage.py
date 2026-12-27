@@ -326,38 +326,44 @@ class BackblazeB2Storage:
     def __init__(self, workspace_dir: Path) -> None:
         self.workspace_dir = workspace_dir
         self.settings_path = workspace_dir / "cloud-storage.json"
+        self.pending_secret_path = workspace_dir / "cloud-storage.pending.json"
         self._connection_tested = False
 
-    def _keyring_username(self) -> str:
+    def _keyring_username(self, secret_ref: str | None = None) -> str:
         digest = hashlib.sha256(str(self.workspace_dir.resolve()).encode("utf-8")).hexdigest()
-        return f"workspace-{digest}"
+        if not secret_ref or secret_ref == "legacy":
+            return f"workspace-{digest}"
+        ref_digest = hashlib.sha256(secret_ref.encode("utf-8")).hexdigest()
+        return f"workspace-{digest}-secret-{ref_digest}"
 
-    def _get_secret(self, key_id: str) -> str | None:
+    def _get_secret(self, key_id: str, secret_ref: str | None = None) -> str | None:
         if not key_id:
             return None
         keyring = _keyring_module()
         try:
-            return keyring.get_password(KEYRING_SERVICE, self._keyring_username())
+            return keyring.get_password(KEYRING_SERVICE, self._keyring_username(secret_ref))
         except Exception as exc:
             raise ValidationError(
                 "Nem sikerült elérni az operációs rendszer hitelesítőadat-tárát.",
                 code="B2_KEYRING_UNAVAILABLE",
             ) from exc
 
-    def _set_secret(self, value: str) -> None:
+    def _set_secret(self, secret_ref: str, value: str) -> None:
         keyring = _keyring_module()
         try:
-            keyring.set_password(KEYRING_SERVICE, self._keyring_username(), value)
+            keyring.set_password(KEYRING_SERVICE, self._keyring_username(secret_ref), value)
         except Exception as exc:
             raise ValidationError(
                 "Nem sikerült biztonságosan elmenteni a B2 alkalmazáskulcsát.",
                 code="B2_KEYRING_SAVE_FAILED",
             ) from exc
 
-    def _delete_secret(self) -> None:
+    def _delete_secret(self, secret_ref: str | None) -> None:
+        if not secret_ref:
+            return
         keyring = _keyring_module()
         try:
-            keyring.delete_password(KEYRING_SERVICE, self._keyring_username())
+            keyring.delete_password(KEYRING_SERVICE, self._keyring_username(secret_ref))
         except keyring.errors.PasswordDeleteError:
             pass
         except Exception as exc:
@@ -365,6 +371,50 @@ class BackblazeB2Storage:
                 "Nem sikerült eltávolítani a B2 alkalmazáskulcsát az operációs rendszer tárából.",
                 code="B2_KEYRING_DELETE_FAILED",
             ) from exc
+
+    def _write_pending_secret_rotation(self, pending: dict[str, Any]) -> None:
+        self.workspace_dir.mkdir(parents=True, exist_ok=True)
+        fd, temp_name = tempfile.mkstemp(
+            dir=str(self.workspace_dir), prefix=".tmp_cloud_pending_", suffix=".json"
+        )
+        temp_path = Path(temp_name)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as file:
+                json.dump(pending, file, ensure_ascii=False)
+                file.flush()
+                os.fsync(file.fileno())
+            os.replace(temp_path, self.pending_secret_path)
+        except OSError as exc:
+            temp_path.unlink(missing_ok=True)
+            raise BackendError(
+                "Nem sikerült előkészíteni a B2 hitelesítőadat-cseréjét.",
+                code="B2_SECRET_ROTATION_PREPARE_FAILED",
+                status_code=500,
+            ) from exc
+
+    def _cleanup_pending_secret_rotation(self) -> None:
+        if not self.pending_secret_path.exists():
+            return
+        try:
+            pending = json.loads(self.pending_secret_path.read_text(encoding="utf-8"))
+            if not isinstance(pending, dict):
+                return
+            new_ref = pending.get("new_secret_ref")
+            old_ref = pending.get("old_secret_ref")
+            if not isinstance(new_ref, str) or not new_ref:
+                return
+            config = self._read_config()
+            current_ref = config.get("secret_ref") or (
+                "legacy" if config.get("key_id") else None
+            )
+            if current_ref != new_ref:
+                self._delete_secret(new_ref)
+            if old_ref and old_ref != current_ref:
+                self._delete_secret(str(old_ref))
+            self.pending_secret_path.unlink(missing_ok=True)
+        except Exception:
+            # Keep the journal for a later retry; never discard the only cleanup reference.
+            return
 
     def _read_config(self) -> dict[str, Any]:
         if not self.settings_path.exists():
@@ -430,9 +480,11 @@ class BackblazeB2Storage:
         return prefix
 
     def get_settings(self) -> dict[str, Any]:
+        self._cleanup_pending_secret_rotation()
         config = self._read_config()
         key_id = str(config.get("key_id") or "")
-        has_application_key = bool(self._get_secret(key_id)) if key_id else False
+        secret_ref = config.get("secret_ref") or ("legacy" if key_id else None)
+        has_application_key = bool(self._get_secret(key_id, secret_ref)) if key_id else False
         enabled = bool(config.get("enabled", False))
         return {
             "enabled": enabled,
@@ -452,7 +504,8 @@ class BackblazeB2Storage:
                 code="B2_STORAGE_DISABLED",
             )
         key_id = str(settings.get("key_id") or "")
-        secret = self._get_secret(key_id)
+        secret_ref = settings.get("secret_ref") or ("legacy" if key_id else None)
+        secret = self._get_secret(key_id, secret_ref)
         if not key_id or not secret:
             raise ValidationError(
                 "A Backblaze B2-kapcsolat nincs teljesen beállítva.",
@@ -466,6 +519,7 @@ class BackblazeB2Storage:
         )
 
     def save_settings(self, payload: dict[str, Any]) -> dict[str, Any]:
+        self._cleanup_pending_secret_rotation()
         previous = self._read_config()
         enabled = payload.get("enabled", previous.get("enabled", False))
         if not isinstance(enabled, bool):
@@ -479,7 +533,13 @@ class BackblazeB2Storage:
             raise ValidationError("A B2 alkalmazáskulcs formátuma érvénytelen.")
         application_key = app_key_value.strip()
         previous_key_id = str(previous.get("key_id") or "")
-        saved_secret = self._get_secret(previous_key_id) if previous_key_id else None
+        previous_secret_ref = previous.get("secret_ref") or (
+            "legacy" if previous_key_id else None
+        )
+        saved_secret = (
+            self._get_secret(previous_key_id, previous_secret_ref)
+            if previous_key_id else None
+        )
 
         if application_key and not key_id:
             raise ValidationError("A B2 alkalmazáskulcs-azonosító megadása kötelező.")
@@ -496,24 +556,34 @@ class BackblazeB2Storage:
             if not application_key and not saved_secret:
                 raise ValidationError("A B2 alkalmazáskulcs megadása kötelező.")
 
+        secret_ref = previous_secret_ref
         if application_key:
-            self._set_secret(application_key)
+            # Validate the secure backend before creating a recovery journal.
+            _keyring_module()
+            secret_ref = uuid4().hex
+            self._write_pending_secret_rotation({
+                "new_secret_ref": secret_ref,
+                "old_secret_ref": previous_secret_ref,
+            })
+
         config = {
             "enabled": enabled,
             "bucket_name": bucket_name,
             "prefix": prefix,
             "key_id": key_id,
         }
+        if secret_ref:
+            config["secret_ref"] = secret_ref
+
         try:
+            if application_key:
+                self._set_secret(secret_ref, application_key)
             self._write_config(config)
         except Exception:
-            if application_key:
-                if saved_secret:
-                    self._set_secret(saved_secret)
-                else:
-                    self._delete_secret()
+            self._cleanup_pending_secret_rotation()
             raise
 
+        self._cleanup_pending_secret_rotation()
         self._connection_tested = False
         return self.get_settings()
 
@@ -607,9 +677,12 @@ class BackblazeB2Storage:
         self._connection_tested = True
 
     def disconnect(self) -> None:
+        self._cleanup_pending_secret_rotation()
         config = self._read_config()
         key_id = str(config.get("key_id") or "")
-        if key_id:
-            self._delete_secret()
+        secret_ref = config.get("secret_ref") or ("legacy" if key_id else None)
+        if secret_ref:
+            self._delete_secret(str(secret_ref))
         self.settings_path.unlink(missing_ok=True)
+        self.pending_secret_path.unlink(missing_ok=True)
         self._connection_tested = False
