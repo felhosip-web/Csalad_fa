@@ -769,14 +769,12 @@ def _parse_gedcom_tree(
         )
 
     header = _child_map(roots[0])
-    for required_tag in ("SOUR", "GEDC"):
-        if len(header.get(required_tag, [])) != 1:
-            raise PackageError(
-                f"A GEDCOM HEAD rekordból hiányzik vagy ismétlődik a kötelező {required_tag} mező.",
-                code="INVALID_GEDCOM",
-            )
-    if not header["SOUR"][0].value.strip():
+    if len(header.get("SOUR", [])) > 1 or (version7 and len(header.get("SOUR", [])) != 1):
+        raise PackageError("A GEDCOM HEAD/SOUR mező hiányzik vagy ismétlődik.", code="INVALID_GEDCOM")
+    if header.get("SOUR") and not header["SOUR"][0].value.strip():
         raise PackageError("A GEDCOM HEAD/SOUR mező üres.", code="INVALID_GEDCOM")
+    if len(header.get("GEDC", [])) != 1:
+        raise PackageError("A GEDCOM HEAD/GEDC mező hiányzik vagy ismétlődik.", code="INVALID_GEDCOM")
     gedc = _child_map(header["GEDC"][0])
     if len(gedc.get("VERS", [])) != 1:
         raise PackageError("A GEDCOM HEAD/GEDC/VERS mező hiányzik vagy ismétlődik.", code="INVALID_GEDCOM")
@@ -785,9 +783,11 @@ def _parse_gedcom_tree(
         if version not in {"7.0", "7.0.0"}:
             raise PackageError("A GEDCOM 7 verziómezője nem támogatott.", code="UNSUPPORTED_GEDCOM_VERSION")
     else:
-        if version not in {"5.5", "5.5.1"} or len(gedc.get("FORM", [])) != 1:
-            raise PackageError("A GEDCOM-verzió vagy FORM mező nem támogatott.", code="UNSUPPORTED_GEDCOM_VERSION")
-        if gedc["FORM"][0].value.strip().upper() != "LINEAGE-LINKED":
+        if version not in {"5.5", "5.5.1"}:
+            raise PackageError("A GEDCOM-verzió nem támogatott.", code="UNSUPPORTED_GEDCOM_VERSION")
+        if len(gedc.get("FORM", [])) > 1:
+            raise PackageError("A GEDCOM HEAD/GEDC/FORM mező ismétlődik.", code="INVALID_GEDCOM")
+        if gedc.get("FORM") and gedc["FORM"][0].value.strip().upper() != "LINEAGE-LINKED":
             raise PackageError("A GEDCOM fájl nem LINEAGE-LINKED formátumú.", code="UNSUPPORTED_GEDCOM_FORMAT")
         if len(header.get("CHAR", [])) != 1:
             raise PackageError("A GEDCOM HEAD/CHAR mező hiányzik vagy ismétlődik.", code="INVALID_GEDCOM")
@@ -876,6 +876,7 @@ def _validate_record_references(roots: list[_GedNode]) -> None:
         if (
             node.tag == "NOTE"
             and root_tag in {"INDI", "FAM", "SOUR"}
+            and not node.escaped_value
             and _GEDCOM_POINTER_RE.fullmatch(node.value.strip())
         ):
             raise PackageError(
