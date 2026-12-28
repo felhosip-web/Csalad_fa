@@ -1457,9 +1457,9 @@ class SchemaAndServiceTests(unittest.TestCase):
     def test_partnered_legacy_family_level_unkp_y_remains_opaque(self) -> None:
         raw = (
             GEDCOM_HEADER
-            + "0 @I1@ INDI\\n1 NAME Parent /Example/\\n"
-            + "0 @I2@ INDI\\n1 NAME Child /Example/\\n"
-            + "0 @F1@ FAM\\n1 HUSB @I1@\\n1 CHIL @I2@\\n1 _UNKP Y\\n0 TRLR\\n"
+            + "0 @I1@ INDI\n1 NAME Parent /Example/\n"
+            + "0 @I2@ INDI\n1 NAME Child /Example/\n"
+            + "0 @F1@ FAM\n1 HUSB @I1@\n1 CHIL @I2@\n1 _UNKP Y\n0 TRLR\n"
         ).encode("utf-8")
         imported = FamilyTreeService(Path(self.tmp.name) / "legacy-family-unkp-y")
         imported.import_gedcom(raw)
@@ -1471,9 +1471,9 @@ class SchemaAndServiceTests(unittest.TestCase):
     def test_parentless_unknown_gedcom_family_rejects_nested_metadata(self) -> None:
         raw = (
             GEDCOM_HEADER
-            + "0 @I1@ INDI\\n1 NAME Child /Example/\\n"
-            + "0 @F1@ FAM\\n1 CHIL @I1@\\n2 _UNKP Y\\n2 _UNKR biological\\n"
-            + "2 _CUSTOM Do not drop\\n0 TRLR\\n"
+            + "0 @I1@ INDI\n1 NAME Child /Example/\n"
+            + "0 @F1@ FAM\n1 CHIL @I1@\n2 _UNKP Y\n2 _UNKR biological\n"
+            + "2 _CUSTOM Do not drop\n0 TRLR\n"
         ).encode("utf-8")
         with self.assertRaises(PackageError) as ctx:
             parse_gedcom_bytes(raw)
