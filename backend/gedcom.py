@@ -1154,6 +1154,7 @@ def _validate_record_references(roots: list[_GedNode]) -> None:
             raise PackageError("A GEDCOM családi rekord ismétlődő _UNKP Y mezőt tartalmaz.", code="INVALID_GEDCOM_FAMILY")
         unknown_parent = bool(family_unknown_markers)
         family_slot_children: list[tuple[str, list[str]]] = []
+        seen_family_slot_types: dict[str, set[str]] = {}
         for marker in family_unknown_markers:
             for slot_child in marker.children:
                 if slot_child.tag != "CHIL" or slot_child.children and any(
@@ -1173,11 +1174,15 @@ def _validate_record_references(roots: list[_GedNode]) -> None:
                     _normalize_gedcom_relation(item.value, "_UNKP/CHIL/_UNKR")
                     for item in slot_child.children
                 ] or ["biological"]
-                if len(set(relation_types)) != len(relation_types):
+                seen_types = seen_family_slot_types.setdefault(child_ref, set())
+                if len(set(relation_types)) != len(relation_types) or any(
+                    relation_type in seen_types for relation_type in relation_types
+                ):
                     raise PackageError(
-                        f"A GEDCOM {family.xref} _UNKP rekordja ismétlődő rokonsági típust tartalmaz.",
+                        f"A GEDCOM {family.xref} _UNKP rekordja ismétlődő gyermek/rokonsági típus párost tartalmaz.",
                         code="INVALID_GEDCOM_FAMILY",
                     )
+                seen_types.update(relation_types)
                 family_slot_children.append((child_ref, relation_types))
         child_unknown_flags: list[bool] = []
         for child_node in cmap.get("CHIL", []):
