@@ -1,5 +1,5 @@
 """Single source of truth for the Python backend semantic version."""
 
-BACKEND_VERSION = "0.2.0"
-API_CONTRACT_VERSION = 1
+BACKEND_VERSION = "0.3.0"
+API_CONTRACT_VERSION = 2
 __version__ = BACKEND_VERSION
