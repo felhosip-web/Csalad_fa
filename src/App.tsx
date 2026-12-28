@@ -108,6 +108,7 @@ export default function App() {
 
   const focusSeqRef = useRef(0);
   const snapshotRequestSeqRef = useRef(0);
+  const personSelectionSeqRef = useRef(0);
   const editorDirtyRef = useRef(false);
   const listEditorRef = useRef<HTMLElement | null>(null);
 
@@ -303,6 +304,9 @@ export default function App() {
 
   const performSelectPerson = useCallback(
     async (personId: string | null, openDrawer = false, focusTree = false) => {
+      const requestId = ++personSelectionSeqRef.current;
+      const previousPersonId = selectedId;
+      const previousEditorOpen = editorOpen;
       setSelectedId(personId);
       if (personId === null) {
         setBundle(null);
@@ -310,9 +314,7 @@ export default function App() {
         handleEditorDirtyChange(false);
         return;
       }
-      if (openDrawer) {
-        setEditorOpen(true);
-      }
+      if (openDrawer) setEditorOpen(true);
       if (focusTree) {
         setTab('tree');
         focusSeqRef.current += 1;
@@ -320,12 +322,16 @@ export default function App() {
       }
       try {
         const personBundle = await familyApi.getPersonBundle(personId);
+        if (requestId !== personSelectionSeqRef.current) return;
         setBundle(personBundle);
       } catch (err) {
+        if (requestId !== personSelectionSeqRef.current) return;
+        setSelectedId(previousPersonId);
+        setEditorOpen(previousEditorOpen);
         showError(err, { title: 'Adatlap betöltési hiba' });
       }
     },
-    [showError],
+    [editorOpen, selectedId, showError],
   );
 
   const requestSelectPerson = useCallback(
