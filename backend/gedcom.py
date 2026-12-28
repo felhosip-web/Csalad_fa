@@ -1167,6 +1167,12 @@ def _validate_record_references(roots: list[_GedNode]) -> None:
                 if child.tag != "CHIL"
                 and not (child.tag == "_UNKP" and child.value.strip().upper() == "Y")
             ]
+            for child_node in cmap.get("CHIL", []):
+                unsupported.extend(
+                    f"CHIL/{nested.tag}"
+                    for nested in child_node.children
+                    if nested.tag not in {"_UNKP", "_UNKR", "_PEDI"}
+                )
             if unsupported:
                 raise PackageError(
                     f"A GEDCOM {family.xref} ismeretlen szülői családi rekordja nem támogatott metaadatot tartalmaz: {', '.join(unsupported)}.",
