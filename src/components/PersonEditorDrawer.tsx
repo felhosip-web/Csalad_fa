@@ -245,6 +245,15 @@ export function PersonEditorDrawer({
       return;
     }
     const payload = skipDuplicateCheck && pending ? pending.payload : submittedPayload;
+    const submittedFormValues = {
+      fullName: payload.full_name,
+      birthName: payload.birth_name,
+      gender: payload.gender,
+      birthDate: payload.birth_date,
+      deathDate: payload.death_date,
+      isLiving: payload.is_living,
+      notes: payload.notes,
+    };
     const identityChanged =
       fullName !== savedBaseline.fullName ||
       birthName !== savedBaseline.birthName ||
@@ -271,7 +280,7 @@ export function PersonEditorDrawer({
       // Advance the baseline to the values actually persisted by the backend.
       // Fields edited while the request was pending remain untouched and are
       // now correctly considered unsaved against this new baseline.
-      setSavedBaseline({
+      const persistedValues = {
         fullName: response.person.full_name,
         birthName: response.person.birth_name,
         gender: response.person.gender,
@@ -279,7 +288,17 @@ export function PersonEditorDrawer({
         deathDate: formatHungarianDate(response.person.death_date),
         isLiving: response.person.is_living,
         notes: response.person.notes,
-      });
+      };
+      setSavedBaseline(persistedValues);
+      // Normalize fields that still match the submitted values. If the user
+      // edited a field while the request was pending, keep that newer draft.
+      setFullName((current) => current === submittedFormValues.fullName ? persistedValues.fullName : current);
+      setBirthName((current) => current === submittedFormValues.birthName ? persistedValues.birthName : current);
+      setGender((current) => current === submittedFormValues.gender ? persistedValues.gender : current);
+      setBirthDate((current) => current === submittedFormValues.birthDate ? persistedValues.birthDate : current);
+      setDeathDate((current) => current === submittedFormValues.deathDate ? persistedValues.deathDate : current);
+      setIsLiving((current) => current === submittedFormValues.isLiving ? persistedValues.isLiving : current);
+      setNotes((current) => current === submittedFormValues.notes ? persistedValues.notes : current);
       await onRefresh(person.id, 'A változások elmentve.');
     } catch (err) {
       onError(err, {
