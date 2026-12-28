@@ -1791,10 +1791,6 @@ def parse_gedcom_bytes(raw_bytes: bytes, *, override_tree_name: str | None = Non
             child_id = indi_xref_to_id.get(child_xref)
             if not child_id:
                 continue
-            if relation_only:
-                person_metadata[child_id].setdefault("relation_only_family_parents", {})[fam_xref] = [
-                    parent_id for parent_id in (p1_id, p2_id) if parent_id
-                ]
             c_sub = _child_map(chil_node)
             union_reference_nodes = c_sub.get("_FTREE_UNION", [])
             if len(union_reference_nodes) > 1 or (
@@ -1877,6 +1873,21 @@ def parse_gedcom_bytes(raw_bytes: bytes, *, override_tree_name: str | None = Non
                             "relation_type": rel_type,
                         }
                     )
+                    if relation_only:
+                        # Keep provenance only for the first accepted known
+                        # relationship. Placeholder and duplicate entries must
+                        # never claim ownership of its membership metadata.
+                        person_metadata[child_id].setdefault(
+                            "relation_only_family_parents", {}
+                        ).setdefault(
+                            fam_xref,
+                            [],
+                        )
+                        retained_parents = person_metadata[child_id][
+                            "relation_only_family_parents"
+                        ][fam_xref]
+                        if parent_id not in retained_parents:
+                            retained_parents.append(parent_id)
 
     extra_records = [
         _node_to_data(node)
