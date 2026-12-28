@@ -447,7 +447,8 @@ def export_gedcom_text(
                 "start_date": u.start_date,
                 "end_date": u.end_date,
                 "notes": u.notes,
-                "children": [],  # list of (child_id, relation_type)
+                "children": [],  # known parent-child links only
+                "unknown_slots": [],
                 "unknown_parent": False,
             }
         )
@@ -457,37 +458,28 @@ def export_gedcom_text(
     person_famc: dict[str, list[tuple[str, str]]] = {}
     person_fams: dict[str, list[str]] = {}
 
-    # Union-scoped slots live in their actual family record. The marker is
-    # child-specific, allowing a known parent and an unknown parent to coexist.
+    # Unknown-parent slots use a separate family-level extension. They are
+    # deliberately not emitted as ordinary CHIL records, because GEDCOM would
+    # otherwise assert parentage to every partner in the FAM record.
     for slot in unknown_slots:
         if slot.union_id and slot.union_id in union_to_fam_idx:
             fam_idx = union_to_fam_idx[slot.union_id]
-            existing_index = next(
-                (i for i, entry in enumerate(families[fam_idx]["children"]) if entry[0] == slot.child_id),
-                None,
-            )
-            if existing_index is None:
-                families[fam_idx]["children"].append((slot.child_id, slot.relation_type, [slot.relation_type], False))
-            else:
-                child_id, rel_type, unknown_types, has_known_relation = families[fam_idx]["children"][existing_index]
-                if slot.relation_type not in unknown_types:
-                    unknown_types = [*unknown_types, slot.relation_type]
-                families[fam_idx]["children"][existing_index] = (child_id, rel_type, unknown_types, has_known_relation)
-            continue
-
-        fam_idx = len(families)
-        families.append({
-            "xref": _allocate_xref(None, "F", fam_idx + 1, used_xrefs),
-            "union_id": None,
-            "partner1_id": None,
-            "partner2_id": None,
-            "status": "unknown",
-            "start_date": "",
-            "end_date": "",
-            "notes": "",
-            "children": [(slot.child_id, slot.relation_type, [slot.relation_type], False)],
-            "unknown_parent": True,
-        })
+        else:
+            fam_idx = len(families)
+            families.append({
+                "xref": _allocate_xref(None, "F", fam_idx + 1, used_xrefs),
+                "union_id": None,
+                "partner1_id": None,
+                "partner2_id": None,
+                "status": "unknown",
+                "start_date": "",
+                "end_date": "",
+                "notes": "",
+                "children": [],
+                "unknown_slots": [],
+                "unknown_parent": True,
+            })
+        families[fam_idx]["unknown_slots"].append((slot.child_id, slot.relation_type))
 
     # Pre-register FAMS for unions
     for fam in families:
@@ -496,13 +488,24 @@ def export_gedcom_text(
         if fam["partner2_id"]:
             person_fams.setdefault(fam["partner2_id"], []).append(fam["xref"])
 
+    known_parent_ids_by_child: dict[str, set[str]] = {}
+    for rel in relations:
+        known_parent_ids_by_child.setdefault(rel.child_id, set()).add(rel.parent_id)
+
+    def union_has_all_known_partners(union_id: str, child_id: str) -> bool:
+        union = union_by_id[union_id]
+        required = {person_id for person_id in (union.partner1_id, union.partner2_id) if person_id}
+        return bool(required) and required.issubset(known_parent_ids_by_child.get(child_id, set()))
+
     for rel in relations:
         target_union_id = rel.union_id if rel.union_id in union_to_fam_idx else None
+        if target_union_id is not None and not union_has_all_known_partners(target_union_id, rel.child_id):
+            target_union_id = None
         if target_union_id is None:
-            # Older relation rows may have no union_id even though their known
-            # parent is a partner of the union that owns this child's slot.
-            # Attach the known relationship to that FAM only when the match is
-            # unambiguous; never guess between multiple unions.
+            # A relation without an explicit union may join a union FAM only
+            # when all partners are independently known parents of this child.
+            # A partial known-parent + unknown-slot case stays a single-parent
+            # FAM plus a separate unknown-slot extension.
             candidate_union_ids = {
                 slot.union_id
                 for slot in unknown_slots
@@ -512,6 +515,7 @@ def export_gedcom_text(
                     union_by_id[slot.union_id].partner1_id,
                     union_by_id[slot.union_id].partner2_id,
                 )
+                and union_has_all_known_partners(slot.union_id, rel.child_id)
             }
             if len(candidate_union_ids) == 1:
                 target_union_id = next(iter(candidate_union_ids))
@@ -533,6 +537,7 @@ def export_gedcom_text(
                         "end_date": "",
                         "notes": "",
                         "children": [],
+                        "unknown_slots": [],
                         "unknown_parent": False,
                     }
                 )
@@ -554,14 +559,6 @@ def export_gedcom_text(
                     child_id, rel.relation_type, unknown_types, True
                 )
             person_famc.setdefault(rel.child_id, []).append((fam_xref, rel.relation_type))
-
-    # A slot-only child still needs one FAMC reference, but it must not be
-    # interpreted as a known parent-child relationship on import.
-    for fam in families:
-        fam_xref = fam["xref"]
-        for child_id, rel_type, unknown_types, has_known_relation in fam["children"]:
-            if unknown_types and not has_known_relation:
-                person_famc.setdefault(child_id, []).append((fam_xref, rel_type))
 
     person_by_id = {p.id: p for p in persons}
     sources_by_person: dict[str, list[PersonSourceLink]] = {}
@@ -741,16 +738,20 @@ def export_gedcom_text(
 
         for child_entry in fam["children"]:
             child_id, rel_type = child_entry[:2]
-            unknown_relation_types = child_entry[2] if len(child_entry) > 2 else []
-            has_known_relation = child_entry[3] if len(child_entry) > 3 else True
             if child_id in person_xref:
                 lines.append(f"1 CHIL {person_xref[child_id]}")
-                if has_known_relation:
-                    lines.append(f"2 _PEDI {rel_type}")
-                if unknown_relation_types:
-                    lines.append("2 _UNKP Y")
-                    for unknown_type in unknown_relation_types:
-                        lines.append(f"2 _UNKR {unknown_type}")
+                lines.append(f"2 _PEDI {rel_type}")
+
+        if fam.get("unknown_slots"):
+            lines.append("1 _UNKP Y")
+            slots_by_child: dict[str, list[str]] = {}
+            for child_id, unknown_type in fam["unknown_slots"]:
+                if child_id in person_xref:
+                    slots_by_child.setdefault(child_id, []).append(unknown_type)
+            for child_id, unknown_types in slots_by_child.items():
+                lines.append(f"2 CHIL {person_xref[child_id]}")
+                for unknown_type in unknown_types:
+                    lines.append(f"3 _UNKR {unknown_type}")
 
 
     for s in sources:
