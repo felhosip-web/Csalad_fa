@@ -293,7 +293,7 @@ export default function App() {
       if (personId === null) {
         setBundle(null);
         setEditorOpen(false);
-        setEditorDirty(false);
+        handleEditorDirtyChange(false);
         return;
       }
       if (openDrawer) {
@@ -348,7 +348,7 @@ export default function App() {
     setModalError(null);
     try {
       const res = await familyApi.undo();
-      setEditorDirty(false);
+      handleEditorDirtyChange(false);
       await loadSnapshot(selectedId ?? undefined, `Visszavonva: ${res.undone_label}`);
     } catch (err) {
       showError(err, {
@@ -396,7 +396,7 @@ export default function App() {
     if (!pendingNav) return;
     const nav = pendingNav;
     setPendingNav(null);
-    setEditorDirty(false);
+    handleEditorDirtyChange(false);
     if (nav.kind === 'tab') {
       setTab(nav.tab);
     } else {
@@ -563,7 +563,7 @@ export default function App() {
                   showCloseButton
                   onClose={() => {
                     setEditorOpen(false);
-                    setEditorDirty(false);
+                    handleEditorDirtyChange(false);
                   }}
                   onFocusOnTree={(id) => requestSelectPerson(id, false, true)}
                   onSelectPerson={(id) => void performSelectPerson(id, true, true)}
