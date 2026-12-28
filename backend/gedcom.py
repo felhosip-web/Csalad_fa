@@ -488,9 +488,6 @@ def export_gedcom_text(
             "children": [(slot.child_id, slot.relation_type, [slot.relation_type], False)],
             "unknown_parent": True,
         })
-        person_famc.setdefault(slot.child_id, []).append(
-            (families[fam_idx]["xref"], slot.relation_type)
-        )
 
     # Pre-register FAMS for unions
     for fam in families:
