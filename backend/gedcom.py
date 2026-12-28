@@ -1164,6 +1164,17 @@ def _validate_record_references(roots: list[_GedNode]) -> None:
                 f"A GEDCOM {family.xref} rekord érvénytelen _FTREE_LINK_ONLY jelölést tartalmaz.",
                 code="INVALID_GEDCOM_FAMILY",
             )
+        if relation_only_nodes:
+            unsupported_relation_only = [
+                child.tag for child in family.children
+                if child.tag not in {"HUSB", "WIFE", "CHIL", "_FTREE_LINK_ONLY"}
+            ]
+            if unsupported_relation_only:
+                raise PackageError(
+                    f"A GEDCOM {family.xref} relation-only rekordja nem támogatott metaadatot tartalmaz: {', '.join(unsupported_relation_only)}.",
+                    code="UNSUPPORTED_GEDCOM_FAMILY_METADATA",
+                    hint="A kapcsolat-only rekord metaadatait az import nem dobja el észrevétlenül.",
+                )
         status_nodes = single_values(family, "_USTAT")
         if status_nodes and status_nodes[0].value.strip().lower() not in ALLOWED_UNION_STATUSES:
             raise PackageError(
