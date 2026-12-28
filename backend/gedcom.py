@@ -1181,11 +1181,6 @@ def _validate_record_references(roots: list[_GedNode]) -> None:
             unsupported = [
                 child.tag for child in family.children
                 if child.tag != "CHIL"
-                and not (
-                    child.tag == "_UNKP"
-                    and child.value.strip().upper() == "Y"
-                    and not child.children
-                )
             ]
             for child_node in cmap.get("CHIL", []):
                 unsupported.extend(
@@ -1205,12 +1200,6 @@ def _validate_record_references(roots: list[_GedNode]) -> None:
                     f"A GEDCOM {family.xref} ismeretlen szülői családi rekordja nem támogatott metaadatot tartalmaz: {', '.join(unsupported)}.",
                     code="UNSUPPORTED_UNKNOWN_PARENT_METADATA",
                     hint="Az import nem dobja el észrevétlenül a családi jegyzeteket vagy egyedi mezőket.",
-                )
-            if unknown_parent and not any(child_unknown_flags):
-                raise PackageError(
-                    f"A GEDCOM {family.xref} parentless családi rekordja csak régi, családi szintű _UNKP Y jelölést tartalmaz; a gyermekhez rendelés nem egyértelmű.",
-                    code="AMBIGUOUS_UNKNOWN_PARENT_MARKER",
-                    hint="Használj gyermek-szintű CHIL/_UNKP Y jelölést, hogy az ismeretlen szülői hely pontosan visszaállítható legyen.",
                 )
         members: set[str] = set()
         for role, records in (("HUSB", husbands), ("WIFE", wives)):
