@@ -1776,7 +1776,12 @@ def parse_gedcom_bytes(raw_bytes: bytes, *, override_tree_name: str | None = Non
                 )
             relation_union_id = union_id
             if union_reference_nodes:
-                target_union_xref = pointer(union_reference_nodes[0].value, "CHIL/_FTREE_UNION")
+                target_union_xref = union_reference_nodes[0].value.strip()
+                if not _GEDCOM_POINTER_RE.fullmatch(target_union_xref):
+                    raise PackageError(
+                        f"A GEDCOM CHIL/_FTREE_UNION hivatkozás hibás formátumú: {target_union_xref!r}.",
+                        code="INVALID_GEDCOM_REFERENCE",
+                    )
                 relation_union_id = family_union_id_by_xref.get(target_union_xref)
                 if relation_union_id is None:
                     raise PackageError(
