@@ -538,6 +538,7 @@ def export_gedcom_text(
                         "children": [],
                         "unknown_slots": [],
                         "unknown_parent": False,
+                        "relation_only": True,
                     }
                 )
                 person_fams.setdefault(rel.parent_id, []).append(xref)
@@ -705,6 +706,8 @@ def export_gedcom_text(
             lines.append(f"1 HUSB {person_xref[husb_id]}")
         if wife_id and wife_id in person_xref:
             lines.append(f"1 WIFE {person_xref[wife_id]}")
+        if fam.get("relation_only"):
+            lines.append("1 _FTREE_LINK_ONLY Y")
 
         status = fam["status"]
         if status and status != "unknown":
@@ -1139,6 +1142,19 @@ def _validate_record_references(roots: list[_GedNode]) -> None:
                         f"A GEDCOM {family.xref} rekord érvénytelen {event_tag}/DATE mezőt tartalmaz.",
                         code="INVALID_GEDCOM_DATE",
                     )
+        relation_only_nodes = cmap.get("_FTREE_LINK_ONLY", [])
+        if relation_only_nodes and (
+            len(relation_only_nodes) != 1
+            or relation_only_nodes[0].value.strip().upper() != "Y"
+            or bool(husbands) == bool(wives)
+            or cmap.get("MARR")
+            or cmap.get("DIV")
+            or cmap.get("_USTAT")
+        ):
+            raise PackageError(
+                f"A GEDCOM {family.xref} rekord érvénytelen _FTREE_LINK_ONLY jelölést tartalmaz.",
+                code="INVALID_GEDCOM_FAMILY",
+            )
         status_nodes = single_values(family, "_USTAT")
         if status_nodes and status_nodes[0].value.strip().lower() not in ALLOWED_UNION_STATUSES:
             raise PackageError(
@@ -1645,7 +1661,8 @@ def parse_gedcom_bytes(raw_bytes: bytes, *, override_tree_name: str | None = Non
         )[:2000]
 
         union_id: str | None = None
-        if p1_id:
+        relation_only = bool(cmap.get("_FTREE_LINK_ONLY"))
+        if p1_id and not relation_only:
             union_id = f"ged_uni_{len(unions) + 1}"
             unions.append(
                 {
