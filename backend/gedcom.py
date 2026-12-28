@@ -552,11 +552,11 @@ def export_gedcom_text(
                 None,
             )
             if existing_index is None:
-                families[fam_idx]["children"].append((rel.child_id, rel.relation_type, [], True))
+                families[fam_idx]["children"].append((rel.child_id, rel.relation_type, [], True, rel.union_id))
             else:
-                child_id, _old_relation_type, unknown_types, _has_known_relation = families[fam_idx]["children"][existing_index]
+                child_id, _old_relation_type, unknown_types, _has_known_relation, _old_union_id = families[fam_idx]["children"][existing_index]
                 families[fam_idx]["children"][existing_index] = (
-                    child_id, rel.relation_type, unknown_types, True
+                    child_id, rel.relation_type, unknown_types, True, rel.union_id
                 )
             person_famc.setdefault(rel.child_id, []).append((fam_xref, rel.relation_type))
 
@@ -740,9 +740,18 @@ def export_gedcom_text(
 
         for child_entry in fam["children"]:
             child_id, rel_type = child_entry[:2]
+            relation_union_id = child_entry[4] if len(child_entry) > 4 else None
             if child_id in person_xref:
                 lines.append(f"1 CHIL {person_xref[child_id]}")
                 lines.append(f"2 _PEDI {rel_type}")
+                if fam.get("relation_only") and relation_union_id:
+                    target_idx = union_to_fam_idx.get(relation_union_id)
+                    if target_idx is None:
+                        raise PackageError(
+                            "A GEDCOM export nem tudja feloldani a szülőkapcsolat unióját.",
+                            code="UNRESOLVED_GEDCOM_REFERENCE",
+                        )
+                    lines.append(f"2 _FTREE_UNION {families[target_idx]['xref']}")
 
         if fam.get("unknown_slots"):
             lines.append("1 _UNKPS Y")
