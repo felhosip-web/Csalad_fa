@@ -284,8 +284,8 @@ def create_unknown_parent_slot(payload: dict[str, Any] = Body(...)) -> dict[str,
 
 
 @app.delete("/api/unknown-parent-slots/{slot_id}")
-def delete_unknown_parent_slot(slot_id: str) -> dict[str, Any]:
-    return service.delete_unknown_parent_slot(slot_id)
+def delete_unknown_parent_slot(slot_id: str, payload: dict[str, Any] = Body(...)) -> dict[str, Any]:
+    return service.delete_unknown_parent_slot(slot_id, str(payload.get("expected_workspace_revision") or ""))
 
 
 @app.post("/api/unknown-parent-slots/{slot_id}/resolve")
