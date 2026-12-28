@@ -1368,20 +1368,21 @@ class SchemaAndServiceTests(unittest.TestCase):
     def test_failed_unknown_slot_mutations_do_not_change_undo_history(self) -> None:
         child = self.service.create_person({"full_name": "Undo teszt gyermek"})
         parent = self.service.create_person({"full_name": "Undo teszt szülő"})
-        slot = self.service.add_unknown_parent_slot({"expected_workspace_revision": self.service.get_tree_snapshot()["workspace_revision"], "child_id": child["id"]})
+        revision = self.service.get_tree_snapshot()["workspace_revision"]
+        slot = self.service.add_unknown_parent_slot({"expected_workspace_revision": revision, "child_id": child["id"]})
 
         operations = [
             (
                 "create_unknown_parent_slot",
-                lambda: self.service.add_unknown_parent_slot({"expected_workspace_revision": self.service.get_tree_snapshot()["workspace_revision"], "child_id": child["id"], "relation_type": "foster"}),
+                lambda: self.service.add_unknown_parent_slot({"expected_workspace_revision": revision, "child_id": child["id"], "relation_type": "foster"}),
             ),
             (
                 "delete_unknown_parent_slot",
-                lambda: self.service.delete_unknown_parent_slot(slot["id"], self.service.get_tree_snapshot()["workspace_revision"]),
+                lambda: self.service.delete_unknown_parent_slot(slot["id"], revision),
             ),
             (
                 "upsert_parent_child",
-                lambda: self.service.resolve_unknown_parent_slot(slot["id"], {"expected_workspace_revision": self.service.get_tree_snapshot()["workspace_revision"], "parent_id": parent["id"]}),
+                lambda: self.service.resolve_unknown_parent_slot(slot["id"], {"expected_workspace_revision": revision, "parent_id": parent["id"]}),
             ),
         ]
         for method_name, operation in operations:
@@ -1640,10 +1641,10 @@ class SchemaAndServiceTests(unittest.TestCase):
     def test_legacy_ftree_link_only_y_remains_opaque_and_keeps_union(self) -> None:
         raw = (
             GEDCOM_HEADER
-            + "0 @I1@ INDI\\n1 NAME Parent /Legacy/\\n"
-            + "0 @I2@ INDI\\n1 NAME Child /Legacy/\\n"
-            + "0 @F1@ FAM\\n1 HUSB @I1@\\n1 CHIL @I2@\\n"
-            + "1 _FTREE_LINK_ONLY Y\\n0 TRLR\\n"
+            + "0 @I1@ INDI\n1 NAME Parent /Legacy/\n"
+            + "0 @I2@ INDI\n1 NAME Child /Legacy/\n"
+            + "0 @F1@ FAM\n1 HUSB @I1@\n1 CHIL @I2@\n"
+            + "1 _FTREE_LINK_ONLY Y\n0 TRLR\n"
         ).encode("utf-8")
         restored = FamilyTreeService(Path(self.tmp.name) / "legacy-link-only-y")
         restored.import_gedcom(raw)
@@ -1660,10 +1661,10 @@ class SchemaAndServiceTests(unittest.TestCase):
     def test_new_relation_only_marker_v2_does_not_create_union(self) -> None:
         raw = (
             GEDCOM_HEADER
-            + "0 @I1@ INDI\\n1 NAME Parent /Link/\\n"
-            + "0 @I2@ INDI\\n1 NAME Child /Link/\\n"
-            + "0 @F1@ FAM\\n1 HUSB @I1@\\n1 _FTREE_LINK_ONLY 2\\n"
-            + "1 CHIL @I2@\\n2 _PEDI biological\\n0 TRLR\\n"
+            + "0 @I1@ INDI\n1 NAME Parent /Link/\n"
+            + "0 @I2@ INDI\n1 NAME Child /Link/\n"
+            + "0 @F1@ FAM\n1 HUSB @I1@\n1 _FTREE_LINK_ONLY 2\n"
+            + "1 CHIL @I2@\n2 _PEDI biological\n0 TRLR\n"
         ).encode("utf-8")
         restored = FamilyTreeService(Path(self.tmp.name) / "relation-only-v2")
         restored.import_gedcom(raw)
@@ -3431,7 +3432,7 @@ class HTTPServerIntegrationTests(unittest.TestCase):
         status, created = self._req(
             "POST",
             "/api/unknown-parent-slots",
-            {"child_id": child["id"], "relation_type": "biological"},
+            {"child_id": child["id"], "relation_type": "biological", "expected_workspace_revision": self.service.get_tree_snapshot()["workspace_revision"]},
         )
         self.assertEqual(status, 201)
         slot_id = created["unknown_parent_slot"]["id"]
@@ -3439,7 +3440,7 @@ class HTTPServerIntegrationTests(unittest.TestCase):
         status, resolved = self._req(
             "POST",
             f"/api/unknown-parent-slots/{slot_id}/resolve",
-            {"parent_id": parent["id"]},
+            {"parent_id": parent["id"], "expected_workspace_revision": self.service.get_tree_snapshot()["workspace_revision"]},
         )
         self.assertEqual(status, 200)
         self.assertEqual(resolved["relation"]["parent_id"], parent["id"])
@@ -3447,12 +3448,12 @@ class HTTPServerIntegrationTests(unittest.TestCase):
         status, created_again = self._req(
             "POST",
             "/api/unknown-parent-slots",
-            {"child_id": child["id"], "relation_type": "adoptive"},
+            {"child_id": child["id"], "relation_type": "adoptive", "expected_workspace_revision": self.service.get_tree_snapshot()["workspace_revision"]},
         )
         self.assertEqual(status, 201)
         second_slot_id = created_again["unknown_parent_slot"]["id"]
         status, deleted = self._req(
-            "DELETE", f"/api/unknown-parent-slots/{second_slot_id}"
+            "DELETE", f"/api/unknown-parent-slots/{second_slot_id}", {"expected_workspace_revision": self.service.get_tree_snapshot()["workspace_revision"]}
         )
         self.assertEqual(status, 200)
         self.assertEqual(deleted["deleted"]["id"], second_slot_id)
@@ -3599,7 +3600,7 @@ class HTTPServerIntegrationTests(unittest.TestCase):
         self.assertEqual(status, 200)
         self.assertEqual(ver["backend_version"], BACKEND_VERSION)
         self.assertEqual(ver["schema_version"], CURRENT_SCHEMA_VERSION)
-        self.assertEqual(ver["api_contract_version"], 2)
+        self.assertEqual(ver["api_contract_version"], 3)
 
         # 404 returns structured ok:false Hungarian error
         status, not_found = self._req("GET", "/api/ismeretlen-veg-pont")
