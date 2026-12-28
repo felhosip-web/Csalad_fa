@@ -1467,6 +1467,18 @@ class SchemaAndServiceTests(unittest.TestCase):
                 ensure_schema(conn)
         finally:
             conn.close()
+ 
+    def test_partnered_family_non_y_unkp_remains_opaque_metadata(self) -> None:
+        raw = (
+            GEDCOM_HEADER
+            + "0 @I1@ INDI\\n1 NAME Parent /Example/\\n1 SEX M\\n"
+            + "0 @I2@ INDI\\n1 NAME Child /Example/\\n"
+            + "0 @F1@ FAM\\n1 HUSB @I1@\\n1 CHIL @I2@\\n1 _UNKP N\\n0 TRLR\\n"
+        ).encode("utf-8")
+        imported = FamilyTreeService(Path(self.tmp.name) / "opaque-unkp")
+        imported.import_gedcom(raw)
+        self.assertEqual(imported.get_tree_snapshot()["unknown_parent_slots"], [])
+        self.assertIn("1 _UNKP N", imported.export_gedcom())
 
 
 class WorkspaceAtomicityTests(unittest.TestCase):

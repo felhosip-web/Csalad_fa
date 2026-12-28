@@ -1109,15 +1109,21 @@ def _validate_record_references(roots: list[_GedNode]) -> None:
                 f"A GEDCOM {family.xref} rekord ismeretlen union állapotot tartalmaz.",
                 code="INVALID_GEDCOM_FAMILY",
             )
-        unknown_parent_nodes = single_values(family, "_UNKP")
-        unknown_parent = bool(unknown_parent_nodes and unknown_parent_nodes[0].value.strip().upper() == "Y")
-        if unknown_parent_nodes and not unknown_parent:
-            raise PackageError("A GEDCOM _UNKP mező értéke csak Y lehet.", code="INVALID_GEDCOM_FAMILY")
+        family_unknown_markers = [
+            marker for marker in cmap.get("_UNKP", [])
+            if marker.value.strip().upper() == "Y"
+        ]
+        if len(family_unknown_markers) > 1:
+            raise PackageError("A GEDCOM családi rekord ismétlődő _UNKP Y mezőt tartalmaz.", code="INVALID_GEDCOM_FAMILY")
+        unknown_parent = bool(family_unknown_markers)
         child_unknown_flags: list[bool] = []
         for child_node in cmap.get("CHIL", []):
-            child_markers = single_values(child_node, "_UNKP")
-            if len(child_markers) > 1 or (child_markers and child_markers[0].value.strip().upper() != "Y"):
-                raise PackageError("A GEDCOM CHIL/_UNKP mező értéke csak egyszer és Y lehet.", code="INVALID_GEDCOM_FAMILY")
+            child_markers = [
+                marker for marker in _child_map(child_node).get("_UNKP", [])
+                if marker.value.strip().upper() == "Y"
+            ]
+            if len(child_markers) > 1:
+                raise PackageError("A GEDCOM CHIL rekord ismétlődő _UNKP Y mezőt tartalmaz.", code="INVALID_GEDCOM_FAMILY")
             child_unknown_flags.append(bool(child_markers))
         has_unknown_parent = unknown_parent or any(child_unknown_flags)
         if not husbands and not wives and not has_unknown_parent:
@@ -1469,9 +1475,12 @@ def parse_gedcom_bytes(raw_bytes: bytes, *, override_tree_name: str | None = Non
         if node.tag != "FAM":
             continue
         cmap = _child_map(node)
-        unknown_parent_nodes = cmap.get("_UNKP", [])
+        unknown_parent_nodes = [
+            marker for marker in cmap.get("_UNKP", [])
+            if marker.value.strip().upper() == "Y"
+        ]
         if len(unknown_parent_nodes) > 1:
-            raise PackageError("A GEDCOM családi rekord ismétlődő _UNKP mezőt tartalmaz.", code="INVALID_GEDCOM_FAMILY")
+            raise PackageError("A GEDCOM családi rekord ismétlődő _UNKP Y mezőt tartalmaz.", code="INVALID_GEDCOM_FAMILY")
         for tag in ("MARR", "DIV", "_USTAT"):
             if len(cmap.get(tag, [])) > 1:
                 raise PackageError(
@@ -1538,7 +1547,8 @@ def parse_gedcom_bytes(raw_bytes: bytes, *, override_tree_name: str | None = Non
                 "extra_structures": [
                     _node_to_data(child)
                     for child in node.children
-                    if child.tag not in {"HUSB", "WIFE", "CHIL", "MARR", "DIV", "NOTE", "_USTAT", "_UNKP"}
+                    if child.tag not in {"HUSB", "WIFE", "CHIL", "MARR", "DIV", "NOTE", "_USTAT"}
+                    and not (child.tag == "_UNKP" and child.value.strip().upper() == "Y")
                 ]
                 + [
                     _node_to_data(extra_event)
