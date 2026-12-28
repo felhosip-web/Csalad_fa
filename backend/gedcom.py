@@ -1685,7 +1685,7 @@ def parse_gedcom_bytes(raw_bytes: bytes, *, override_tree_name: str | None = Non
         fam_xref = node.xref or ""
         for marker in unknown_parent_nodes:
             for slot_child in marker.children:
-                child_id = indi_xref_to_id[pointer(slot_child.value, "_UNKP/CHIL")]
+                child_id = indi_xref_to_id[slot_child.value.strip()]
                 relation_types = [
                     _normalize_gedcom_relation(item.value, "_UNKP/CHIL/_UNKR")
                     for item in slot_child.children
