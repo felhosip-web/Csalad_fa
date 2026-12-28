@@ -1365,6 +1365,38 @@ class SchemaAndServiceTests(unittest.TestCase):
         self.assertEqual(len(self.service.get_tree_snapshot()["unknown_parent_slots"]), 1)
         self.assertEqual(len(self.service.get_tree_snapshot()["parent_child"]), 0)
 
+    def test_failed_unknown_slot_mutations_do_not_change_undo_history(self) -> None:
+        child = self.service.create_person({"full_name": "Undo teszt gyermek"})
+        parent = self.service.create_person({"full_name": "Undo teszt szülő"})
+        slot = self.service.add_unknown_parent_slot({"child_id": child["id"]})
+
+        operations = [
+            (
+                "create_unknown_parent_slot",
+                lambda: self.service.add_unknown_parent_slot({"child_id": child["id"], "relation_type": "foster"}),
+            ),
+            (
+                "delete_unknown_parent_slot",
+                lambda: self.service.delete_unknown_parent_slot(slot["id"]),
+            ),
+            (
+                "upsert_parent_child",
+                lambda: self.service.resolve_unknown_parent_slot(slot["id"], {"parent_id": parent["id"]}),
+            ),
+        ]
+        for method_name, operation in operations:
+            with self.subTest(operation=method_name):
+                original_history = [mock.sentinel.oldest] * MAX_UNDO_STEPS
+                self.service._undo_stack = list(original_history)
+                with mock.patch.object(
+                    FamilyRepository,
+                    method_name,
+                    side_effect=sqlite3.OperationalError("database or disk is full"),
+                ):
+                    with self.assertRaises(sqlite3.OperationalError):
+                        operation()
+                self.assertEqual(self.service._undo_stack, original_history)
+
     def test_unknown_parent_slot_gedcom_roundtrip(self) -> None:
         child = self.service.create_person({"full_name": "GEDCOM ismeretlen szülő gyermeke"})
         self.service.add_unknown_parent_slot({"child_id": child["id"]})
