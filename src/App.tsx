@@ -552,7 +552,7 @@ export default function App() {
                 unknownParentSlots={snapshot.unknown_parent_slots ?? []}
                 onAddUnknownParent={async (childId) => {
                   try {
-                    await familyApi.createUnknownParentSlot({ child_id: childId });
+                    await familyApi.createUnknownParentSlot({ child_id: childId }, snapshot.workspace_revision);
                     // Slot creation only changes snapshot state. Never replace
                     // the selected editor bundle as part of this refresh.
                     await loadSnapshot(childId, 'Ismeretlen szülő rögzítve.', search, true);
