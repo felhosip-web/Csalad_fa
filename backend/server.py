@@ -583,7 +583,8 @@ class FamilyTreeRequestHandler(BaseHTTPRequestHandler):
 
         if len(parts) == 3 and parts[:2] == ["api", "unknown-parent-slots"]:
             slot_id = unquote(parts[2])
-            self._send_json(200, self.service.delete_unknown_parent_slot(slot_id))
+            payload = self._read_json()
+            self._send_json(200, self.service.delete_unknown_parent_slot(slot_id, str(payload.get("expected_workspace_revision") or "")))
             return
 
         if len(parts) == 4 and parts[:2] == ["api", "relations"]:
