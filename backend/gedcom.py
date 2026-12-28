@@ -1238,7 +1238,7 @@ def _validate_record_references(roots: list[_GedNode]) -> None:
                         and nested.value.strip().upper() == "Y"
                         and not nested.children
                     )
-                    or (nested.tag in {"_UNKR", "_PEDI"} and not nested.children)
+                    or (nested.tag in {"_UNKR", "_PEDI", "_FTREE_UNION"} and not nested.children)
                 )
             ]
             if unsupported_child_metadata:
@@ -1275,7 +1275,7 @@ def _validate_record_references(roots: list[_GedNode]) -> None:
                             and nested.value.strip().upper() == "Y"
                             and not nested.children
                         )
-                        or (nested.tag in {"_UNKR", "_PEDI"} and not nested.children)
+                        or (nested.tag in {"_UNKR", "_PEDI", "_FTREE_UNION"} and not nested.children)
                     )
                 )
             if unsupported:
@@ -1616,6 +1616,28 @@ def parse_gedcom_bytes(raw_bytes: bytes, *, override_tree_name: str | None = Non
     unknown_parent_slots: list[dict[str, Any]] = []
     seen_rel: set[tuple[str, str]] = set()
 
+    # Pre-assign stable IDs to real FAM union records so relation-only
+    # families can preserve an explicit link back to their original union.
+    family_union_id_by_xref: dict[str, str] = {}
+    family_union_partners_by_xref: dict[str, set[str]] = {}
+    for family_node in roots:
+        if family_node.tag != "FAM":
+            continue
+        family_map = _child_map(family_node)
+        if family_map.get("_FTREE_LINK_ONLY"):
+            continue
+        husband_ref = family_map["HUSB"][0].value.strip() if family_map.get("HUSB") else ""
+        wife_ref = family_map["WIFE"][0].value.strip() if family_map.get("WIFE") else ""
+        first_parent = indi_xref_to_id.get(husband_ref)
+        second_parent = indi_xref_to_id.get(wife_ref)
+        if first_parent is None and second_parent is not None:
+            first_parent, second_parent = second_parent, None
+        if first_parent and family_node.xref:
+            family_union_id_by_xref[family_node.xref] = f"ged_uni_{len(family_union_id_by_xref) + 1}"
+            family_union_partners_by_xref[family_node.xref] = {
+                parent_id for parent_id in (first_parent, second_parent) if parent_id
+            }
+
     for node in roots:
         if node.tag != "FAM":
             continue
@@ -1672,7 +1694,12 @@ def parse_gedcom_bytes(raw_bytes: bytes, *, override_tree_name: str | None = Non
         union_id: str | None = None
         relation_only = bool(cmap.get("_FTREE_LINK_ONLY"))
         if p1_id and not relation_only:
-            union_id = f"ged_uni_{len(unions) + 1}"
+            union_id = family_union_id_by_xref.get(node.xref or "")
+            if union_id is None:
+                raise PackageError(
+                    f"A GEDCOM {node.xref} családi rekord unióazonosítója nem állítható elő.",
+                    code="INVALID_GEDCOM_FAMILY",
+                )
             unions.append(
                 {
                     "id": union_id,
@@ -1728,6 +1755,29 @@ def parse_gedcom_bytes(raw_bytes: bytes, *, override_tree_name: str | None = Non
             if not child_id:
                 continue
             c_sub = _child_map(chil_node)
+            union_reference_nodes = c_sub.get("_FTREE_UNION", [])
+            if len(union_reference_nodes) > 1 or (
+                union_reference_nodes and not relation_only
+            ):
+                raise PackageError(
+                    f"A GEDCOM {fam_xref} CHIL rekordja érvénytelen _FTREE_UNION hivatkozást tartalmaz.",
+                    code="INVALID_GEDCOM_FAMILY",
+                )
+            relation_union_id = union_id
+            if union_reference_nodes:
+                target_union_xref = pointer(union_reference_nodes[0].value, "CHIL/_FTREE_UNION")
+                relation_union_id = family_union_id_by_xref.get(target_union_xref)
+                if relation_union_id is None:
+                    raise PackageError(
+                        f"A GEDCOM CHIL rekord feloldhatatlan unióhivatkozást tartalmaz: {target_union_xref}.",
+                        code="UNRESOLVED_GEDCOM_REFERENCE",
+                    )
+                target_partners = family_union_partners_by_xref[target_union_xref]
+                if not ({p1_id, p2_id} - {None}) & target_partners:
+                    raise PackageError(
+                        "A GEDCOM CHIL/_FTREE_UNION hivatkozás olyan unióra mutat, amelynek a szülője nem tagja.",
+                        code="INVALID_GEDCOM_FAMILY",
+                    )
             pedi_nodes = c_sub.get("_PEDI", [])
             if pedi_nodes:
                 rel_type = _normalize_gedcom_relation(
@@ -1777,7 +1827,7 @@ def parse_gedcom_bytes(raw_bytes: bytes, *, override_tree_name: str | None = Non
                         {
                             "child_id": child_id,
                             "parent_id": parent_id,
-                            "union_id": union_id,
+                            "union_id": relation_union_id,
                             "relation_type": rel_type,
                         }
                     )
