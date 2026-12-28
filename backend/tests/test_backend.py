@@ -1357,7 +1357,7 @@ class SchemaAndServiceTests(unittest.TestCase):
 
         parent = self.service.create_person({"full_name": "Később azonosított szülő"})
         resolved = self.service.resolve_unknown_parent_slot(
-            slot["id"], {"parent_id": parent["id"]}
+            slot["id"], {"expected_workspace_revision": self.service.get_tree_snapshot()["workspace_revision"], "parent_id": parent["id"]}
         )
         self.assertEqual(resolved["relation"]["parent_id"], parent["id"])
         self.assertEqual(self.service.get_tree_snapshot()["unknown_parent_slots"], [])
