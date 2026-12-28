@@ -66,7 +66,43 @@ async function parseErrorResponse(res: Response): Promise<ApiError> {
   return new ApiError(msg, res.status, code, hint);
 }
 
+async function assertMutationCompatibility(): Promise<void> {
+  let versionResponse: Response;
+  try {
+    versionResponse = await fetch('/api/version', { cache: 'no-store' });
+  } catch {
+    throw new ApiError(
+      'A háttérprogram verziója nem ellenőrizhető; az adatvédelmi és kompatibilitási biztonság érdekében a módosítás leállt.',
+      0,
+      'BACKEND_VERSION_UNAVAILABLE',
+    );
+  }
+  if (!versionResponse.ok) {
+    throw new ApiError(
+      'A háttérprogram verziója nem ellenőrizhető; a módosítás leállt.',
+      versionResponse.status,
+      'BACKEND_VERSION_UNAVAILABLE',
+    );
+  }
+  const versionData = await versionResponse.json().catch(() => null);
+  if (
+    !versionData ||
+    versionData.api_contract_version !== __API_CONTRACT_VERSION__
+  ) {
+    throw new ApiError(
+      'Nem kompatibilis háttérprogram. A művelet nem került elküldésre.',
+      409,
+      'INCOMPATIBLE_API_CONTRACT',
+    );
+  }
+}
+
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
+  const method = (init?.method || 'GET').toUpperCase();
+  if (!['GET', 'HEAD', 'OPTIONS'].includes(method)) {
+    await assertMutationCompatibility();
+  }
+
   let res: Response;
   try {
     res = await fetch(path, init);
