@@ -1393,16 +1393,19 @@ class SchemaAndServiceTests(unittest.TestCase):
         union_a = self.service.create_union({"partner1_id": parent_a["id"], "partner2_id": parent_b["id"], "status": "partner"})
         union_b = self.service.create_union({"partner1_id": parent_a["id"], "partner2_id": parent_c["id"], "status": "partner"})
         self.service.add_unknown_parent_slot({"child_id": child["id"], "union_id": union_a["id"], "relation_type": "adoptive"})
+        self.service.add_unknown_parent_slot({"child_id": child["id"], "union_id": union_a["id"], "relation_type": "foster"})
         self.service.add_unknown_parent_slot({"child_id": child["id"], "union_id": union_b["id"], "relation_type": "adoptive"})
         exported = self.service.export_gedcom()
         self.assertEqual(exported.count("2 _UNKP Y"), 2)
+        self.assertEqual(exported.count("2 _UNKR "), 3)
         restored = FamilyTreeService(Path(self.tmp.name) / "unknown-parent-union-gedcom")
         restored.import_gedcom(exported.encode("utf-8"))
         snapshot = restored.get_tree_snapshot()
         slots = snapshot["unknown_parent_slots"]
-        self.assertEqual(len(slots), 2)
+        self.assertEqual(len(slots), 3)
         self.assertEqual(len({slot["union_id"] for slot in slots}), 2)
         self.assertTrue(all(slot["union_id"] for slot in slots))
+        self.assertEqual({slot["relation_type"] for slot in slots}, {"adoptive", "foster"})
         self.assertEqual({union["id"] for union in snapshot["unions"]}, {slot["union_id"] for slot in slots})
 
     def test_union_delete_keeps_multiple_slots_and_database_integrity(self) -> None:
