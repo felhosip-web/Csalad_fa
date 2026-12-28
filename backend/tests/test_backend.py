@@ -1787,7 +1787,7 @@ class SchemaAndServiceTests(unittest.TestCase):
         self.assertEqual(exported.count("1 FAMC "), 1)
         child_family = next(
             record for record in exported.split("0 @")[1:]
-            if " FAM\\n" in record and "1 CHIL @I3@" in record
+            if " FAM\n" in record and "1 CHIL @I3@" in record
         )
         self.assertIn("1 HUSB @I1@", child_family)
         self.assertNotIn("1 WIFE @I2@", child_family)
