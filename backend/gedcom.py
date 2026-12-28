@@ -712,7 +712,7 @@ def export_gedcom_text(
         if wife_id and wife_id in person_xref:
             lines.append(f"1 WIFE {person_xref[wife_id]}")
         if fam.get("relation_only"):
-            lines.append("1 _FTREE_LINK_ONLY Y")
+            lines.append("1 _FTREE_LINK_ONLY 2")
 
         status = fam["status"]
         if status and status != "unknown":
@@ -1156,7 +1156,7 @@ def _validate_record_references(roots: list[_GedNode]) -> None:
                         f"A GEDCOM {family.xref} rekord érvénytelen {event_tag}/DATE mezőt tartalmaz.",
                         code="INVALID_GEDCOM_DATE",
                     )
-        relation_only_nodes = cmap.get("_FTREE_LINK_ONLY", [])
+        relation_only_nodes = [node for node in cmap.get("_FTREE_LINK_ONLY", []) if node.value.strip() == "2"]
         if relation_only_nodes and (
             len(relation_only_nodes) != 1
             or relation_only_nodes[0].value.strip().upper() != "Y"
@@ -1641,7 +1641,7 @@ def parse_gedcom_bytes(raw_bytes: bytes, *, override_tree_name: str | None = Non
         if family_node.tag != "FAM":
             continue
         family_map = _child_map(family_node)
-        if family_map.get("_FTREE_LINK_ONLY"):
+        if any(marker.value.strip() == "2" for marker in family_map.get("_FTREE_LINK_ONLY", [])):
             continue
         husband_ref = family_map["HUSB"][0].value.strip() if family_map.get("HUSB") else ""
         wife_ref = family_map["WIFE"][0].value.strip() if family_map.get("WIFE") else ""
@@ -1709,7 +1709,7 @@ def parse_gedcom_bytes(raw_bytes: bytes, *, override_tree_name: str | None = Non
         )[:2000]
 
         union_id: str | None = None
-        relation_only = bool(cmap.get("_FTREE_LINK_ONLY"))
+        relation_only = any(marker.value.strip() == "2" for marker in cmap.get("_FTREE_LINK_ONLY", []))
         if p1_id and not relation_only:
             union_id = family_union_id_by_xref.get(node.xref or "")
             if union_id is None:
