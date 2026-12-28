@@ -136,12 +136,16 @@ export function PersonEditorDrawer({
     };
   } | null>(null);
   const saveContextRef = useRef({ personId: person.id, generation: 0 });
-  if (saveContextRef.current.personId !== person.id) {
-    saveContextRef.current = {
-      personId: person.id,
-      generation: saveContextRef.current.generation + 1,
-    };
-  }
+  const saveInFlightPersonIdsRef = useRef(new Set<string>());
+  useLayoutEffect(() => {
+    if (saveContextRef.current.personId !== person.id) {
+      saveContextRef.current = {
+        personId: person.id,
+        generation: saveContextRef.current.generation + 1,
+      };
+    }
+    setSaving(saveInFlightPersonIdsRef.current.has(person.id));
+  }, [person.id]);
 
   // Forrás hozzáadása űrlap állapot
   const [addingSource, setAddingSource] = useState(false);
@@ -166,7 +170,7 @@ export function PersonEditorDrawer({
   }, [initialValues]);
 
   useEffect(() => {
-    setSaving(false);
+    setSaving(saveInFlightPersonIdsRef.current.has(person.id));
     setAddingSource(false);
     setDuplicateMatches(null);
     setSourceMode('new');
@@ -237,8 +241,9 @@ export function PersonEditorDrawer({
   }, [confirmState, duplicateMatches, onClose, requestClose, saving, showCloseButton]);
 
   async function savePerson(skipDuplicateCheck = false) {
-    const saveContext = saveContextRef.current;
     const submittedPersonId = person.id;
+    if (saveInFlightPersonIdsRef.current.has(submittedPersonId)) return;
+    const saveContext = saveContextRef.current;
     const submittedPayload = {
       full_name: fullName,
       birth_name: birthName,
@@ -283,10 +288,16 @@ export function PersonEditorDrawer({
       }
     }
 
+    saveInFlightPersonIdsRef.current.add(submittedPersonId);
     setSaving(true);
     try {
       const response = await familyApi.updatePerson(submittedPersonId, payload);
-      if (saveContextRef.current !== saveContext) return;
+      if (saveContextRef.current !== saveContext) {
+        // The write committed, but another person is currently displayed.
+        // Refresh the shared workspace without navigating away from that person.
+        await onRefresh(undefined, 'A korábbi személy mentése befejeződött; az adatok frissültek.');
+        return;
+      }
       pendingDuplicatePayloadRef.current = null;
       // Advance the baseline to the values actually persisted by the backend.
       // Fields edited while the request was pending remain untouched and are
@@ -319,7 +330,8 @@ export function PersonEditorDrawer({
         });
       }
     } finally {
-      if (saveContextRef.current === saveContext) setSaving(false);
+      saveInFlightPersonIdsRef.current.delete(submittedPersonId);
+      if (saveContextRef.current.personId === submittedPersonId) setSaving(false);
     }
   }
 
