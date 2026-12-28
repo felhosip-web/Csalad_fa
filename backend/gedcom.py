@@ -1144,7 +1144,11 @@ def _validate_record_references(roots: list[_GedNode]) -> None:
                 code="INVALID_GEDCOM_FAMILY",
             )
         if not husbands and not wives and has_unknown_parent:
-            unsupported = [child.tag for child in family.children if child.tag not in {"CHIL", "_UNKP"}]
+            unsupported = [
+                child.tag for child in family.children
+                if child.tag != "CHIL"
+                and not (child.tag == "_UNKP" and child.value.strip().upper() == "Y")
+            ]
             if unsupported:
                 raise PackageError(
                     f"A GEDCOM {family.xref} ismeretlen szülői családi rekordja nem támogatott metaadatot tartalmaz: {', '.join(unsupported)}.",
