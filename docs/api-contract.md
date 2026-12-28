@@ -5,6 +5,8 @@ Alapértelmezett helyi cím: `http://127.0.0.1:8001` (vagy a Vite/Express proxy-
 ## Rendszer és Csomagkezelés
 
 - `GET /api/health` — Szerver állapot, SQLite motor és `pillow_available` jelző.
+- `GET /api/version` — `backend_version`, `schema_version` és `api_contract_version`. A frontend az első adatlekérés előtt ellenőrzi az API-szerződés verzióját; eltérés vagy hiányzó verzió-végpont esetén nem tölti be és nem módosítja a családfa-adatokat.
+- A backend és a frontend külön SemVer-verziót kap (`backend/version.py`, illetve `package.json`). A verziószámok eltérhetnek, a futásidejű kompatibilitást az `api_contract_version` határozza meg. API-törő változáskor ezt a szerződésverziót kell növelni.
 - `GET /api/tree?search=...` — Teljes családfa pillanatkép (`meta`, `persons`, `unions`, `parent_child`, `unknown_parent_slots`). Az utóbbiak név nélküli, explicit ismeretlen szülői helyek, nem személyrekordok.
 - `PATCH /api/tree/meta` — `{ "tree_name": "..." }` — Családfa nevének módosítása.
 - `GET /api/package/export` — Aktív munkakönyvtár letöltése egyetlen `.ftree` ZIP fájlként.
