@@ -1858,7 +1858,7 @@ class SchemaAndServiceTests(unittest.TestCase):
             + "0 @I1@ INDI\n1 NAME /Szülő/ A\n"
             + "0 @I2@ INDI\n1 NAME /Gyermek/ B\n"
             + "0 @F1@ FAM\n1 HUSB @I1@\n1 CHIL @I2@\n"
-            + "1 _FTREE_LINK_ONLY Y\n2 NOTE Ne veszítsd el\n"
+            + "1 _FTREE_LINK_ONLY 2\n2 NOTE Ne veszítsd el\n"
             + "0 TRLR\n"
         )
         with self.assertRaises(PackageError) as ctx:
