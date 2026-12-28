@@ -532,17 +532,16 @@ def export_gedcom_text(
 
     for rel in relations:
         target_union_id = rel.union_id if rel.union_id in union_to_fam_idx else None
-        retained_famc_xref: str | None = relation_original_fam_by_pair.get(
-            (rel.parent_id, rel.child_id)
-        )
+        retained_famc_xref: str | None = None
         if target_union_id is not None and not union_can_represent_known_links(
             target_union_id, rel.child_id
         ):
-            retained_famc_xref = (
-                union_metadata.get(target_union_id, {}).get("original_xref")
-                or retained_famc_xref
-            )
+            retained_famc_xref = union_metadata.get(target_union_id, {}).get("original_xref")
             target_union_id = None
+        if target_union_id is None and retained_famc_xref is None:
+            retained_famc_xref = relation_original_fam_by_pair.get(
+                (rel.parent_id, rel.child_id)
+            )
         if target_union_id is not None:
             fam_idx = union_to_fam_idx[target_union_id]
         else:
