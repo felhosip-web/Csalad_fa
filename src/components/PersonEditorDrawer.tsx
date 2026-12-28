@@ -108,6 +108,7 @@ export function PersonEditorDrawer({
     [person],
   );
 
+  const [savedBaseline, setSavedBaseline] = useState(initialValues);
   const [fullName, setFullName] = useState(initialValues.fullName);
   const [birthName, setBirthName] = useState(initialValues.birthName);
   const [gender, setGender] = useState<Gender>(initialValues.gender);
@@ -147,6 +148,7 @@ export function PersonEditorDrawer({
   const [sourceSaving, setSourceSaving] = useState(false);
 
   useEffect(() => {
+    setSavedBaseline(initialValues);
     setFullName(initialValues.fullName);
     setBirthName(initialValues.birthName);
     setGender(initialValues.gender);
@@ -170,20 +172,20 @@ export function PersonEditorDrawer({
 
   const hasUnsavedChanges = useMemo(
     () =>
-      fullName !== initialValues.fullName ||
-      birthName !== initialValues.birthName ||
-      gender !== initialValues.gender ||
-      birthDate !== initialValues.birthDate ||
-      deathDate !== initialValues.deathDate ||
-      isLiving !== initialValues.isLiving ||
-      notes !== initialValues.notes,
+      fullName !== savedBaseline.fullName ||
+      birthName !== savedBaseline.birthName ||
+      gender !== savedBaseline.gender ||
+      birthDate !== savedBaseline.birthDate ||
+      deathDate !== savedBaseline.deathDate ||
+      isLiving !== savedBaseline.isLiving ||
+      notes !== savedBaseline.notes,
     [
       birthDate,
       birthName,
       deathDate,
       fullName,
       gender,
-      initialValues,
+      savedBaseline,
       isLiving,
       notes,
     ],
@@ -244,9 +246,9 @@ export function PersonEditorDrawer({
     }
     const payload = skipDuplicateCheck && pending ? pending.payload : submittedPayload;
     const identityChanged =
-      fullName !== initialValues.fullName ||
-      birthName !== initialValues.birthName ||
-      birthDate !== initialValues.birthDate;
+      fullName !== savedBaseline.fullName ||
+      birthName !== savedBaseline.birthName ||
+      birthDate !== savedBaseline.birthDate;
     if (!skipDuplicateCheck && identityChanged) {
       const matches = findPotentialDuplicates(
         existingPersons,
@@ -264,8 +266,20 @@ export function PersonEditorDrawer({
 
     setSaving(true);
     try {
-      await familyApi.updatePerson(person.id, payload);
+      const response = await familyApi.updatePerson(person.id, payload);
       pendingDuplicatePayloadRef.current = null;
+      // Advance the baseline to the values actually persisted by the backend.
+      // Fields edited while the request was pending remain untouched and are
+      // now correctly considered unsaved against this new baseline.
+      setSavedBaseline({
+        fullName: response.person.full_name,
+        birthName: response.person.birth_name,
+        gender: response.person.gender,
+        birthDate: formatHungarianDate(response.person.birth_date),
+        deathDate: formatHungarianDate(response.person.death_date),
+        isLiving: response.person.is_living,
+        notes: response.person.notes,
+      });
       await onRefresh(person.id, 'A változások elmentve.');
     } catch (err) {
       onError(err, {
