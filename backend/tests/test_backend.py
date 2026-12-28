@@ -1368,8 +1368,9 @@ class SchemaAndServiceTests(unittest.TestCase):
     def test_failed_unknown_slot_mutations_do_not_change_undo_history(self) -> None:
         child = self.service.create_person({"full_name": "Undo teszt gyermek"})
         parent = self.service.create_person({"full_name": "Undo teszt szülő"})
+        initial_revision = self.service.get_tree_snapshot()["workspace_revision"]
+        slot = self.service.add_unknown_parent_slot({"expected_workspace_revision": initial_revision, "child_id": child["id"]})
         revision = self.service.get_tree_snapshot()["workspace_revision"]
-        slot = self.service.add_unknown_parent_slot({"expected_workspace_revision": revision, "child_id": child["id"]})
 
         operations = [
             (
