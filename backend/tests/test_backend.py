@@ -1752,7 +1752,7 @@ class SchemaAndServiceTests(unittest.TestCase):
                 ensure_schema(conn)
         finally:
             conn.close()
- 
+
     def test_partnered_family_non_y_unkp_remains_opaque_metadata(self) -> None:
         raw = (
             GEDCOM_HEADER
