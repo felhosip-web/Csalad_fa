@@ -108,7 +108,13 @@ export default function App() {
 
   const focusSeqRef = useRef(0);
   const snapshotRequestSeqRef = useRef(0);
+  const editorDirtyRef = useRef(false);
   const listEditorRef = useRef<HTMLElement | null>(null);
+
+  const handleEditorDirtyChange = useCallback((dirty: boolean) => {
+    editorDirtyRef.current = dirty;
+    setEditorDirty(dirty);
+  }, []);
 
   const showToast = useCallback((message: string) => {
     setToast(message);
@@ -216,7 +222,9 @@ export default function App() {
           void loadBackendVersion();
         }
 
-        if (!preserveEditorDraft) {
+        // Draft ownership is checked after the network request, not from the
+        // render-time closure. A user may start editing while the refresh is pending.
+        if (!preserveEditorDraft && !editorDirtyRef.current) {
           const peopleForSelection = fullSnap?.persons ?? (query.trim() ? allPersons : snap.persons);
           const candidateId =
             preferPersonId && peopleForSelection.some((person) => person.id === preferPersonId)
@@ -225,12 +233,14 @@ export default function App() {
                 ? selectedId
                 : snap.persons[0]?.id ?? null;
 
-          setSelectedId(candidateId);
           if (candidateId) {
             const personBundle = await familyApi.getPersonBundle(candidateId);
-            if (requestId !== snapshotRequestSeqRef.current) return;
+            if (requestId !== snapshotRequestSeqRef.current || editorDirtyRef.current) return;
+            setSelectedId(candidateId);
             setBundle(personBundle);
           } else {
+            if (editorDirtyRef.current) return;
+            setSelectedId(null);
             setBundle(null);
             setEditorOpen(false);
           }
@@ -537,7 +547,7 @@ export default function App() {
                   onFocusOnTree={(id) => requestSelectPerson(id, false, true)}
                   onSelectPerson={(id) => void performSelectPerson(id, true, true)}
                   onOpenQuickAdd={(mode) => setQuickAdd(mode)}
-                  onDirtyChange={setEditorDirty}
+                  onDirtyChange={handleEditorDirtyChange}
                   onRefresh={(id, msg) => loadSnapshot(id, msg)}
                   onError={showError}
                 />
@@ -681,7 +691,7 @@ export default function App() {
                   onFocusOnTree={(id) => requestSelectPerson(id, false, true)}
                   onSelectPerson={(id) => void performSelectPerson(id, false, false)}
                   onOpenQuickAdd={(mode) => setQuickAdd(mode)}
-                  onDirtyChange={setEditorDirty}
+                  onDirtyChange={handleEditorDirtyChange}
                   onRefresh={(id, msg) => loadSnapshot(id, msg)}
                   onError={showError}
                 />
