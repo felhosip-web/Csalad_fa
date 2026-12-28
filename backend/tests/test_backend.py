@@ -1452,6 +1452,11 @@ class SchemaAndServiceTests(unittest.TestCase):
         self.assertEqual(snapshot["unknown_parent_slots"][0]["union_id"], snapshot["unions"][0]["id"])
         self.assertEqual(len(snapshot["parent_child"]), 1)
         self.assertEqual(snapshot["parent_child"][0]["child_id"], restored_child["id"])
+        restored_known_parent = next(
+            person for person in snapshot["persons"]
+            if person["full_name"] == "Ismert union partner"
+        )
+        self.assertEqual(snapshot["parent_child"][0]["parent_id"], restored_known_parent["id"])
         self.assertEqual(snapshot["parent_child"][0]["relation_type"], "biological")
 
     def test_partnered_legacy_family_level_unkp_y_remains_opaque(self) -> None:
