@@ -1673,8 +1673,9 @@ class SchemaAndServiceTests(unittest.TestCase):
         self.assertIsNone(snapshot["parent_child"][0]["union_id"])
 
     def test_unknown_parent_slot_rejects_stale_workspace_revision_after_replacement(self) -> None:
+        old_person = self.service.create_person({"full_name": "Régi személy az eredeti fában"})
         old_snapshot = self.service.get_tree_snapshot()
-        old_person_id = self.person["id"]
+        old_person_id = old_person["id"]
         source = FamilyTreeService(Path(self.tmp.name) / "replacement-source")
         conn, repo = source._repo()
         try:
