@@ -1481,9 +1481,9 @@ class SchemaAndServiceTests(unittest.TestCase):
     def test_parentless_unknown_gedcom_family_rejects_unpreserved_metadata(self) -> None:
         raw = (
             GEDCOM_HEADER
-            + "0 @I1@ INDI\\n1 NAME Child /Example/\\n"
-            + "0 @F1@ FAM\\n1 _UNKP Y\\n1 CHIL @I1@\\n"
-            + "1 NOTE Do not silently drop this note\\n0 TRLR\\n"
+            + "0 @I1@ INDI\n1 NAME Child /Example/\n"
+            + "0 @F1@ FAM\n1 _UNKP Y\n1 CHIL @I1@\n"
+            + "1 NOTE Do not silently drop this note\n0 TRLR\n"
         ).encode("utf-8")
         with self.assertRaises(PackageError) as ctx:
             parse_gedcom_bytes(raw)
@@ -1503,9 +1503,9 @@ class SchemaAndServiceTests(unittest.TestCase):
     def test_partnered_family_non_y_unkp_remains_opaque_metadata(self) -> None:
         raw = (
             GEDCOM_HEADER
-            + "0 @I1@ INDI\\n1 NAME Parent /Example/\\n1 SEX M\\n"
-            + "0 @I2@ INDI\\n1 NAME Child /Example/\\n"
-            + "0 @F1@ FAM\\n1 HUSB @I1@\\n1 CHIL @I2@\\n1 _UNKP N\\n0 TRLR\\n"
+            + "0 @I1@ INDI\n1 NAME Parent /Example/\n1 SEX M\n"
+            + "0 @I2@ INDI\n1 NAME Child /Example/\n"
+            + "0 @F1@ FAM\n1 HUSB @I1@\n1 CHIL @I2@\n1 _UNKP N\n0 TRLR\n"
         ).encode("utf-8")
         imported = FamilyTreeService(Path(self.tmp.name) / "opaque-unkp")
         imported.import_gedcom(raw)
