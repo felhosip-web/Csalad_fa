@@ -1855,6 +1855,20 @@ class SchemaAndServiceTests(unittest.TestCase):
         self.assertIn("1 HUSB @I1@", child_family)
         self.assertNotIn("1 WIFE @I2@", child_family)
 
+    def test_relation_only_famc_metadata_survives_without_reciprocal_fams(self) -> None:
+        gedcom = (
+            GEDCOM_HEADER
+            + "0 @I1@ INDI\\n1 NAME /Szülő/ A\\n"
+            + "0 @I2@ INDI\\n1 NAME /Gyermek/ B\\n1 FAMC @F1@\\n2 NOTE Egyoldalú FAMC metaadat\\n"
+            + "0 @F1@ FAM\\n1 HUSB @I1@\\n1 CHIL @I2@\\n2 _PEDI biological\\n"
+            + "1 _FTREE_LINK_ONLY 2\\n0 TRLR\\n"
+        )
+        imported = FamilyTreeService(Path(self.tmp.name) / "relation-only-famc-one-sided")
+        imported.import_gedcom(gedcom.encode("utf-8"))
+        exported = imported.export_gedcom()
+        self.assertIn("Egyoldalú FAMC metaadat", exported)
+        self.assertIn("1 _FTREE_LINK_ONLY 2", exported)
+
     def test_gedcom_relation_only_marker_rejects_nested_metadata_before_swap(self) -> None:
         before = self.service.get_tree_snapshot()
         gedcom = (
