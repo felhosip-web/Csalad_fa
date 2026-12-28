@@ -1369,7 +1369,7 @@ class SchemaAndServiceTests(unittest.TestCase):
         child = self.service.create_person({"full_name": "GEDCOM ismeretlen szülő gyermeke"})
         self.service.add_unknown_parent_slot({"child_id": child["id"]})
         exported = self.service.export_gedcom()
-        self.assertIn("1 _UNKP Y", exported)
+        self.assertIn("2 _UNKP Y", exported)
 
         restored = FamilyTreeService(Path(self.tmp.name) / "unknown-parent-gedcom")
         restored.import_gedcom(exported.encode("utf-8"))
@@ -1383,6 +1383,90 @@ class SchemaAndServiceTests(unittest.TestCase):
             snapshot["unknown_parent_slots"][0]["child_id"], restored_child["id"]
         )
         self.assertEqual(snapshot["parent_child"], [])
+
+
+    def test_unknown_parent_union_roundtrip_preserves_each_union(self) -> None:
+        child = self.service.create_person({"full_name": "Több unionos gyermek"})
+        parent_a = self.service.create_person({"full_name": "Első szülő"})
+        parent_b = self.service.create_person({"full_name": "Második szülő"})
+        parent_c = self.service.create_person({"full_name": "Harmadik szülő"})
+        union_a = self.service.create_union({"partner1_id": parent_a["id"], "partner2_id": parent_b["id"], "status": "partner"})
+        union_b = self.service.create_union({"partner1_id": parent_a["id"], "partner2_id": parent_c["id"], "status": "partner"})
+        self.service.add_unknown_parent_slot({"child_id": child["id"], "union_id": union_a["id"], "relation_type": "adoptive"})
+        self.service.add_unknown_parent_slot({"child_id": child["id"], "union_id": union_b["id"], "relation_type": "adoptive"})
+        exported = self.service.export_gedcom()
+        self.assertEqual(exported.count("2 _UNKP Y"), 2)
+        restored = FamilyTreeService(Path(self.tmp.name) / "unknown-parent-union-gedcom")
+        restored.import_gedcom(exported.encode("utf-8"))
+        snapshot = restored.get_tree_snapshot()
+        slots = snapshot["unknown_parent_slots"]
+        self.assertEqual(len(slots), 2)
+        self.assertEqual(len({slot["union_id"] for slot in slots}), 2)
+        self.assertTrue(all(slot["union_id"] for slot in slots))
+        self.assertEqual({union["id"] for union in snapshot["unions"]}, {slot["union_id"] for slot in slots})
+
+    def test_union_delete_keeps_multiple_slots_and_database_integrity(self) -> None:
+        child = self.service.create_person({"full_name": "Törléspróba gyermek"})
+        parent_a = self.service.create_person({"full_name": "Törléspróba szülő A"})
+        parent_b = self.service.create_person({"full_name": "Törléspróba szülő B"})
+        union = self.service.create_union({"partner1_id": parent_a["id"], "partner2_id": parent_b["id"], "status": "partner"})
+        self.service.add_unknown_parent_slot({"child_id": child["id"], "union_id": union["id"], "relation_type": "adoptive"})
+        self.service.add_unknown_parent_slot({"child_id": child["id"], "relation_type": "adoptive"})
+        self.service.delete_union(union["id"])
+        slots = self.service.get_tree_snapshot()["unknown_parent_slots"]
+        self.assertEqual(len(slots), 2)
+        self.assertTrue(all(slot["union_id"] is None for slot in slots))
+        conn = connect_sqlite(self.service.db_path)
+        try:
+            self.assertEqual(conn.execute("PRAGMA integrity_check;").fetchone()[0], "ok")
+            self.assertEqual(conn.execute("PRAGMA foreign_key_check;").fetchall(), [])
+            indexes = {row["name"] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='index';").fetchall()}
+            self.assertNotIn("idx_unknown_parent_slots_unlinked_type", indexes)
+        finally:
+            conn.close()
+
+    def test_unknown_parent_union_accepts_known_parent_link_without_union_id(self) -> None:
+        child = self.service.create_person({"full_name": "Ismert szülős gyermek"})
+        parent_a = self.service.create_person({"full_name": "Ismert szülő"})
+        parent_b = self.service.create_person({"full_name": "Másik partner"})
+        union = self.service.create_union({"partner1_id": parent_a["id"], "partner2_id": parent_b["id"], "status": "partner"})
+        self.service.add_parent_child({"child_id": child["id"], "parent_id": parent_a["id"], "relation_type": "biological"})
+        slot = self.service.add_unknown_parent_slot({"child_id": child["id"], "union_id": union["id"], "relation_type": "adoptive"})
+        self.assertEqual(slot["union_id"], union["id"])
+
+    def test_resolve_unknown_slot_rejects_existing_parent_without_overwrite(self) -> None:
+        child = self.service.create_person({"full_name": "Kapcsolatot őrző gyermek"})
+        parent = self.service.create_person({"full_name": "Már ismert szülő"})
+        self.service.add_parent_child({"child_id": child["id"], "parent_id": parent["id"], "relation_type": "adoptive"})
+        slot = self.service.add_unknown_parent_slot({"child_id": child["id"], "relation_type": "biological"})
+        with self.assertRaises(ConflictError):
+            self.service.resolve_unknown_parent_slot(slot["id"], {"parent_id": parent["id"]})
+        snapshot = self.service.get_tree_snapshot()
+        relation = next(row for row in snapshot["parent_child"] if row["parent_id"] == parent["id"])
+        self.assertEqual(relation["relation_type"], "adoptive")
+        self.assertEqual(len(snapshot["unknown_parent_slots"]), 1)
+
+    def test_parentless_unknown_gedcom_family_rejects_unpreserved_metadata(self) -> None:
+        raw = (
+            GEDCOM_HEADER
+            + "0 @I1@ INDI\\n1 NAME Child /Example/\\n"
+            + "0 @F1@ FAM\\n1 _UNKP Y\\n1 CHIL @I1@\\n"
+            + "1 NOTE Do not silently drop this note\\n0 TRLR\\n"
+        ).encode("utf-8")
+        with self.assertRaises(PackageError) as ctx:
+            parse_gedcom_bytes(raw)
+        self.assertEqual(ctx.exception.code, "UNSUPPORTED_UNKNOWN_PARENT_METADATA")
+
+    def test_backend_rejects_database_schema_newer_than_supported(self) -> None:
+        conn = connect_sqlite(self.service.db_path)
+        try:
+            ensure_schema(conn)
+            conn.execute("INSERT INTO schema_migrations (version, name, applied_at) VALUES (999, 'future', '2026-01-01T00:00:00Z');")
+            conn.commit()
+            with self.assertRaisesRegex(sqlite3.DatabaseError, "UNSUPPORTED_SCHEMA_VERSION"):
+                ensure_schema(conn)
+        finally:
+            conn.close()
 
 
 class WorkspaceAtomicityTests(unittest.TestCase):

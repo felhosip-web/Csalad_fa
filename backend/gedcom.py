@@ -456,9 +456,25 @@ def export_gedcom_text(
     person_famc: dict[str, list[tuple[str, str]]] = {}
     person_fams: dict[str, list[str]] = {}
 
-    # Explicit unknown parents use a dedicated synthetic family record so the
-    # marker applies only to the child whose parent slot is unknown.
+    # Union-scoped slots live in their actual family record. The marker is
+    # child-specific, allowing a known parent and an unknown parent to coexist.
     for slot in unknown_slots:
+        if slot.union_id and slot.union_id in union_to_fam_idx:
+            fam_idx = union_to_fam_idx[slot.union_id]
+            existing_index = next(
+                (i for i, entry in enumerate(families[fam_idx]["children"]) if entry[0] == slot.child_id),
+                None,
+            )
+            if existing_index is None:
+                families[fam_idx]["children"].append((slot.child_id, slot.relation_type, True))
+                person_famc.setdefault(slot.child_id, []).append(
+                    (families[fam_idx]["xref"], slot.relation_type)
+                )
+            else:
+                child_id, rel_type = families[fam_idx]["children"][existing_index][:2]
+                families[fam_idx]["children"][existing_index] = (child_id, rel_type, True)
+            continue
+
         fam_idx = len(families)
         families.append({
             "xref": _allocate_xref(None, "F", fam_idx + 1, used_xrefs),
@@ -469,7 +485,7 @@ def export_gedcom_text(
             "start_date": "",
             "end_date": "",
             "notes": "",
-            "children": [(slot.child_id, slot.relation_type)],
+            "children": [(slot.child_id, slot.relation_type, True)],
             "unknown_parent": True,
         })
         person_famc.setdefault(slot.child_id, []).append(
@@ -511,7 +527,7 @@ def export_gedcom_text(
         fam_xref = families[fam_idx]["xref"]
         if (fam_idx, rel.child_id) not in seen_fam_child:
             seen_fam_child.add((fam_idx, rel.child_id))
-            families[fam_idx]["children"].append((rel.child_id, rel.relation_type))
+            families[fam_idx]["children"].append((rel.child_id, rel.relation_type, False))
             person_famc.setdefault(rel.child_id, []).append((fam_xref, rel.relation_type))
 
     person_by_id = {p.id: p for p in persons}
@@ -692,9 +708,13 @@ def export_gedcom_text(
         for extra in union_data.get("extra_structures", []):
             _emit_saved_node(lines, extra, 1)
 
-        for child_id, rel_type in fam["children"]:
+        for child_entry in fam["children"]:
+            child_id, rel_type = child_entry[:2]
+            has_unknown_parent = len(child_entry) > 2 and bool(child_entry[2])
             if child_id in person_xref:
                 lines.append(f"1 CHIL {person_xref[child_id]}")
+                if has_unknown_parent:
+                    lines.append("2 _UNKP Y")
 
 
     for s in sources:
@@ -1093,11 +1113,26 @@ def _validate_record_references(roots: list[_GedNode]) -> None:
         unknown_parent = bool(unknown_parent_nodes and unknown_parent_nodes[0].value.strip().upper() == "Y")
         if unknown_parent_nodes and not unknown_parent:
             raise PackageError("A GEDCOM _UNKP mező értéke csak Y lehet.", code="INVALID_GEDCOM_FAMILY")
-        if not husbands and not wives and not unknown_parent:
+        child_unknown_flags: list[bool] = []
+        for child_node in cmap.get("CHIL", []):
+            child_markers = single_values(child_node, "_UNKP")
+            if len(child_markers) > 1 or (child_markers and child_markers[0].value.strip().upper() != "Y"):
+                raise PackageError("A GEDCOM CHIL/_UNKP mező értéke csak egyszer és Y lehet.", code="INVALID_GEDCOM_FAMILY")
+            child_unknown_flags.append(bool(child_markers))
+        has_unknown_parent = unknown_parent or any(child_unknown_flags)
+        if not husbands and not wives and not has_unknown_parent:
             raise PackageError(
                 f"A GEDCOM {family.xref} családi rekordja nem jelöl szülőt/partnert.",
                 code="INVALID_GEDCOM_FAMILY",
             )
+        if not husbands and not wives and has_unknown_parent:
+            unsupported = [child.tag for child in family.children if child.tag not in {"CHIL", "_UNKP"}]
+            if unsupported:
+                raise PackageError(
+                    f"A GEDCOM {family.xref} ismeretlen szülői családi rekordja nem támogatott metaadatot tartalmaz: {', '.join(unsupported)}.",
+                    code="UNSUPPORTED_UNKNOWN_PARENT_METADATA",
+                    hint="Az import nem dobja el észrevétlenül a családi jegyzeteket vagy egyedi mezőket.",
+                )
         members: set[str] = set()
         for role, records in (("HUSB", husbands), ("WIFE", wives)):
             if not records:
@@ -1527,7 +1562,8 @@ def parse_gedcom_bytes(raw_bytes: bytes, *, override_tree_name: str | None = Non
             else:
                 rel_type = indi_famc_pedi.get((fam_xref, child_id), "biological")
 
-            if unknown_parent_nodes:
+            child_unknown_nodes = single_values(chil_node, "_UNKP")
+            if unknown_parent_nodes or child_unknown_nodes:
                 unknown_parent_slots.append({
                     "child_id": child_id,
                     "union_id": union_id,

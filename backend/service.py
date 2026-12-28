@@ -578,10 +578,15 @@ class FamilyTreeService:
     def delete_union(self, union_id: str) -> dict[str, Any]:
         conn, repo = self._repo()
         try:
+            conn.execute("BEGIN IMMEDIATE;")
             repo.get_union(union_id)
             self._push_undo("Párkapcsolat törlése")
             deleted = repo.delete_union(union_id)
+            conn.commit()
             return {"deleted": deleted.to_dict()}
+        except Exception:
+            conn.rollback()
+            raise
         finally:
             conn.close()
 
@@ -654,8 +659,7 @@ class FamilyTreeService:
                 union = repo.get_union(union_id)
                 known_parent_links = repo.get_parents_of(child_id)
                 if known_parent_links and not any(
-                    link.union_id == union_id
-                    and link.parent_id in (union.partner1_id, union.partner2_id)
+                    link.parent_id in (union.partner1_id, union.partner2_id)
                     for link in known_parent_links
                 ):
                     raise ValidationError(
@@ -717,8 +721,17 @@ class FamilyTreeService:
                 union = repo.get_union(target_union_id)
                 if parent_id not in (union.partner1_id, union.partner2_id):
                     raise ValidationError("A megadott szülő nem tagja a kiválasztott kapcsolatnak.")
-            self._push_undo("Ismeretlen szülő azonosítása")
             repo.ensure_parent_child_cycle_free(parent_id=parent_id, child_id=slot.child_id)
+            try:
+                repo.get_relation(slot.child_id, parent_id)
+            except NotFoundError:
+                pass
+            else:
+                raise ConflictError(
+                    "Ez a személy már ismert szülőként kapcsolódik ehhez a gyermekhez. "
+                    "A meglévő kapcsolat nem módosult; válaszd ki a megfelelő személyt vagy töröld külön a régi kapcsolatot."
+                )
+            self._push_undo("Ismeretlen szülő azonosítása")
             relation = repo.upsert_parent_child(child_id=slot.child_id, parent_id=parent_id, union_id=target_union_id, relation_type=slot.relation_type)
             repo.delete_unknown_parent_slot(slot_id)
             conn.commit()

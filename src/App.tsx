@@ -198,7 +198,7 @@ export default function App() {
   }, []);
 
   const loadSnapshot = useCallback(
-    async (preferPersonId?: string, feedbackMessage?: string, query = search) => {
+    async (preferPersonId?: string, feedbackMessage?: string, query = search, preserveEditorDraft = false) => {
       const requestId = ++snapshotRequestSeqRef.current;
       try {
         setModalError(null);
@@ -216,22 +216,24 @@ export default function App() {
           void loadBackendVersion();
         }
 
-        const peopleForSelection = fullSnap?.persons ?? (query.trim() ? allPersons : snap.persons);
-        const candidateId =
-          preferPersonId && peopleForSelection.some((person) => person.id === preferPersonId)
-            ? preferPersonId
-            : selectedId && snap.persons.some((person) => person.id === selectedId)
-              ? selectedId
-              : snap.persons[0]?.id ?? null;
+        if (!preserveEditorDraft) {
+          const peopleForSelection = fullSnap?.persons ?? (query.trim() ? allPersons : snap.persons);
+          const candidateId =
+            preferPersonId && peopleForSelection.some((person) => person.id === preferPersonId)
+              ? preferPersonId
+              : selectedId && snap.persons.some((person) => person.id === selectedId)
+                ? selectedId
+                : snap.persons[0]?.id ?? null;
 
-        setSelectedId(candidateId);
-        if (candidateId) {
-          const personBundle = await familyApi.getPersonBundle(candidateId);
-          if (requestId !== snapshotRequestSeqRef.current) return;
-          setBundle(personBundle);
-        } else {
-          setBundle(null);
-          setEditorOpen(false);
+          setSelectedId(candidateId);
+          if (candidateId) {
+            const personBundle = await familyApi.getPersonBundle(candidateId);
+            if (requestId !== snapshotRequestSeqRef.current) return;
+            setBundle(personBundle);
+          } else {
+            setBundle(null);
+            setEditorOpen(false);
+          }
         }
 
         if (feedbackMessage) showToast(feedbackMessage);
@@ -239,7 +241,7 @@ export default function App() {
         if (requestId !== snapshotRequestSeqRef.current) return;
         showError(err, {
           title: 'Betöltési hiba',
-          onRetry: () => loadSnapshot(preferPersonId, feedbackMessage, query),
+          onRetry: () => loadSnapshot(preferPersonId, feedbackMessage, query, preserveEditorDraft),
         });
       } finally {
         if (requestId === snapshotRequestSeqRef.current) setLoading(false);
@@ -503,7 +505,7 @@ export default function App() {
                 onAddUnknownParent={async (childId) => {
                   try {
                     await familyApi.createUnknownParentSlot({ child_id: childId });
-                    await loadSnapshot(childId, 'Ismeretlen szülő rögzítve.');
+                    await loadSnapshot(childId, 'Ismeretlen szülő rögzítve.', search, editorDirty);
                   } catch (err) {
                     showError(err, { title: 'Mentési hiba', fallbackMessage: 'Nem sikerült rögzíteni az ismeretlen szülőt.' });
                   }
