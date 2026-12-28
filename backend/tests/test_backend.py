@@ -1432,8 +1432,21 @@ class SchemaAndServiceTests(unittest.TestCase):
             conn.close()
 
         self.service.delete_union(union["id"])
+
+        # Deleting a sole partner also deletes its one-person union and must
+        # safely unlink slots without violating the former v4 unique index.
+        sole_parent = self.service.create_person({"full_name": "Egyedüli partner"})
+        sole_union = self.service.create_union({
+            "partner1_id": sole_parent["id"], "partner2_id": None, "status": "partner"
+        })
+        self.service.add_unknown_parent_slot({
+            "child_id": child["id"], "union_id": sole_union["id"], "relation_type": "foster"
+        })
+        self.service.add_unknown_parent_slot({"child_id": child["id"], "relation_type": "foster"})
+        self.service.delete_person(sole_parent["id"])
+
         slots = self.service.get_tree_snapshot()["unknown_parent_slots"]
-        self.assertEqual(len(slots), 2)
+        self.assertEqual(len(slots), 4)
         self.assertTrue(all(slot["union_id"] is None for slot in slots))
         conn = connect_sqlite(self.service.db_path)
         try:
