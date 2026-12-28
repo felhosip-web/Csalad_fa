@@ -1181,13 +1181,24 @@ def _validate_record_references(roots: list[_GedNode]) -> None:
             unsupported = [
                 child.tag for child in family.children
                 if child.tag != "CHIL"
-                and not (child.tag == "_UNKP" and child.value.strip().upper() == "Y")
+                and not (
+                    child.tag == "_UNKP"
+                    and child.value.strip().upper() == "Y"
+                    and not child.children
+                )
             ]
             for child_node in cmap.get("CHIL", []):
                 unsupported.extend(
                     f"CHIL/{nested.tag}"
                     for nested in child_node.children
-                    if nested.tag not in {"_UNKP", "_UNKR", "_PEDI"}
+                    if not (
+                        (
+                            nested.tag == "_UNKP"
+                            and nested.value.strip().upper() == "Y"
+                            and not nested.children
+                        )
+                        or (nested.tag in {"_UNKR", "_PEDI"} and not nested.children)
+                    )
                 )
             if unsupported:
                 raise PackageError(
