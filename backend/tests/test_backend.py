@@ -1846,11 +1846,25 @@ class SchemaAndServiceTests(unittest.TestCase):
 
         exported = self.service.export_gedcom()
         self.assertIn("Eredeti kutatási megjegyzés", exported)
-        self.assertIn("Eredeti szülői családi metaadat", exported)
         self.assertEqual(exported.count("1 FAMC "), 1)
+        child_record = next(
+            record for record in exported.split("0 @")[1:]
+            if " INDI\n" in record and "NAME /Gyermek/ C" in record
+        )
+        famc_match = re.search(r"^1 FAMC (@[^@]+@)$", child_record, re.MULTILINE)
+        self.assertIsNotNone(famc_match)
+        synthetic_family_xref = famc_match.group(1)
+        parent_record = next(
+            record for record in exported.split("0 @")[1:]
+            if " INDI\n" in record and "NAME /Szülő/ A" in record
+        )
+        self.assertIn(
+            f"1 FAMS {synthetic_family_xref}\n2 NOTE Eredeti szülői családi metaadat",
+            parent_record,
+        )
         child_family = next(
             record for record in exported.split("0 @")[1:]
-            if " FAM\n" in record and "1 CHIL @I3@" in record
+            if " FAM\n" in record and f"1 CHIL @I3@" in record
         )
         self.assertIn("1 HUSB @I1@", child_family)
         self.assertNotIn("1 WIFE @I2@", child_family)
