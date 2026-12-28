@@ -1153,6 +1153,32 @@ def _validate_record_references(roots: list[_GedNode]) -> None:
         if len(family_unknown_markers) > 1:
             raise PackageError("A GEDCOM családi rekord ismétlődő _UNKP Y mezőt tartalmaz.", code="INVALID_GEDCOM_FAMILY")
         unknown_parent = bool(family_unknown_markers)
+        family_slot_children: list[tuple[str, list[str]]] = []
+        for marker in family_unknown_markers:
+            for slot_child in marker.children:
+                if slot_child.tag != "CHIL" or slot_child.children and any(
+                    nested.tag != "_UNKR" or nested.children for nested in slot_child.children
+                ):
+                    raise PackageError(
+                        f"A GEDCOM {family.xref} _UNKP rekordja érvénytelen gyermek- vagy rokonsági metaadatot tartalmaz.",
+                        code="INVALID_GEDCOM_FAMILY",
+                    )
+                child_ref = pointer(slot_child.value, "_UNKP/CHIL")
+                if child_ref not in people:
+                    raise PackageError(
+                        f"A GEDCOM {family.xref} _UNKP rekordja feloldhatatlan gyermekhivatkozást tartalmaz: {child_ref}.",
+                        code="UNRESOLVED_GEDCOM_REFERENCE",
+                    )
+                relation_types = [
+                    _normalize_gedcom_relation(item.value, "_UNKP/CHIL/_UNKR")
+                    for item in slot_child.children
+                ] or ["biological"]
+                if len(set(relation_types)) != len(relation_types):
+                    raise PackageError(
+                        f"A GEDCOM {family.xref} _UNKP rekordja ismétlődő rokonsági típust tartalmaz.",
+                        code="INVALID_GEDCOM_FAMILY",
+                    )
+                family_slot_children.append((child_ref, relation_types))
         child_unknown_flags: list[bool] = []
         for child_node in cmap.get("CHIL", []):
             child_map = _child_map(child_node)
@@ -1192,7 +1218,9 @@ def _validate_record_references(roots: list[_GedNode]) -> None:
                     code="UNSUPPORTED_GEDCOM_CHIL_METADATA",
                     hint="A nem támogatott CHIL mezőket az import nem dobja el észrevétlenül.",
                 )
-        has_unknown_parent = unknown_parent or any(child_unknown_flags)
+        has_unknown_parent = bool(family_slot_children) or any(child_unknown_flags) or (
+            unknown_parent and not (husbands or wives)
+        )
         if not husbands and not wives and not has_unknown_parent:
             raise PackageError(
                 f"A GEDCOM {family.xref} családi rekordja nem jelöl szülőt/partnert.",
@@ -1202,6 +1230,11 @@ def _validate_record_references(roots: list[_GedNode]) -> None:
             unsupported = [
                 child.tag for child in family.children
                 if child.tag != "CHIL"
+                and not (
+                    child.tag == "_UNKP"
+                    and child.value.strip().upper() == "Y"
+                    and bool(child.children)
+                )
             ]
             for child_node in cmap.get("CHIL", []):
                 unsupported.extend(
@@ -1631,6 +1664,11 @@ def parse_gedcom_bytes(raw_bytes: bytes, *, override_tree_name: str | None = Non
                     _node_to_data(child)
                     for child in node.children
                     if child.tag not in {"HUSB", "WIFE", "CHIL", "MARR", "DIV", "NOTE", "_USTAT"}
+                    and not (
+                        child.tag == "_UNKP"
+                        and child.value.strip().upper() == "Y"
+                        and bool(child.children)
+                    )
                 ]
                 + [
                     _node_to_data(extra_event)
@@ -1640,6 +1678,20 @@ def parse_gedcom_bytes(raw_bytes: bytes, *, override_tree_name: str | None = Non
             }
 
         fam_xref = node.xref or ""
+        for marker in unknown_parent_nodes:
+            for slot_child in marker.children:
+                child_id = indi_xref_to_id[pointer(slot_child.value, "_UNKP/CHIL")]
+                relation_types = [
+                    _normalize_gedcom_relation(item.value, "_UNKP/CHIL/_UNKR")
+                    for item in slot_child.children
+                ] or ["biological"]
+                for unknown_type in relation_types:
+                    unknown_parent_slots.append({
+                        "child_id": child_id,
+                        "union_id": union_id,
+                        "relation_type": unknown_type,
+                    })
+
         for chil_node in cmap.get("CHIL", []):
             child_xref = chil_node.value.strip()
             child_id = indi_xref_to_id.get(child_xref)
