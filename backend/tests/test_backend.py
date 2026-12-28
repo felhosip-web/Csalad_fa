@@ -1873,19 +1873,19 @@ class SchemaAndServiceTests(unittest.TestCase):
     def test_relation_only_provenance_ignores_earlier_placeholder_family(self) -> None:
         gedcom = (
             GEDCOM_HEADER
-            + "0 @I1@ INDI\\n1 NAME /Szülő/ A\\n"
-            + "1 FAMS @F1@\\n2 NOTE Placeholder szülői metaadat\\n"
-            + "1 FAMS @F2@\\n2 NOTE Elfogadott szülői metaadat\\n"
-            + "0 @I2@ INDI\\n1 NAME /Gyermek/ B\\n"
-            + "1 FAMC @F1@\\n2 NOTE Placeholder gyermeki metaadat\\n"
-            + "1 FAMC @F2@\\n2 NOTE Elfogadott gyermeki metaadat\\n"
-            + "0 @F1@ FAM\\n1 HUSB @I1@\\n"
-            + "1 CHIL @I2@\\n2 _UNKP Y\\n"
-            + "1 _FTREE_LINK_ONLY 2\\n"
-            + "0 @F2@ FAM\\n1 HUSB @I1@\\n"
-            + "1 CHIL @I2@\\n2 _PEDI biological\\n"
-            + "1 _FTREE_LINK_ONLY 2\\n"
-            + "0 TRLR\\n"
+            + "0 @I1@ INDI\n1 NAME /Szülő/ A\n"
+            + "1 FAMS @F1@\n2 NOTE Placeholder szülői metaadat\n"
+            + "1 FAMS @F2@\n2 NOTE Elfogadott szülői metaadat\n"
+            + "0 @I2@ INDI\n1 NAME /Gyermek/ B\n"
+            + "1 FAMC @F1@\n2 NOTE Placeholder gyermeki metaadat\n"
+            + "1 FAMC @F2@\n2 NOTE Elfogadott gyermeki metaadat\n"
+            + "0 @F1@ FAM\n1 HUSB @I1@\n"
+            + "1 CHIL @I2@\n2 _UNKP Y\n"
+            + "1 _FTREE_LINK_ONLY 2\n"
+            + "0 @F2@ FAM\n1 HUSB @I1@\n"
+            + "1 CHIL @I2@\n2 _PEDI biological\n"
+            + "1 _FTREE_LINK_ONLY 2\n"
+            + "0 TRLR\n"
         )
         imported = FamilyTreeService(Path(self.tmp.name) / "relation-only-placeholder-provenance")
         imported.import_gedcom(gedcom.encode("utf-8"))
@@ -1893,21 +1893,21 @@ class SchemaAndServiceTests(unittest.TestCase):
 
         child_record = next(
             record for record in exported.split("0 @")[1:]
-            if " INDI\\n" in record and "NAME /Gyermek/ B" in record
+            if " INDI\n" in record and "NAME /Gyermek/ B" in record
         )
         famc_match = re.search(r"^1 FAMC (@[^@]+@)$", child_record, re.MULTILINE)
         self.assertIsNotNone(famc_match)
         synthetic_family_xref = famc_match.group(1)
         parent_record = next(
             record for record in exported.split("0 @")[1:]
-            if " INDI\\n" in record and "NAME /Szülő/ A" in record
+            if " INDI\n" in record and "NAME /Szülő/ A" in record
         )
         self.assertIn(
-            f"1 FAMS {synthetic_family_xref}\\n2 NOTE Elfogadott szülői metaadat",
+            f"1 FAMS {synthetic_family_xref}\n2 NOTE Elfogadott szülői metaadat",
             parent_record,
         )
         self.assertNotIn(
-            f"1 FAMS {synthetic_family_xref}\\n2 NOTE Placeholder szülői metaadat",
+            f"1 FAMS {synthetic_family_xref}\n2 NOTE Placeholder szülői metaadat",
             parent_record,
         )
         self.assertIn("Elfogadott gyermeki metaadat", child_record)
