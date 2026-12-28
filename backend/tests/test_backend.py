@@ -1407,6 +1407,75 @@ class SchemaAndServiceTests(unittest.TestCase):
         self.assertTrue(all(slot["union_id"] for slot in slots))
         self.assertEqual({slot["relation_type"] for slot in slots}, {"adoptive", "foster"})
         self.assertEqual({union["id"] for union in snapshot["unions"]}, {slot["union_id"] for slot in slots})
+        self.assertEqual(snapshot["parent_child"], [])
+
+    def test_union_scoped_slot_and_known_parent_share_one_gedcom_child(self) -> None:
+        child = self.service.create_person({"full_name": "Közös GEDCOM gyermek"})
+        parent_a = self.service.create_person({"full_name": "Ismert union partner"})
+        parent_b = self.service.create_person({"full_name": "Ismeretlen union partner"})
+        union = self.service.create_union({
+            "partner1_id": parent_a["id"],
+            "partner2_id": parent_b["id"],
+            "status": "partner",
+        })
+        self.service.add_parent_child({
+            "child_id": child["id"],
+            "parent_id": parent_a["id"],
+            "relation_type": "biological",
+        })
+        self.service.add_unknown_parent_slot({
+            "child_id": child["id"],
+            "union_id": union["id"],
+            "relation_type": "adoptive",
+        })
+
+        exported = self.service.export_gedcom()
+        child_lines = [
+            line for line in exported.splitlines()
+            if line.startswith("1 CHIL ")
+        ]
+        self.assertEqual(len(child_lines), 1)
+        self.assertIn("2 _PEDI biological", exported)
+        self.assertIn("2 _UNKP Y", exported)
+        self.assertIn("2 _UNKR adoptive", exported)
+
+        restored = FamilyTreeService(Path(self.tmp.name) / "mixed-known-unknown-gedcom")
+        restored.import_gedcom(exported.encode("utf-8"))
+        snapshot = restored.get_tree_snapshot()
+        restored_child = next(
+            person for person in snapshot["persons"]
+            if person["full_name"] == "Közös GEDCOM gyermek"
+        )
+        self.assertEqual(len(snapshot["unknown_parent_slots"]), 1)
+        self.assertEqual(snapshot["unknown_parent_slots"][0]["union_id"], snapshot["unions"][0]["id"])
+        self.assertEqual(len(snapshot["parent_child"]), 1)
+        self.assertEqual(snapshot["parent_child"][0]["child_id"], restored_child["id"])
+        self.assertEqual(snapshot["parent_child"][0]["relation_type"], "biological")
+
+    def test_partnered_legacy_family_level_unkp_y_remains_opaque(self) -> None:
+        raw = (
+            GEDCOM_HEADER
+            + "0 @I1@ INDI\\n1 NAME Parent /Example/\\n"
+            + "0 @I2@ INDI\\n1 NAME Child /Example/\\n"
+            + "0 @F1@ FAM\\n1 HUSB @I1@\\n1 CHIL @I2@\\n1 _UNKP Y\\n0 TRLR\\n"
+        ).encode("utf-8")
+        imported = FamilyTreeService(Path(self.tmp.name) / "legacy-family-unkp-y")
+        imported.import_gedcom(raw)
+        snapshot = imported.get_tree_snapshot()
+        self.assertEqual(snapshot["unknown_parent_slots"], [])
+        self.assertEqual(len(snapshot["parent_child"]), 1)
+        self.assertIn("1 _UNKP Y", imported.export_gedcom())
+
+    def test_parentless_unknown_gedcom_family_rejects_nested_metadata(self) -> None:
+        raw = (
+            GEDCOM_HEADER
+            + "0 @I1@ INDI\\n1 NAME Child /Example/\\n"
+            + "0 @F1@ FAM\\n1 CHIL @I1@\\n2 _CUSTOM Do not drop\\n"
+            + "1 _UNKP Y\\n2 _UNKR biological\\n0 TRLR\\n"
+        ).encode("utf-8")
+        with self.assertRaises(PackageError) as ctx:
+            parse_gedcom_bytes(raw)
+        self.assertEqual(ctx.exception.code, "UNSUPPORTED_UNKNOWN_PARENT_METADATA")
 
     def test_union_delete_keeps_multiple_slots_and_database_integrity(self) -> None:
         child = self.service.create_person({"full_name": "Törléspróba gyermek"})
@@ -3222,6 +3291,7 @@ class HTTPServerIntegrationTests(unittest.TestCase):
         self.assertEqual(status, 200)
         self.assertEqual(ver["backend_version"], BACKEND_VERSION)
         self.assertEqual(ver["schema_version"], CURRENT_SCHEMA_VERSION)
+        self.assertEqual(ver["api_contract_version"], 1)
 
         # 404 returns structured ok:false Hungarian error
         status, not_found = self._req("GET", "/api/ismeretlen-veg-pont")
