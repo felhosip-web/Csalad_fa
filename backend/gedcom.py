@@ -427,6 +427,7 @@ def export_gedcom_text(
     # Build family groups: existing unions + synthetic single-parent families for unlinked relations
     families: list[dict[str, Any]] = []
     union_to_fam_idx: dict[str, int] = {}
+    union_by_id = {union.id: union for union in unions}
 
     for u in unions:
         fam_idx = len(families)
@@ -499,8 +500,26 @@ def export_gedcom_text(
             person_fams.setdefault(fam["partner2_id"], []).append(fam["xref"])
 
     for rel in relations:
-        if rel.union_id and rel.union_id in union_to_fam_idx:
-            fam_idx = union_to_fam_idx[rel.union_id]
+        target_union_id = rel.union_id if rel.union_id in union_to_fam_idx else None
+        if target_union_id is None:
+            # Older relation rows may have no union_id even though their known
+            # parent is a partner of the union that owns this child's slot.
+            # Attach the known relationship to that FAM only when the match is
+            # unambiguous; never guess between multiple unions.
+            candidate_union_ids = {
+                slot.union_id
+                for slot in unknown_slots
+                if slot.child_id == rel.child_id
+                and slot.union_id in union_to_fam_idx
+                and rel.parent_id in (
+                    union_by_id[slot.union_id].partner1_id,
+                    union_by_id[slot.union_id].partner2_id,
+                )
+            }
+            if len(candidate_union_ids) == 1:
+                target_union_id = next(iter(candidate_union_ids))
+        if target_union_id is not None:
+            fam_idx = union_to_fam_idx[target_union_id]
         else:
             if rel.parent_id not in single_parent_fam_idx:
                 fam_idx = len(families)
