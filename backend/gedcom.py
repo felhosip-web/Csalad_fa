@@ -455,7 +455,7 @@ def export_gedcom_text(
 
     single_parent_fam_idx: dict[str, int] = {}
     seen_fam_child: set[tuple[int, str]] = set()
-    person_famc: dict[str, list[tuple[str, str]]] = {}
+    person_famc: dict[str, list[tuple[str, str, str | None]]] = {}
     person_fams: dict[str, list[str]] = {}
 
     # Unknown-parent slots use a separate family-level extension. They are
@@ -514,9 +514,11 @@ def export_gedcom_text(
 
     for rel in relations:
         target_union_id = rel.union_id if rel.union_id in union_to_fam_idx else None
+        retained_famc_xref: str | None = None
         if target_union_id is not None and not union_can_represent_known_links(
             target_union_id, rel.child_id
         ):
+            retained_famc_xref = union_metadata.get(target_union_id, {}).get("original_xref")
             target_union_id = None
         if target_union_id is not None:
             fam_idx = union_to_fam_idx[target_union_id]
@@ -558,7 +560,9 @@ def export_gedcom_text(
                 families[fam_idx]["children"][existing_index] = (
                     child_id, rel.relation_type, unknown_types, True, rel.union_id
                 )
-            person_famc.setdefault(rel.child_id, []).append((fam_xref, rel.relation_type))
+            person_famc.setdefault(rel.child_id, []).append(
+                (fam_xref, rel.relation_type, retained_famc_xref)
+            )
 
     person_by_id = {p.id: p for p in persons}
     sources_by_person: dict[str, list[PersonSourceLink]] = {}
@@ -661,7 +665,7 @@ def export_gedcom_text(
                 continue
             _emit_saved_node(lines, extra, 1)
 
-        for fam_xref, rel_type in person_famc.get(p.id, []):
+        for fam_xref, rel_type, retained_famc_xref in person_famc.get(p.id, []):
             lines.append(f"1 FAMC {fam_xref}")
             pedi = {
                 "biological": "BIRTH",
@@ -673,7 +677,8 @@ def export_gedcom_text(
             elif rel_type in {"step", "guardian"}:
                 lines.append("2 PEDI OTHER")
                 _emit_multiline(lines, 3, "PHRASE", rel_type)
-            for extra in person_data.get("family_links", {}).get("FAMC", {}).get(fam_xref, []):
+            metadata_famc_xref = retained_famc_xref or fam_xref
+            for extra in person_data.get("family_links", {}).get("FAMC", {}).get(metadata_famc_xref, []):
                 _emit_saved_node(lines, extra, 2)
 
         for fam_xref in dict.fromkeys(person_fams.get(p.id, [])):
@@ -1159,6 +1164,7 @@ def _validate_record_references(roots: list[_GedNode]) -> None:
             or cmap.get("MARR")
             or cmap.get("DIV")
             or cmap.get("_USTAT")
+            or bool(relation_only_nodes[0].children)
         ):
             raise PackageError(
                 f"A GEDCOM {family.xref} rekord érvénytelen _FTREE_LINK_ONLY jelölést tartalmaz.",
@@ -1735,7 +1741,6 @@ def parse_gedcom_bytes(raw_bytes: bytes, *, override_tree_name: str | None = Non
                     and not (
                         child.tag == "_UNKPS"
                         and child.value.strip().upper() == "Y"
-                        and bool(child.children)
                     )
                 ]
                 + [
