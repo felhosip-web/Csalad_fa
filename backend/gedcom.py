@@ -467,6 +467,10 @@ def export_gedcom_text(
         for original_xref in child_data.get("family_links", {}).get("FAMC", {}):
             famc_people_by_xref.setdefault(original_xref, set()).add(child_id)
     relation_original_fam_by_pair: dict[tuple[str, str], str] = {}
+    for child_id, child_data in person_metadata.items():
+        for original_xref, parent_ids in child_data.get("relation_only_family_parents", {}).items():
+            for parent_id in parent_ids:
+                relation_original_fam_by_pair[(parent_id, child_id)] = original_xref
     for parent_id, parent_data in person_metadata.items():
         for original_xref in parent_data.get("family_links", {}).get("FAMS", {}):
             for child_id in famc_people_by_xref.get(original_xref, set()):
@@ -1788,6 +1792,10 @@ def parse_gedcom_bytes(raw_bytes: bytes, *, override_tree_name: str | None = Non
             child_id = indi_xref_to_id.get(child_xref)
             if not child_id:
                 continue
+            if relation_only:
+                person_metadata[child_id].setdefault("relation_only_family_parents", {})[fam_xref] = [
+                    parent_id for parent_id in (p1_id, p2_id) if parent_id
+                ]
             c_sub = _child_map(chil_node)
             union_reference_nodes = c_sub.get("_FTREE_UNION", [])
             if len(union_reference_nodes) > 1 or (
