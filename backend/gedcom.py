@@ -1165,8 +1165,8 @@ def _validate_record_references(roots: list[_GedNode]) -> None:
             if len(child_markers) > 1:
                 raise PackageError("A GEDCOM CHIL rekord ismétlődő _UNKP Y mezőt tartalmaz.", code="INVALID_GEDCOM_FAMILY")
             unknown_relation_nodes = child_map.get("_UNKR", [])
-            if unknown_relation_nodes and not child_markers and not unknown_parent:
-                raise PackageError("A GEDCOM CHIL/_UNKR mezőhöz hiányzik az _UNKP Y jelölő.", code="INVALID_GEDCOM_FAMILY")
+            if unknown_relation_nodes and not child_markers:
+                raise PackageError("A GEDCOM CHIL/_UNKR mezőhöz hiányzik a gyermek-szintű _UNKP Y jelölő.", code="INVALID_GEDCOM_FAMILY")
             unknown_relation_types = [
                 _normalize_gedcom_relation(item.value, "CHIL/_UNKR")
                 for item in unknown_relation_nodes
@@ -1181,6 +1181,12 @@ def _validate_record_references(roots: list[_GedNode]) -> None:
                 code="INVALID_GEDCOM_FAMILY",
             )
         if not husbands and not wives and has_unknown_parent:
+            if unknown_parent and not any(child_unknown_flags):
+                raise PackageError(
+                    f"A GEDCOM {family.xref} parentless családi rekordja csak régi, családi szintű _UNKP Y jelölést tartalmaz; a gyermekhez rendelés nem egyértelmű.",
+                    code="AMBIGUOUS_UNKNOWN_PARENT_MARKER",
+                    hint="Használj gyermek-szintű CHIL/_UNKP Y jelölést, hogy az ismeretlen szülői hely pontosan visszaállítható legyen.",
+                )
             unsupported = [
                 child.tag for child in family.children
                 if child.tag != "CHIL"
@@ -1668,13 +1674,13 @@ def parse_gedcom_bytes(raw_bytes: bytes, *, override_tree_name: str | None = Non
                         continue
                     seen_rel.add((child_id, parent_id))
                     relations.append(
-                    {
-                        "child_id": child_id,
-                        "parent_id": parent_id,
-                        "union_id": union_id,
-                        "relation_type": rel_type,
-                    }
-                )
+                        {
+                            "child_id": child_id,
+                            "parent_id": parent_id,
+                            "union_id": union_id,
+                            "relation_type": rel_type,
+                        }
+                    )
 
     extra_records = [
         _node_to_data(node)
