@@ -1418,6 +1418,38 @@ class SchemaAndServiceTests(unittest.TestCase):
         self.assertEqual(snapshot["parent_child"], [])
 
 
+    def test_gedcom_roundtrip_keeps_linked_and_unlinked_same_type_slots_distinct(self) -> None:
+        child = self.service.create_person({"full_name": "Kétféle adoptív hely gyermeke"})
+        parent_a = self.service.create_person({"full_name": "Slot unió szülő A"})
+        parent_b = self.service.create_person({"full_name": "Slot unió szülő B"})
+        union = self.service.create_union({
+            "partner1_id": parent_a["id"],
+            "partner2_id": parent_b["id"],
+            "status": "partner",
+        })
+        self.service.add_unknown_parent_slot({
+            "child_id": child["id"], "union_id": union["id"], "relation_type": "adoptive"
+        })
+        self.service.add_unknown_parent_slot({
+            "child_id": child["id"], "relation_type": "adoptive"
+        })
+
+        exported = self.service.export_gedcom()
+        restored = FamilyTreeService(Path(self.tmp.name) / "linked-and-unlinked-slots")
+        restored.import_gedcom(exported.encode("utf-8"))
+        restored_child = next(
+            person for person in restored.get_tree_snapshot()["persons"]
+            if person["full_name"] == "Kétféle adoptív hely gyermeke"
+        )
+        slots = [
+            slot for slot in restored.get_tree_snapshot()["unknown_parent_slots"]
+            if slot["child_id"] == restored_child["id"]
+        ]
+        self.assertEqual(len(slots), 2)
+        self.assertEqual({slot["relation_type"] for slot in slots}, {"adoptive"})
+        self.assertEqual(sum(slot["union_id"] is None for slot in slots), 1)
+        self.assertEqual(sum(slot["union_id"] is not None for slot in slots), 1)
+
     def test_unknown_parent_union_roundtrip_preserves_each_union(self) -> None:
         child = self.service.create_person({"full_name": "Több unionos gyermek"})
         parent_a = self.service.create_person({"full_name": "Első szülő"})
