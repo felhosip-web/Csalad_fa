@@ -1427,10 +1427,10 @@ class SchemaAndServiceTests(unittest.TestCase):
             "partner2_id": parent_b["id"],
             "status": "partner",
         })
-        self.service.add_unknown_parent_slot({"expected_workspace_revision": self.service.get_tree_snapshot()["workspace_revision"], 
+        self.service.add_unknown_parent_slot({"expected_workspace_revision": self.service.get_tree_snapshot()["workspace_revision"],
             "child_id": child["id"], "union_id": union["id"], "relation_type": "adoptive"
         })
-        self.service.add_unknown_parent_slot({"expected_workspace_revision": self.service.get_tree_snapshot()["workspace_revision"], 
+        self.service.add_unknown_parent_slot({"expected_workspace_revision": self.service.get_tree_snapshot()["workspace_revision"],
             "child_id": child["id"], "relation_type": "adoptive"
         })
 
@@ -1488,7 +1488,7 @@ class SchemaAndServiceTests(unittest.TestCase):
             "parent_id": parent_a["id"],
             "relation_type": "biological",
         })
-        self.service.add_unknown_parent_slot({"expected_workspace_revision": self.service.get_tree_snapshot()["workspace_revision"], 
+        self.service.add_unknown_parent_slot({"expected_workspace_revision": self.service.get_tree_snapshot()["workspace_revision"],
             "child_id": child["id"],
             "union_id": union["id"],
             "relation_type": "adoptive",
@@ -1538,7 +1538,7 @@ class SchemaAndServiceTests(unittest.TestCase):
         self.service.add_parent_child({
             "child_id": child["id"], "parent_id": parent_b["id"], "relation_type": "biological"
         })
-        self.service.add_unknown_parent_slot({"expected_workspace_revision": self.service.get_tree_snapshot()["workspace_revision"], 
+        self.service.add_unknown_parent_slot({"expected_workspace_revision": self.service.get_tree_snapshot()["workspace_revision"],
             "child_id": child["id"], "union_id": union["id"], "relation_type": "foster"
         })
 
@@ -1587,7 +1587,7 @@ class SchemaAndServiceTests(unittest.TestCase):
             "child_id": child["id"], "parent_id": parent_b["id"],
             "union_id": union["id"], "relation_type": "biological",
         })
-        self.service.add_unknown_parent_slot({"expected_workspace_revision": self.service.get_tree_snapshot()["workspace_revision"], 
+        self.service.add_unknown_parent_slot({"expected_workspace_revision": self.service.get_tree_snapshot()["workspace_revision"],
             "child_id": child["id"], "union_id": union["id"], "relation_type": "foster"
         })
 
@@ -1752,7 +1752,7 @@ class SchemaAndServiceTests(unittest.TestCase):
         sole_union = self.service.create_union({
             "partner1_id": sole_parent["id"], "partner2_id": None, "status": "partner"
         })
-        self.service.add_unknown_parent_slot({"expected_workspace_revision": self.service.get_tree_snapshot()["workspace_revision"], 
+        self.service.add_unknown_parent_slot({"expected_workspace_revision": self.service.get_tree_snapshot()["workspace_revision"],
             "child_id": child["id"], "union_id": sole_union["id"], "relation_type": "foster"
         })
         self.service.add_unknown_parent_slot({"expected_workspace_revision": self.service.get_tree_snapshot()["workspace_revision"], "child_id": child["id"], "relation_type": "foster"})
@@ -1881,7 +1881,7 @@ class SchemaAndServiceTests(unittest.TestCase):
         snapshot = self.service.get_tree_snapshot()
         union_id = snapshot["unions"][0]["id"]
         child = next(person for person in snapshot["persons"] if person["full_name"] == "Gyermek C")
-        self.service.add_unknown_parent_slot({"expected_workspace_revision": self.service.get_tree_snapshot()["workspace_revision"], 
+        self.service.add_unknown_parent_slot({"expected_workspace_revision": self.service.get_tree_snapshot()["workspace_revision"],
             "child_id": child["id"], "union_id": union_id, "relation_type": "adoptive"
         })
         exported = self.service.export_gedcom()
