@@ -472,8 +472,11 @@ export default function App() {
             <button
               type="button"
               title="Új személy felvétele a családfába"
-              onClick={() => setQuickAdd({ type: 'root' })}
-              className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-700 px-4 py-2 text-xs font-medium text-white hover:bg-emerald-800 whitespace-nowrap shrink-0"
+              onClick={() => {
+                if (backendVersionState.status === 'ready') setQuickAdd({ type: 'root' });
+              }}
+              disabled={backendVersionState.status !== 'ready'}
+              className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-700 px-4 py-2 text-xs font-medium text-white hover:bg-emerald-800 whitespace-nowrap shrink-0 disabled:cursor-not-allowed disabled:opacity-50"
             >
               <Plus className="h-3.5 w-3.5" />
               Új személy
@@ -536,7 +539,9 @@ export default function App() {
                 onAddUnknownParent={async (childId) => {
                   try {
                     await familyApi.createUnknownParentSlot({ child_id: childId });
-                    await loadSnapshot(childId, 'Ismeretlen szülő rögzítve.', search, editorDirty);
+                    // Slot creation only changes snapshot state. Never replace
+                    // the selected editor bundle as part of this refresh.
+                    await loadSnapshot(childId, 'Ismeretlen szülő rögzítve.', search, true);
                   } catch (err) {
                     showError(err, { title: 'Mentési hiba', fallbackMessage: 'Nem sikerült rögzíteni az ismeretlen szülőt.' });
                   }
@@ -548,7 +553,9 @@ export default function App() {
                 undoBusy={undoBusy}
                 onSelectPerson={(id) => requestSelectPerson(id, false, false)}
                 onOpenEditor={(id) => requestSelectPerson(id, true, false)}
-                onOpenQuickAdd={(mode) => setQuickAdd(mode)}
+                onOpenQuickAdd={(mode) => {
+                    if (backendVersionState.status === 'ready') setQuickAdd(mode);
+                  }}
                 onUndo={handleUndo}
                 onSeedSample={handleSeedSample}
               />
@@ -567,7 +574,9 @@ export default function App() {
                   }}
                   onFocusOnTree={(id) => requestSelectPerson(id, false, true)}
                   onSelectPerson={(id) => void performSelectPerson(id, true, true)}
-                  onOpenQuickAdd={(mode) => setQuickAdd(mode)}
+                  onOpenQuickAdd={(mode) => {
+                    if (backendVersionState.status === 'ready') setQuickAdd(mode);
+                  }}
                   onDirtyChange={handleEditorDirtyChange}
                   onRefresh={(id, msg) => loadSnapshot(id, msg)}
                   onError={showError}
@@ -711,7 +720,9 @@ export default function App() {
                   availableSources={snapshot.sources ?? []}
                   onFocusOnTree={(id) => requestSelectPerson(id, false, true)}
                   onSelectPerson={(id) => void performSelectPerson(id, false, false)}
-                  onOpenQuickAdd={(mode) => setQuickAdd(mode)}
+                  onOpenQuickAdd={(mode) => {
+                    if (backendVersionState.status === 'ready') setQuickAdd(mode);
+                  }}
                   onDirtyChange={handleEditorDirtyChange}
                   onRefresh={(id, msg) => loadSnapshot(id, msg)}
                   onError={showError}
@@ -746,7 +757,7 @@ export default function App() {
         />
       )}
 
-      {quickAdd && (
+      {quickAdd && backendVersionState.status === 'ready' && (
         <QuickAddModal
           mode={quickAdd}
           existingPersons={allPersons}
