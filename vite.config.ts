@@ -13,7 +13,7 @@ export default defineConfig(() => {
   return {
     define: {
       __FRONTEND_VERSION__: JSON.stringify(frontendVersion),
-      __API_CONTRACT_VERSION__: JSON.stringify(2),
+      __API_CONTRACT_VERSION__: JSON.stringify(3),
     },
     plugins: [
       react(),
