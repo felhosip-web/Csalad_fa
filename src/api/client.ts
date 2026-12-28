@@ -66,7 +66,7 @@ async function parseErrorResponse(res: Response): Promise<ApiError> {
   return new ApiError(msg, res.status, code, hint);
 }
 
-async function assertMutationCompatibility(): Promise<void> {
+async function assertApiCompatibility(): Promise<void> {
   let versionResponse: Response;
   try {
     versionResponse = await fetch('/api/version', { cache: 'no-store' });
@@ -98,9 +98,10 @@ async function assertMutationCompatibility(): Promise<void> {
 }
 
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
-  const method = (init?.method || 'GET').toUpperCase();
-  if (!['GET', 'HEAD', 'OPTIONS'].includes(method)) {
-    await assertMutationCompatibility();
+  // All workspace data requests must fail closed against an incompatible
+  // backend, not only writes. Version and health are the bootstrap endpoints.
+  if (path !== '/api/version' && path !== '/api/health') {
+    await assertApiCompatibility();
   }
 
   let res: Response;
