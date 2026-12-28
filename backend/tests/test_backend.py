@@ -1605,6 +1605,19 @@ class SchemaAndServiceTests(unittest.TestCase):
         self.assertEqual(len(restored.get_tree_snapshot()["unknown_parent_slots"]), 1)
         self.assertIn("1 _UNKP Y", restored.export_gedcom())
 
+    def test_relation_only_gedcom_family_rejects_unpreserved_metadata(self) -> None:
+        raw = (
+            GEDCOM_HEADER
+            + "0 @I1@ INDI\n1 NAME Parent /Example/\n"
+            + "0 @I2@ INDI\n1 NAME Child /Example/\n"
+            + "0 @F1@ FAM\n1 HUSB @I1@\n1 _FTREE_LINK_ONLY Y\n"
+            + "1 CHIL @I2@\n2 _PEDI biological\n"
+            + "1 NOTE Do not silently drop this note\n0 TRLR\n"
+        ).encode("utf-8")
+        with self.assertRaises(PackageError) as ctx:
+            parse_gedcom_bytes(raw)
+        self.assertEqual(ctx.exception.code, "UNSUPPORTED_GEDCOM_FAMILY_METADATA")
+
     def test_parentless_unknown_gedcom_family_rejects_nested_metadata(self) -> None:
         raw = (
             GEDCOM_HEADER
