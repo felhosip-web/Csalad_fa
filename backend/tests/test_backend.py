@@ -1387,7 +1387,7 @@ class SchemaAndServiceTests(unittest.TestCase):
         ]
         for method_name, operation in operations:
             with self.subTest(operation=method_name):
-                original_history = [mock.sentinel.oldest] * MAX_UNDO_STEPS
+                original_history = [mock.Mock(label="oldest") for _ in range(MAX_UNDO_STEPS)]
                 self.service._undo_stack = list(original_history)
                 with mock.patch.object(
                     FamilyRepository,
