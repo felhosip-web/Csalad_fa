@@ -1415,6 +1415,22 @@ class SchemaAndServiceTests(unittest.TestCase):
         union = self.service.create_union({"partner1_id": parent_a["id"], "partner2_id": parent_b["id"], "status": "partner"})
         self.service.add_unknown_parent_slot({"child_id": child["id"], "union_id": union["id"], "relation_type": "adoptive"})
         self.service.add_unknown_parent_slot({"child_id": child["id"], "relation_type": "adoptive"})
+
+        # Recreate the v4 index/state to verify that the v5 migration removes
+        # the collision-prone constraint before a union deletion is attempted.
+        conn = connect_sqlite(self.service.db_path)
+        try:
+            conn.execute(
+                "CREATE UNIQUE INDEX idx_unknown_parent_slots_unlinked_type "
+                "ON unknown_parent_slots(child_id, relation_type) WHERE union_id IS NULL;"
+            )
+            conn.execute("DELETE FROM schema_migrations WHERE version = 5;")
+            conn.execute("PRAGMA user_version = 4;")
+            conn.commit()
+            self.assertEqual(ensure_schema(conn), CURRENT_SCHEMA_VERSION)
+        finally:
+            conn.close()
+
         self.service.delete_union(union["id"])
         slots = self.service.get_tree_snapshot()["unknown_parent_slots"]
         self.assertEqual(len(slots), 2)
