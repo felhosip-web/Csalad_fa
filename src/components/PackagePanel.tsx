@@ -89,10 +89,18 @@ export function PackagePanel({ meta, workspaceRevision, onRefresh, onError }: Pa
         application_key: '',
       });
       if (settings.connected) {
-        const result = await familyApi.listB2Backups();
-        if (!isActive()) return;
-        setB2Backups(result.backups);
-        setB2BackupsLoaded(true);
+        try {
+          const result = await familyApi.listB2Backups();
+          if (!isActive()) return;
+          setB2Backups(result.backups);
+          setB2BackupsLoaded(true);
+        } catch (err) {
+          if (isActive()) {
+            setB2Backups([]);
+            setB2BackupsLoaded(false);
+            onError(err, { title: 'B2-mentések betöltési hiba' });
+          }
+        }
       } else {
         setB2Backups([]);
         setB2BackupsLoaded(false);
