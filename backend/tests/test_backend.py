@@ -1538,6 +1538,50 @@ class SchemaAndServiceTests(unittest.TestCase):
         self.assertEqual(len(snapshot["unknown_parent_slots"]), 1)
         self.assertEqual(snapshot["unknown_parent_slots"][0]["relation_type"], "foster")
 
+    def test_mixed_parent_types_keep_explicit_union_assignment_in_gedcom(self) -> None:
+        child = self.service.create_person({"full_name": "Unióhoz rendelt eltérő típusú gyermek"})
+        parent_a = self.service.create_person({"full_name": "Unió adoptív szülő"})
+        parent_b = self.service.create_person({"full_name": "Unió biológiai szülő"})
+        union = self.service.create_union({
+            "partner1_id": parent_a["id"],
+            "partner2_id": parent_b["id"],
+            "status": "partner",
+        })
+        self.service.add_parent_child({
+            "child_id": child["id"], "parent_id": parent_a["id"],
+            "union_id": union["id"], "relation_type": "adoptive",
+        })
+        self.service.add_parent_child({
+            "child_id": child["id"], "parent_id": parent_b["id"],
+            "union_id": union["id"], "relation_type": "biological",
+        })
+        self.service.add_unknown_parent_slot({
+            "child_id": child["id"], "union_id": union["id"], "relation_type": "foster"
+        })
+
+        exported = self.service.export_gedcom()
+        self.assertEqual(exported.count("_FTREE_UNION "), 2)
+        restored = FamilyTreeService(Path(self.tmp.name) / "mixed-parent-types-with-union")
+        restored.import_gedcom(exported.encode("utf-8"))
+        snapshot = restored.get_tree_snapshot()
+        restored_child = next(
+            person for person in snapshot["persons"]
+            if person["full_name"] == "Unióhoz rendelt eltérő típusú gyermek"
+        )
+        restored_relations = [
+            relation for relation in snapshot["parent_child"]
+            if relation["child_id"] == restored_child["id"]
+        ]
+        self.assertEqual(
+            {relation["relation_type"] for relation in restored_relations},
+            {"adoptive", "biological"},
+        )
+        restored_slot = snapshot["unknown_parent_slots"][0]
+        self.assertTrue(all(
+            relation["union_id"] == restored_slot["union_id"]
+            for relation in restored_relations
+        ))
+
     def test_partnered_legacy_family_level_unkp_y_remains_opaque(self) -> None:
         raw = (
             GEDCOM_HEADER
