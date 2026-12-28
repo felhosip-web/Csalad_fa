@@ -77,6 +77,7 @@ export function PackagePanel({ meta, workspaceRevision, onRefresh, onError }: Pa
 
   const loadB2Settings = useCallback(async () => {
     const isActive = () => panelActiveRef.current;
+    if (!isActive()) return;
     setB2Loading(true);
     setB2LoadError(false);
     try {
