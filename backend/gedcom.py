@@ -1159,7 +1159,8 @@ def _validate_record_references(roots: list[_GedNode]) -> None:
         relation_only_nodes = [node for node in cmap.get("_FTREE_LINK_ONLY", []) if node.value.strip() == "2"]
         if relation_only_nodes and (
             len(relation_only_nodes) != 1
-            or relation_only_nodes[0].value.strip().upper() != "Y"
+            or len(cmap.get("_FTREE_LINK_ONLY", [])) != 1
+            or relation_only_nodes[0].value.strip() != "2"
             or bool(husbands) == bool(wives)
             or cmap.get("MARR")
             or cmap.get("DIV")
