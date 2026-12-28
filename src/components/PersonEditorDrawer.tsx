@@ -135,6 +135,13 @@ export function PersonEditorDrawer({
       death_date: string; is_living: boolean; notes: string;
     };
   } | null>(null);
+  const saveContextRef = useRef({ personId: person.id, generation: 0 });
+  if (saveContextRef.current.personId !== person.id) {
+    saveContextRef.current = {
+      personId: person.id,
+      generation: saveContextRef.current.generation + 1,
+    };
+  }
 
   // Forrás hozzáadása űrlap állapot
   const [addingSource, setAddingSource] = useState(false);
@@ -159,6 +166,7 @@ export function PersonEditorDrawer({
   }, [initialValues]);
 
   useEffect(() => {
+    setSaving(false);
     setAddingSource(false);
     setDuplicateMatches(null);
     setSourceMode('new');
@@ -229,6 +237,8 @@ export function PersonEditorDrawer({
   }, [confirmState, duplicateMatches, onClose, requestClose, saving, showCloseButton]);
 
   async function savePerson(skipDuplicateCheck = false) {
+    const saveContext = saveContextRef.current;
+    const submittedPersonId = person.id;
     const submittedPayload = {
       full_name: fullName,
       birth_name: birthName,
@@ -275,7 +285,8 @@ export function PersonEditorDrawer({
 
     setSaving(true);
     try {
-      const response = await familyApi.updatePerson(person.id, payload);
+      const response = await familyApi.updatePerson(submittedPersonId, payload);
+      if (saveContextRef.current !== saveContext) return;
       pendingDuplicatePayloadRef.current = null;
       // Advance the baseline to the values actually persisted by the backend.
       // Fields edited while the request was pending remain untouched and are
@@ -299,14 +310,16 @@ export function PersonEditorDrawer({
       setDeathDate((current) => current === submittedFormValues.deathDate ? persistedValues.deathDate : current);
       setIsLiving((current) => current === submittedFormValues.isLiving ? persistedValues.isLiving : current);
       setNotes((current) => current === submittedFormValues.notes ? persistedValues.notes : current);
-      await onRefresh(person.id, 'A változások elmentve.');
+      await onRefresh(submittedPersonId, 'A változások elmentve.');
     } catch (err) {
-      onError(err, {
-        title: 'Mentési hiba',
-        fallbackMessage: 'Nem sikerült elmenteni a személy adatait.',
-      });
+      if (saveContextRef.current === saveContext) {
+        onError(err, {
+          title: 'Mentési hiba',
+          fallbackMessage: 'Nem sikerült elmenteni a személy adatait.',
+        });
+      }
     } finally {
-      setSaving(false);
+      if (saveContextRef.current === saveContext) setSaving(false);
     }
   }
 
