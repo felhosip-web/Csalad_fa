@@ -104,11 +104,21 @@ class FamilyTreeService:
         conn = connect_sqlite(self.db_path)
         return conn, FamilyRepository(conn)
 
-    def _push_undo(self, label: str, *, media_paths: list[str] | None = None) -> None:
-        """Save a SQLite backup and changed media before a mutating operation."""
-        self._undo_stack.append(self._make_undo_snapshot(label, media_paths=media_paths))
+    def _prepare_undo(
+        self, label: str, *, media_paths: list[str] | None = None
+    ) -> _UndoSnapshot:
+        """Prepare a rollback snapshot without changing the visible undo history."""
+        return self._make_undo_snapshot(label, media_paths=media_paths)
+
+    def _commit_undo(self, snapshot: _UndoSnapshot) -> None:
+        """Publish an undo snapshot only after the corresponding write commits."""
+        self._undo_stack.append(snapshot)
         if len(self._undo_stack) > MAX_UNDO_STEPS:
             self._undo_stack.pop(0)
+
+    def _push_undo(self, label: str, *, media_paths: list[str] | None = None) -> None:
+        """Save and publish an undo snapshot for legacy non-transactional callers."""
+        self._commit_undo(self._prepare_undo(label, media_paths=media_paths))
 
     def _make_undo_snapshot(
         self, label: str, *, media_paths: list[str] | None = None
@@ -678,9 +688,10 @@ class FamilyTreeService:
                 for slot in repo.list_unknown_parent_slots()
             ):
                 raise ConflictError("Ehhez a gyermekhez már rögzítettél ilyen ismeretlen szülői helyet.")
-            self._push_undo("Ismeretlen szülő rögzítése")
+            undo_snapshot = self._prepare_undo("Ismeretlen szülő rögzítése")
             slot = repo.create_unknown_parent_slot(child_id=child_id, union_id=union_id, relation_type=relation_type)
             conn.commit()
+            self._commit_undo(undo_snapshot)
             return slot.to_dict()
         except Exception:
             conn.rollback()
@@ -694,9 +705,10 @@ class FamilyTreeService:
         try:
             conn.execute("BEGIN IMMEDIATE;")
             repo.get_unknown_parent_slot(slot_id)
-            self._push_undo("Ismeretlen szülői hely törlése")
+            undo_snapshot = self._prepare_undo("Ismeretlen szülői hely törlése")
             deleted = repo.delete_unknown_parent_slot(slot_id)
             conn.commit()
+            self._commit_undo(undo_snapshot)
             return {"deleted": deleted.to_dict()}
         except Exception:
             conn.rollback()
@@ -731,10 +743,11 @@ class FamilyTreeService:
                     "Ez a személy már ismert szülőként kapcsolódik ehhez a gyermekhez. "
                     "A meglévő kapcsolat nem módosult; válaszd ki a megfelelő személyt vagy töröld külön a régi kapcsolatot."
                 )
-            self._push_undo("Ismeretlen szülő azonosítása")
+            undo_snapshot = self._prepare_undo("Ismeretlen szülő azonosítása")
             relation = repo.upsert_parent_child(child_id=slot.child_id, parent_id=parent_id, union_id=target_union_id, relation_type=slot.relation_type)
             repo.delete_unknown_parent_slot(slot_id)
             conn.commit()
+            self._commit_undo(undo_snapshot)
             return {"relation": relation.to_dict(), "resolved_slot_id": slot_id}
         except Exception:
             conn.rollback()
