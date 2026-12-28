@@ -1831,7 +1831,7 @@ class SchemaAndServiceTests(unittest.TestCase):
     def test_gedcom_famc_metadata_survives_synthetic_single_parent_family(self) -> None:
         gedcom = (
             GEDCOM_HEADER
-            + "0 @I1@ INDI\n1 NAME /Szülő/ A\n"
+            + "0 @I1@ INDI\n1 NAME /Szülő/ A\n1 FAMS @F1@\n2 NOTE Eredeti szülői családi metaadat\n"
             + "0 @I2@ INDI\n1 NAME /Szülő/ B\n"
             + "0 @I3@ INDI\n1 NAME /Gyermek/ C\n"
             + "1 FAMC @F1@\n2 NOTE Eredeti kutatási megjegyzés\n"
@@ -1846,6 +1846,7 @@ class SchemaAndServiceTests(unittest.TestCase):
 
         exported = self.service.export_gedcom()
         self.assertIn("Eredeti kutatási megjegyzés", exported)
+        self.assertIn("Eredeti szülői családi metaadat", exported)
         self.assertEqual(exported.count("1 FAMC "), 1)
         child_family = next(
             record for record in exported.split("0 @")[1:]
@@ -2715,6 +2716,35 @@ workspace.replace_workspace(root, prepared)
         with self.assertRaises(PackageError) as db_error:
             self.service.import_package(corrupt_archive)
         self.assertEqual(db_error.exception.code, "INVALID_DATABASE")
+        self.assertEqual(self._workspace_state(), before)
+
+        # A database claiming schema v5 but missing the new table must be
+        # rejected before replace_workspace can touch the active generation.
+        malformed_db = Path(self.tmp.name) / "missing-v5-table.db"
+        with zipfile.ZipFile(valid_archive) as source_zip:
+            malformed_db.write_bytes(source_zip.read("family.db"))
+        malformed_conn = sqlite3.connect(malformed_db)
+        try:
+            self.assertEqual(malformed_conn.execute("PRAGMA user_version;").fetchone()[0], 5)
+            malformed_conn.execute("DROP TABLE unknown_parent_slots;")
+            malformed_conn.commit()
+        finally:
+            malformed_conn.close()
+        malformed_bytes = malformed_db.read_bytes()
+        malformed_archive = Path(self.tmp.name) / "missing-v5-table.ftree"
+        with zipfile.ZipFile(valid_archive) as source_zip, zipfile.ZipFile(malformed_archive, "w") as target_zip:
+            for entry in source_zip.infolist():
+                data = source_zip.read(entry.filename)
+                if entry.filename == "family.db":
+                    data = malformed_bytes
+                elif entry.filename == "meta.json":
+                    metadata = json.loads(data.decode("utf-8"))
+                    metadata["checksums"]["family.db"] = hashlib.sha256(malformed_bytes).hexdigest()
+                    data = json.dumps(metadata, ensure_ascii=False).encode("utf-8")
+                target_zip.writestr(entry.filename, data)
+        with self.assertRaises(PackageError) as schema_error:
+            self.service.import_package(malformed_archive)
+        self.assertEqual(schema_error.exception.code, "INVALID_DATABASE_SCHEMA")
         self.assertEqual(self._workspace_state(), before)
 
     def test_metadata_staging_and_failed_rollback_are_reported(self) -> None:
