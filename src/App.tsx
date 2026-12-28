@@ -210,11 +210,13 @@ export default function App() {
   const loadSnapshot = useCallback(
     async (preferPersonId?: string, feedbackMessage?: string, query = search, preserveEditorDraft = false) => {
       const requestId = ++snapshotRequestSeqRef.current;
+      let versionCheckComplete = false;
       try {
         setModalError(null);
         // Fail closed: never read or mutate a workspace until the running
         // backend confirms the API contract expected by this frontend build.
         const ver = await familyApi.version();
+        versionCheckComplete = true;
         if (requestId !== snapshotRequestSeqRef.current) return;
         if (ver.api_contract_version !== __API_CONTRACT_VERSION__) {
           setBackendVersionState({ status: 'unavailable' });
@@ -268,8 +270,9 @@ export default function App() {
         if (feedbackMessage) showToast(feedbackMessage);
       } catch (err) {
         if (requestId !== snapshotRequestSeqRef.current) return;
+        if (!versionCheckComplete) setBackendVersionState({ status: 'unavailable' });
         showError(err, {
-          title: 'Betöltési hiba',
+          title: versionCheckComplete ? 'Betöltési hiba' : 'Háttérprogram-verzió nem ellenőrizhető',
           onRetry: () => loadSnapshot(preferPersonId, feedbackMessage, query, preserveEditorDraft),
         });
       } finally {
