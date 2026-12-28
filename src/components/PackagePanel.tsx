@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState, type ChangeEvent, type FormEvent } from 'react';
+import { useCallback, useEffect, useRef, useState, type ChangeEvent, type FormEvent } from 'react';
 import {
   AlertTriangle,
   CheckCircle2,
@@ -69,12 +69,14 @@ export function PackagePanel({ meta, workspaceRevision, onRefresh, onError }: Pa
   const [b2BackupsLoaded, setB2BackupsLoaded] = useState(false);
   const [b2Loading, setB2Loading] = useState(true);
   const [b2LoadError, setB2LoadError] = useState(false);
+  const panelActiveRef = useRef(false);
 
   useEffect(() => {
     setTreeName(meta.tree_name);
   }, [meta.tree_name]);
 
-  const loadB2Settings = useCallback(async (isActive: () => boolean = () => true) => {
+  const loadB2Settings = useCallback(async () => {
+    const isActive = () => panelActiveRef.current;
     setB2Loading(true);
     setB2LoadError(false);
     try {
@@ -109,7 +111,10 @@ export function PackagePanel({ meta, workspaceRevision, onRefresh, onError }: Pa
       if (isActive()) {
         setB2Settings(null);
         setB2LoadError(true);
-        onError(err, { title: 'B2 beállítások betöltési hiba', onRetry: loadB2Settings });
+        onError(err, {
+          title: 'B2 beállítások betöltési hiba',
+          onRetry: () => loadB2Settings(),
+        });
       }
     } finally {
       if (isActive()) setB2Loading(false);
@@ -117,9 +122,9 @@ export function PackagePanel({ meta, workspaceRevision, onRefresh, onError }: Pa
   }, [onError]);
 
   useEffect(() => {
-    let active = true;
-    void loadB2Settings(() => active);
-    return () => { active = false; };
+    panelActiveRef.current = true;
+    void loadB2Settings();
+    return () => { panelActiveRef.current = false; };
   }, [loadB2Settings]);
 
   const safeFilename =
