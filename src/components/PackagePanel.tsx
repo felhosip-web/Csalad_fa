@@ -1,4 +1,4 @@
-import { useEffect, useState, type ChangeEvent, type FormEvent } from 'react';
+import { useCallback, useEffect, useState, type ChangeEvent, type FormEvent } from 'react';
 import {
   AlertTriangle,
   CheckCircle2,
@@ -74,11 +74,12 @@ export function PackagePanel({ meta, workspaceRevision, onRefresh, onError }: Pa
     setTreeName(meta.tree_name);
   }, [meta.tree_name]);
 
-  async function loadB2Settings() {
+  const loadB2Settings = useCallback(async (isActive: () => boolean = () => true) => {
     setB2Loading(true);
     setB2LoadError(false);
     try {
       const settings = await familyApi.getB2Settings();
+      if (!isActive()) return;
       setB2Settings(settings);
       setB2Form({
         enabled: settings.enabled,
@@ -89,6 +90,7 @@ export function PackagePanel({ meta, workspaceRevision, onRefresh, onError }: Pa
       });
       if (settings.connected) {
         const result = await familyApi.listB2Backups();
+        if (!isActive()) return;
         setB2Backups(result.backups);
         setB2BackupsLoaded(true);
       } else {
@@ -96,17 +98,21 @@ export function PackagePanel({ meta, workspaceRevision, onRefresh, onError }: Pa
         setB2BackupsLoaded(false);
       }
     } catch (err) {
-      setB2Settings(null);
-      setB2LoadError(true);
-      onError(err, { title: 'B2 beállítások betöltési hiba', onRetry: loadB2Settings });
+      if (isActive()) {
+        setB2Settings(null);
+        setB2LoadError(true);
+        onError(err, { title: 'B2 beállítások betöltési hiba', onRetry: loadB2Settings });
+      }
     } finally {
-      setB2Loading(false);
+      if (isActive()) setB2Loading(false);
     }
-  }
+  }, [onError]);
 
   useEffect(() => {
-    void loadB2Settings();
-  }, [onError]);
+    let active = true;
+    void loadB2Settings(() => active);
+    return () => { active = false; };
+  }, [loadB2Settings]);
 
   const safeFilename =
     (meta.tree_name || 'csaladfa')
