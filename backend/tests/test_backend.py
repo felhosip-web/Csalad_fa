@@ -1470,8 +1470,8 @@ class SchemaAndServiceTests(unittest.TestCase):
         raw = (
             GEDCOM_HEADER
             + "0 @I1@ INDI\\n1 NAME Child /Example/\\n"
-            + "0 @F1@ FAM\\n1 CHIL @I1@\\n2 _CUSTOM Do not drop\\n"
-            + "1 _UNKP Y\\n2 _UNKR biological\\n0 TRLR\\n"
+            + "0 @F1@ FAM\\n1 CHIL @I1@\\n2 _UNKP Y\\n2 _UNKR biological\\n"
+            + "2 _CUSTOM Do not drop\\n0 TRLR\\n"
         ).encode("utf-8")
         with self.assertRaises(PackageError) as ctx:
             parse_gedcom_bytes(raw)
