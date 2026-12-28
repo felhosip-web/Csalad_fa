@@ -1588,7 +1588,6 @@ def parse_gedcom_bytes(raw_bytes: bytes, *, override_tree_name: str | None = Non
                     _node_to_data(child)
                     for child in node.children
                     if child.tag not in {"HUSB", "WIFE", "CHIL", "MARR", "DIV", "NOTE", "_USTAT"}
-                    and not (child.tag == "_UNKP" and child.value.strip().upper() == "Y")
                 ]
                 + [
                     _node_to_data(extra_event)
