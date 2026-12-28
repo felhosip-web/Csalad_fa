@@ -587,6 +587,16 @@ def import_ftree_package_checked(
                         code="CORRUPT_DATABASE",
                     )
                 schema_ver = ensure_schema(conn)
+                if schema_ver >= 5:
+                    required_columns = {"id", "child_id", "union_id", "relation_type", "created_at"}
+                    table_rows = conn.execute("PRAGMA table_info(unknown_parent_slots);").fetchall()
+                    actual_columns = {str(row["name"]) for row in table_rows}
+                    if not table_rows or not required_columns.issubset(actual_columns):
+                        raise PackageError(
+                            "A csomag adatbázisának v5 sémája hiányos vagy sérült.",
+                            code="INVALID_DATABASE_SCHEMA",
+                            hint="A családfa adatbázisa nem tartalmazza az összes szükséges ismeretlen-szülői mezőt. Az aktív családfa változatlan maradt.",
+                        )
                 try:
                     FamilyRepository(conn).ensure_parent_child_graph_acyclic()
                 except ConflictError as exc:
