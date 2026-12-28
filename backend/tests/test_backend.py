@@ -3430,7 +3430,7 @@ class HTTPServerIntegrationTests(unittest.TestCase):
         self.assertEqual(status, 200)
         self.assertEqual(ver["backend_version"], BACKEND_VERSION)
         self.assertEqual(ver["schema_version"], CURRENT_SCHEMA_VERSION)
-        self.assertEqual(ver["api_contract_version"], 1)
+        self.assertEqual(ver["api_contract_version"], 2)
 
         # 404 returns structured ok:false Hungarian error
         status, not_found = self._req("GET", "/api/ismeretlen-veg-pont")
