@@ -1589,7 +1589,7 @@ def parse_gedcom_bytes(raw_bytes: bytes, *, override_tree_name: str | None = Non
                 if marker.value.strip().upper() == "Y"
             ]
             unknown_relation_nodes = c_sub.get("_UNKR", [])
-            if child_unknown_nodes and unknown_relation_nodes:
+            if (child_unknown_nodes or unknown_parent_nodes) and unknown_relation_nodes:
                 unknown_types = [
                     _normalize_gedcom_relation(item.value, "CHIL/_UNKR")
                     for item in unknown_relation_nodes
