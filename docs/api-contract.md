@@ -42,5 +42,5 @@ A GEDCOM, `.ftree`, üresfa- és mintaadat-csere teljes DB/metaadat/média-gener
 - `POST /api/relations` — `{ "child_id", "parent_id", "union_id", "relation_type" }` — Meglévő személyek összekötése ciklusellenőrzéssel.
 - \`DELETE /api/relations/{child_id}/{parent_id}\` — Szülő-gyermek kapcsolat bontása.
 - \`POST /api/unknown-parent-slots\` — \`{ "child_id", "union_id": null, "relation_type": "biological" }\` — Explicit ismeretlen szülői hely rögzítése, fiktív személy létrehozása nélkül.
-- \`DELETE /api/unknown-parent-slots/{slot_id}\` — Ismeretlen szülői hely törlése.
-- \`POST /api/unknown-parent-slots/{slot_id}/resolve\` — \`{ "parent_id", "union_id": null }\` — Az ismeretlen szülői hely feloldása egy meglévő személyre; a kapcsolat létrehozása és a placeholder törlése egy tranzakcióban történik.
+- `DELETE /api/unknown-parent-slots/{slot_id}` — Ismeretlen szülői hely törlése; JSON-törzsben kötelező az `expected_workspace_revision`.
+- `POST /api/unknown-parent-slots/{slot_id}/resolve` — `{ "parent_id", "union_id": null, "expected_workspace_revision": "..." }` — Revízióval védett feloldás; az ellenőrzés és a tranzakció ugyanazon workspace lock alatt fut.
