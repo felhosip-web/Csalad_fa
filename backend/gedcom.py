@@ -1171,6 +1171,26 @@ def _validate_record_references(roots: list[_GedNode]) -> None:
             if len(set(unknown_relation_types)) != len(unknown_relation_types):
                 raise PackageError("A GEDCOM CHIL rekord ismétlődő _UNKR értéket tartalmaz.", code="INVALID_GEDCOM_FAMILY")
             child_unknown_flags.append(bool(child_markers))
+        if husbands or wives:
+            unsupported_child_metadata = [
+                f"CHIL/{nested.tag}"
+                for child_node in cmap.get("CHIL", [])
+                for nested in child_node.children
+                if not (
+                    (
+                        nested.tag == "_UNKP"
+                        and nested.value.strip().upper() == "Y"
+                        and not nested.children
+                    )
+                    or (nested.tag in {"_UNKR", "_PEDI"} and not nested.children)
+                )
+            ]
+            if unsupported_child_metadata:
+                raise PackageError(
+                    f"A GEDCOM {family.xref} rekord nem támogatott gyermek-metaadatot tartalmaz: {', '.join(unsupported_child_metadata)}.",
+                    code="UNSUPPORTED_GEDCOM_CHIL_METADATA",
+                    hint="A nem támogatott CHIL mezőket az import nem dobja el észrevétlenül.",
+                )
         has_unknown_parent = unknown_parent or any(child_unknown_flags)
         if not husbands and not wives and not has_unknown_parent:
             raise PackageError(
