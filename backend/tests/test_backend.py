@@ -1369,7 +1369,7 @@ class SchemaAndServiceTests(unittest.TestCase):
         child = self.service.create_person({"full_name": "GEDCOM ismeretlen szülő gyermeke"})
         self.service.add_unknown_parent_slot({"child_id": child["id"]})
         exported = self.service.export_gedcom()
-        self.assertIn("1 _UNKP Y", exported)
+        self.assertIn("1 _UNKPS Y", exported)
         self.assertEqual(exported.count("1 FAMC "), 0)
 
         restored = FamilyTreeService(Path(self.tmp.name) / "unknown-parent-gedcom")
@@ -1397,7 +1397,7 @@ class SchemaAndServiceTests(unittest.TestCase):
         self.service.add_unknown_parent_slot({"child_id": child["id"], "union_id": union_a["id"], "relation_type": "foster"})
         self.service.add_unknown_parent_slot({"child_id": child["id"], "union_id": union_b["id"], "relation_type": "adoptive"})
         exported = self.service.export_gedcom()
-        self.assertEqual(exported.count("1 _UNKP Y"), 2)
+        self.assertEqual(exported.count("1 _UNKPS Y"), 2)
         self.assertEqual(exported.count("3 _UNKR "), 3)
         restored = FamilyTreeService(Path(self.tmp.name) / "unknown-parent-union-gedcom")
         restored.import_gedcom(exported.encode("utf-8"))
@@ -1438,7 +1438,7 @@ class SchemaAndServiceTests(unittest.TestCase):
         self.assertEqual(len(child_lines), 1)
         self.assertEqual(exported.count("1 FAMC "), 1)
         self.assertIn("2 _PEDI biological", exported)
-        self.assertIn("1 _UNKP Y", exported)
+        self.assertIn("1 _UNKPS Y", exported)
         self.assertIn("3 _UNKR adoptive", exported)
 
         restored = FamilyTreeService(Path(self.tmp.name) / "mixed-known-unknown-gedcom")
@@ -1459,6 +1459,48 @@ class SchemaAndServiceTests(unittest.TestCase):
         self.assertEqual(snapshot["parent_child"][0]["parent_id"], restored_known_parent["id"])
         self.assertEqual(snapshot["parent_child"][0]["relation_type"], "biological")
 
+    def test_mixed_known_parent_types_are_not_collapsed_by_union_slot(self) -> None:
+        child = self.service.create_person({"full_name": "Eltérő típusú szülőkapcsolatok gyermeke"})
+        parent_a = self.service.create_person({"full_name": "Adoptív ismert szülő"})
+        parent_b = self.service.create_person({"full_name": "Biológiai ismert szülő"})
+        union = self.service.create_union({
+            "partner1_id": parent_a["id"],
+            "partner2_id": parent_b["id"],
+            "status": "partner",
+        })
+        self.service.add_parent_child({
+            "child_id": child["id"], "parent_id": parent_a["id"], "relation_type": "adoptive"
+        })
+        self.service.add_parent_child({
+            "child_id": child["id"], "parent_id": parent_b["id"], "relation_type": "biological"
+        })
+        self.service.add_unknown_parent_slot({
+            "child_id": child["id"], "union_id": union["id"], "relation_type": "foster"
+        })
+
+        exported = self.service.export_gedcom()
+        self.assertEqual(exported.count("1 _UNKPS Y"), 1)
+        restored = FamilyTreeService(Path(self.tmp.name) / "mixed-known-parent-types")
+        restored.import_gedcom(exported.encode("utf-8"))
+        snapshot = restored.get_tree_snapshot()
+        restored_child = next(
+            person for person in snapshot["persons"]
+            if person["full_name"] == "Eltérő típusú szülőkapcsolatok gyermeke"
+        )
+        restored_parents = {
+            person["full_name"]: relation["relation_type"]
+            for relation in snapshot["parent_child"]
+            if relation["child_id"] == restored_child["id"]
+            for person in snapshot["persons"]
+            if person["id"] == relation["parent_id"]
+        }
+        self.assertEqual(restored_parents, {
+            "Adoptív ismert szülő": "adoptive",
+            "Biológiai ismert szülő": "biological",
+        })
+        self.assertEqual(len(snapshot["unknown_parent_slots"]), 1)
+        self.assertEqual(snapshot["unknown_parent_slots"][0]["relation_type"], "foster")
+
     def test_partnered_legacy_family_level_unkp_y_remains_opaque(self) -> None:
         raw = (
             GEDCOM_HEADER
@@ -1471,7 +1513,16 @@ class SchemaAndServiceTests(unittest.TestCase):
         snapshot = imported.get_tree_snapshot()
         self.assertEqual(snapshot["unknown_parent_slots"], [])
         self.assertEqual(len(snapshot["parent_child"]), 1)
-        self.assertIn("1 _UNKP Y", imported.export_gedcom())
+        union_id = snapshot["unions"][0]["id"]
+        child = next(person for person in snapshot["persons"] if person["full_name"] == "Child Example")
+        imported.add_unknown_parent_slot({"child_id": child["id"], "union_id": union_id, "relation_type": "adoptive"})
+        exported = imported.export_gedcom()
+        self.assertEqual(exported.count("1 _UNKP Y"), 1)
+        self.assertEqual(exported.count("1 _UNKPS Y"), 1)
+        restored = FamilyTreeService(Path(self.tmp.name) / "legacy-family-unkp-y-roundtrip")
+        restored.import_gedcom(exported.encode("utf-8"))
+        self.assertEqual(len(restored.get_tree_snapshot()["unknown_parent_slots"]), 1)
+        self.assertIn("1 _UNKP Y", restored.export_gedcom())
 
     def test_parentless_unknown_gedcom_family_rejects_nested_metadata(self) -> None:
         raw = (
@@ -1558,7 +1609,7 @@ class SchemaAndServiceTests(unittest.TestCase):
         raw = (
             GEDCOM_HEADER
             + "0 @I1@ INDI\n1 NAME Child /Example/\n"
-            + "0 @F1@ FAM\n1 _UNKP Y\n1 CHIL @I1@\n"
+            + "0 @F1@ FAM\n1 _UNKPS Y\n2 CHIL @I1@\n"
             + "1 NOTE Do not silently drop this note\n0 TRLR\n"
         ).encode("utf-8")
         with self.assertRaises(PackageError) as ctx:
