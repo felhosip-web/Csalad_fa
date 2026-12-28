@@ -1530,6 +1530,11 @@ class SchemaAndServiceTests(unittest.TestCase):
             "Adoptív ismert szülő": "adoptive",
             "Biológiai ismert szülő": "biological",
         })
+        self.assertTrue(all(
+            relation["union_id"] is None
+            for relation in snapshot["parent_child"]
+            if relation["child_id"] == restored_child["id"]
+        ))
         self.assertEqual(len(snapshot["unknown_parent_slots"]), 1)
         self.assertEqual(snapshot["unknown_parent_slots"][0]["relation_type"], "foster")
 
