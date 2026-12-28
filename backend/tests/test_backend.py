@@ -1701,7 +1701,7 @@ class SchemaAndServiceTests(unittest.TestCase):
             GEDCOM_HEADER
             + "0 @I1@ INDI\n1 NAME Parent /Example/\n"
             + "0 @I2@ INDI\n1 NAME Child /Example/\n"
-            + "0 @F1@ FAM\n1 HUSB @I1@\n1 _FTREE_LINK_ONLY Y\n"
+            + "0 @F1@ FAM\n1 HUSB @I1@\n1 _FTREE_LINK_ONLY 2\n"
             + "1 CHIL @I2@\n2 _PEDI biological\n"
             + "1 NOTE Do not silently drop this note\n0 TRLR\n"
         ).encode("utf-8")
