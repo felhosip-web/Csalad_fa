@@ -193,6 +193,10 @@ export default function App() {
     );
     try {
       const ver = await familyApi.version();
+      if (ver.api_contract_version !== __API_CONTRACT_VERSION__) {
+        setBackendVersionState({ status: 'unavailable' });
+        return;
+      }
       setBackendVersionState({
         status: 'ready',
         version: ver.backend_version,
@@ -208,6 +212,25 @@ export default function App() {
       const requestId = ++snapshotRequestSeqRef.current;
       try {
         setModalError(null);
+        // Fail closed: never read or mutate a workspace until the running
+        // backend confirms the API contract expected by this frontend build.
+        const ver = await familyApi.version();
+        if (requestId !== snapshotRequestSeqRef.current) return;
+        if (ver.api_contract_version !== __API_CONTRACT_VERSION__) {
+          setBackendVersionState({ status: 'unavailable' });
+          showError(
+            new Error(
+              `Nem kompatibilis háttérprogram. A felület API-szerződése: v${__API_CONTRACT_VERSION__}, a háttérprogramé: v${String(ver.api_contract_version)}. Frissítsd a felületet és a háttérprogramot azonos kiadásra.`,
+            ),
+            { title: 'Nem kompatibilis háttérprogram' },
+          );
+          return;
+        }
+        setBackendVersionState({
+          status: 'ready',
+          version: ver.backend_version,
+          schemaVersion: ver.schema_version,
+        });
         const [snap, fullSnap] = await Promise.all([
           familyApi.getTree(query),
           query.trim() ? familyApi.getTree('').catch(() => null) : Promise.resolve(null),
@@ -217,10 +240,6 @@ export default function App() {
         setSnapshot(snap);
         if (!query.trim()) setAllPersons(snap.persons);
         else if (fullSnap) setAllPersons(fullSnap.persons);
-
-        if (backendVersionState.status !== 'ready') {
-          void loadBackendVersion();
-        }
 
         // Draft ownership is checked after the network request, not from the
         // render-time closure. A user may start editing while the refresh is pending.
@@ -257,12 +276,11 @@ export default function App() {
         if (requestId === snapshotRequestSeqRef.current) setLoading(false);
       }
     },
-    [allPersons, backendVersionState.status, loadBackendVersion, search, selectedId, showError, showToast],
+    [allPersons, search, selectedId, showError, showToast],
   );
 
   useEffect(() => {
     void loadSnapshot();
-    void loadBackendVersion();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
