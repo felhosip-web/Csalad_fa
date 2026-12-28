@@ -1766,6 +1766,65 @@ class SchemaAndServiceTests(unittest.TestCase):
         self.assertIn("1 _UNKP N", imported.export_gedcom())
 
 
+    def test_gedcom_famc_metadata_survives_synthetic_single_parent_family(self) -> None:
+        gedcom = (
+            GEDCOM_HEADER
+            + "0 @I1@ INDI\\n1 NAME /Szülő/ A\\n"
+            + "0 @I2@ INDI\\n1 NAME /Szülő/ B\\n"
+            + "0 @I3@ INDI\\n1 NAME /Gyermek/ C\\n"
+            + "1 FAMC @F1@\\n2 NOTE Eredeti kutatási megjegyzés\\n"
+            + "0 @F1@ FAM\\n1 HUSB @I1@\\n1 WIFE @I2@\\n1 CHIL @I3@\\n"
+            + "0 TRLR\\n"
+        )
+        self.service.import_gedcom(gedcom.encode("utf-8"))
+        snapshot = self.service.get_tree_snapshot()
+        child = next(person for person in snapshot["persons"] if person["full_name"] == "Gyermek C")
+        parent_b = next(person for person in snapshot["persons"] if person["full_name"] == "Szülő B")
+        self.service.delete_parent_child(child["id"], parent_b["id"])
+
+        exported = self.service.export_gedcom()
+        self.assertIn("Eredeti kutatási megjegyzés", exported)
+        self.assertEqual(exported.count("1 FAMC "), 1)
+        self.assertNotIn("1 CHIL @I2@", exported)
+
+    def test_gedcom_relation_only_marker_rejects_nested_metadata_before_swap(self) -> None:
+        before = self.service.get_tree_snapshot()
+        gedcom = (
+            GEDCOM_HEADER
+            + "0 @I1@ INDI\\n1 NAME /Szülő/ A\\n"
+            + "0 @I2@ INDI\\n1 NAME /Gyermek/ B\\n"
+            + "0 @F1@ FAM\\n1 HUSB @I1@\\n1 CHIL @I2@\\n"
+            + "1 _FTREE_LINK_ONLY Y\\n2 NOTE Ne veszítsd el\\n"
+            + "0 TRLR\\n"
+        )
+        with self.assertRaises(PackageError) as ctx:
+            self.service.import_gedcom(gedcom.encode("utf-8"))
+        self.assertEqual(ctx.exception.code, "INVALID_GEDCOM_FAMILY")
+        self.assertEqual(self.service.get_tree_snapshot(), before)
+
+    def test_gedcom_empty_unknown_parent_marker_is_consumed(self) -> None:
+        gedcom = (
+            GEDCOM_HEADER
+            + "0 @I1@ INDI\\n1 NAME /Szülő/ A\\n"
+            + "0 @I2@ INDI\\n1 NAME /Partner/ B\\n"
+            + "0 @I3@ INDI\\n1 NAME /Gyermek/ C\\n"
+            + "0 @F1@ FAM\\n1 HUSB @I1@\\n1 WIFE @I2@\\n1 CHIL @I3@\\n"
+            + "1 _UNKPS Y\\n"
+            + "0 TRLR\\n"
+        )
+        self.service.import_gedcom(gedcom.encode("utf-8"))
+        snapshot = self.service.get_tree_snapshot()
+        union_id = snapshot["unions"][0]["id"]
+        child = next(person for person in snapshot["persons"] if person["full_name"] == "Gyermek C")
+        self.service.add_unknown_parent_slot({
+            "child_id": child["id"], "union_id": union_id, "relation_type": "adoptive"
+        })
+        exported = self.service.export_gedcom()
+        self.assertEqual(exported.count("1 _UNKPS Y"), 1)
+        restored = FamilyTreeService(Path(self.tmp.name) / "empty-marker-restored")
+        restored.import_gedcom(exported.encode("utf-8"))
+        self.assertEqual(len(restored.get_tree_snapshot()["unknown_parent_slots"]), 1)
+
 class WorkspaceAtomicityTests(unittest.TestCase):
     def setUp(self) -> None:
         self.tmp = tempfile.TemporaryDirectory()
