@@ -470,11 +470,11 @@ def export_gedcom_text(
     for child_id, child_data in person_metadata.items():
         for original_xref, parent_ids in child_data.get("relation_only_family_parents", {}).items():
             for parent_id in parent_ids:
-                relation_original_fam_by_pair[(parent_id, child_id)] = original_xref
+                relation_original_fam_by_pair.setdefault((parent_id, child_id), original_xref)
     for parent_id, parent_data in person_metadata.items():
         for original_xref in parent_data.get("family_links", {}).get("FAMS", {}):
             for child_id in famc_people_by_xref.get(original_xref, set()):
-                relation_original_fam_by_pair[(parent_id, child_id)] = original_xref
+                relation_original_fam_by_pair.setdefault((parent_id, child_id), original_xref)
 
     # Unknown-parent slots use a separate family-level extension. They are
     # deliberately not emitted as ordinary CHIL records, because GEDCOM would
