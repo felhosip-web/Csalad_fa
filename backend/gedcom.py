@@ -466,15 +466,12 @@ def export_gedcom_text(
                 None,
             )
             if existing_index is None:
-                families[fam_idx]["children"].append((slot.child_id, slot.relation_type, [slot.relation_type]))
-                person_famc.setdefault(slot.child_id, []).append(
-                    (families[fam_idx]["xref"], slot.relation_type)
-                )
+                families[fam_idx]["children"].append((slot.child_id, slot.relation_type, [slot.relation_type], False))
             else:
-                child_id, rel_type, unknown_types = families[fam_idx]["children"][existing_index]
+                child_id, rel_type, unknown_types, has_known_relation = families[fam_idx]["children"][existing_index]
                 if slot.relation_type not in unknown_types:
                     unknown_types = [*unknown_types, slot.relation_type]
-                families[fam_idx]["children"][existing_index] = (child_id, rel_type, unknown_types)
+                families[fam_idx]["children"][existing_index] = (child_id, rel_type, unknown_types, has_known_relation)
             continue
 
         fam_idx = len(families)
@@ -487,7 +484,7 @@ def export_gedcom_text(
             "start_date": "",
             "end_date": "",
             "notes": "",
-            "children": [(slot.child_id, slot.relation_type, [slot.relation_type])],
+            "children": [(slot.child_id, slot.relation_type, [slot.relation_type], False)],
             "unknown_parent": True,
         })
         person_famc.setdefault(slot.child_id, []).append(
@@ -529,8 +526,26 @@ def export_gedcom_text(
         fam_xref = families[fam_idx]["xref"]
         if (fam_idx, rel.child_id) not in seen_fam_child:
             seen_fam_child.add((fam_idx, rel.child_id))
-            families[fam_idx]["children"].append((rel.child_id, rel.relation_type, []))
+            existing_index = next(
+                (i for i, entry in enumerate(families[fam_idx]["children"]) if entry[0] == rel.child_id),
+                None,
+            )
+            if existing_index is None:
+                families[fam_idx]["children"].append((rel.child_id, rel.relation_type, [], True))
+            else:
+                child_id, _old_relation_type, unknown_types, _has_known_relation = families[fam_idx]["children"][existing_index]
+                families[fam_idx]["children"][existing_index] = (
+                    child_id, rel.relation_type, unknown_types, True
+                )
             person_famc.setdefault(rel.child_id, []).append((fam_xref, rel.relation_type))
+
+    # A slot-only child still needs one FAMC reference, but it must not be
+    # interpreted as a known parent-child relationship on import.
+    for fam in families:
+        fam_xref = fam["xref"]
+        for child_id, rel_type, unknown_types, has_known_relation in fam["children"]:
+            if unknown_types and not has_known_relation:
+                person_famc.setdefault(child_id, []).append((fam_xref, rel_type))
 
     person_by_id = {p.id: p for p in persons}
     sources_by_person: dict[str, list[PersonSourceLink]] = {}
@@ -711,8 +726,11 @@ def export_gedcom_text(
         for child_entry in fam["children"]:
             child_id, rel_type = child_entry[:2]
             unknown_relation_types = child_entry[2] if len(child_entry) > 2 else []
+            has_known_relation = child_entry[3] if len(child_entry) > 3 else True
             if child_id in person_xref:
                 lines.append(f"1 CHIL {person_xref[child_id]}")
+                if has_known_relation:
+                    lines.append(f"2 _PEDI {rel_type}")
                 if unknown_relation_types:
                     lines.append("2 _UNKP Y")
                     for unknown_type in unknown_relation_types:
@@ -1593,12 +1611,15 @@ def parse_gedcom_bytes(raw_bytes: bytes, *, override_tree_name: str | None = Non
                 if marker.value.strip().upper() == "Y"
             ]
             unknown_relation_nodes = c_sub.get("_UNKR", [])
-            if (child_unknown_nodes or unknown_parent_nodes) and unknown_relation_nodes:
+            # Only the child-scoped marker is authoritative in the current
+            # format. A family-level _UNKP Y may have been opaque metadata in
+            # older exports, so preserve it without inventing unknown slots.
+            if child_unknown_nodes and unknown_relation_nodes:
                 unknown_types = [
                     _normalize_gedcom_relation(item.value, "CHIL/_UNKR")
                     for item in unknown_relation_nodes
                 ]
-            elif child_unknown_nodes or unknown_parent_nodes:
+            elif child_unknown_nodes:
                 unknown_types = [rel_type]
             else:
                 unknown_types = []
@@ -1611,13 +1632,18 @@ def parse_gedcom_bytes(raw_bytes: bytes, *, override_tree_name: str | None = Non
                     "relation_type": unknown_type,
                 })
 
-            for parent_id in (p1_id, p2_id):
-                if not parent_id or parent_id == child_id:
-                    continue
-                if (child_id, parent_id) in seen_rel:
-                    continue
-                seen_rel.add((child_id, parent_id))
-                relations.append(
+            # A child-scoped unknown-parent marker without _PEDI represents
+            # a placeholder only. It must not be promoted to known parent
+            # links merely because the containing FAM record has partners.
+            has_explicit_known_pedigree = bool(c_sub.get("_PEDI"))
+            if not child_unknown_nodes or has_explicit_known_pedigree:
+                for parent_id in (p1_id, p2_id):
+                    if not parent_id or parent_id == child_id:
+                        continue
+                    if (child_id, parent_id) in seen_rel:
+                        continue
+                    seen_rel.add((child_id, parent_id))
+                    relations.append(
                     {
                         "child_id": child_id,
                         "parent_id": parent_id,
