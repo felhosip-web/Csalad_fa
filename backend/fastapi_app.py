@@ -25,7 +25,7 @@ from .db import CURRENT_SCHEMA_VERSION
 from .media import CONTENT_TYPES, PILLOW_AVAILABLE, snapshot_media_file
 from .models import BackendError, PackageError, ValidationError, format_error_payload
 from .service import FamilyTreeService
-from .version import BACKEND_VERSION
+from .version import API_CONTRACT_VERSION, BACKEND_VERSION
 
 logger = logging.getLogger(__name__)
 
@@ -101,6 +101,7 @@ def version() -> dict[str, Any]:
         "backend_version": BACKEND_VERSION,
         "engine": "fastapi-sqlite",
         "schema_version": CURRENT_SCHEMA_VERSION,
+        "api_contract_version": API_CONTRACT_VERSION,
     }
 
 
