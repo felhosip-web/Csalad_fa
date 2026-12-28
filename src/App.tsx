@@ -109,6 +109,7 @@ export default function App() {
   const focusSeqRef = useRef(0);
   const snapshotRequestSeqRef = useRef(0);
   const personSelectionSeqRef = useRef(0);
+  const editorVisibilitySeqRef = useRef(0);
   const editorDirtyRef = useRef(false);
   const listEditorRef = useRef<HTMLElement | null>(null);
 
@@ -305,16 +306,25 @@ export default function App() {
   const performSelectPerson = useCallback(
     async (personId: string | null, openDrawer = false, focusTree = false) => {
       const requestId = ++personSelectionSeqRef.current;
-      const previousPersonId = selectedId;
+      // Roll back only to the person whose bundle is actually displayed.
+      // selectedId may already belong to an earlier, still-pending request.
+      const previousBundle = bundle;
+      const previousPersonId = previousBundle?.person.id ?? null;
       const previousEditorOpen = editorOpen;
-      setSelectedId(personId);
       if (personId === null) {
+        editorVisibilitySeqRef.current += 1;
+        setSelectedId(null);
         setBundle(null);
         setEditorOpen(false);
         handleEditorDirtyChange(false);
         return;
       }
-      if (openDrawer) setEditorOpen(true);
+      if (openDrawer) {
+        editorVisibilitySeqRef.current += 1;
+        setEditorOpen(true);
+      }
+      const visibilityRequestId = editorVisibilitySeqRef.current;
+      setSelectedId(personId);
       if (focusTree) {
         setTab('tree');
         focusSeqRef.current += 1;
@@ -327,11 +337,16 @@ export default function App() {
       } catch (err) {
         if (requestId !== personSelectionSeqRef.current) return;
         setSelectedId(previousPersonId);
-        setEditorOpen(previousEditorOpen);
+        setBundle(previousBundle);
+        // A user-initiated close while the request was pending owns the
+        // drawer state and must not be undone by this failed request.
+        if (editorVisibilitySeqRef.current === visibilityRequestId) {
+          setEditorOpen(previousEditorOpen);
+        }
         showError(err, { title: 'Adatlap betöltési hiba' });
       }
     },
-    [editorOpen, selectedId, showError],
+    [bundle, editorOpen, selectedId, showError],
   );
 
   const requestSelectPerson = useCallback(
@@ -589,6 +604,7 @@ export default function App() {
                   availableSources={snapshot.sources ?? []}
                   showCloseButton
                   onClose={() => {
+                    editorVisibilitySeqRef.current += 1;
                     setEditorOpen(false);
                     handleEditorDirtyChange(false);
                   }}
