@@ -1370,6 +1370,7 @@ class SchemaAndServiceTests(unittest.TestCase):
         self.service.add_unknown_parent_slot({"child_id": child["id"]})
         exported = self.service.export_gedcom()
         self.assertIn("2 _UNKP Y", exported)
+        self.assertEqual(exported.count("1 FAMC "), 1)
 
         restored = FamilyTreeService(Path(self.tmp.name) / "unknown-parent-gedcom")
         restored.import_gedcom(exported.encode("utf-8"))
@@ -1435,6 +1436,7 @@ class SchemaAndServiceTests(unittest.TestCase):
             if line.startswith("1 CHIL ")
         ]
         self.assertEqual(len(child_lines), 1)
+        self.assertEqual(exported.count("1 FAMC "), 1)
         self.assertIn("2 _PEDI biological", exported)
         self.assertIn("2 _UNKP Y", exported)
         self.assertIn("2 _UNKR adoptive", exported)
