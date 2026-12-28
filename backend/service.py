@@ -653,8 +653,22 @@ class FamilyTreeService:
         finally:
             conn.close()
 
+    def _require_workspace_revision(self, expected_revision: Any) -> None:
+        if not isinstance(expected_revision, str) or not expected_revision.strip():
+            raise ValidationError(
+                "A munkaterület-revízió hiányzik; frissítsd a családfát.",
+                code="WORKSPACE_REVISION_REQUIRED",
+            )
+        if expected_revision != self._workspace_revision():
+            raise ConflictError(
+                "A családfa időközben megváltozott vagy lecserélődött. A módosítás nem történt meg; frissítsd az oldalt.",
+                code="WORKSPACE_REVISION_MISMATCH",
+                hint="A régi böngészőlap adatai már nem tekinthetők aktuálisnak.",
+            )
+
     @_workspace_synchronized
     def add_unknown_parent_slot(self, payload: dict[str, Any]) -> dict[str, Any]:
+        self._require_workspace_revision(payload.get("expected_workspace_revision"))
         child_id = normalize_text(payload.get("child_id"))
         raw_union_id = payload.get("union_id")
         union_id = normalize_text(raw_union_id) if raw_union_id else None
@@ -700,7 +714,8 @@ class FamilyTreeService:
             conn.close()
 
     @_workspace_synchronized
-    def delete_unknown_parent_slot(self, slot_id: str) -> dict[str, Any]:
+    def delete_unknown_parent_slot(self, slot_id: str, expected_workspace_revision: str) -> dict[str, Any]:
+        self._require_workspace_revision(expected_workspace_revision)
         conn, repo = self._repo()
         try:
             conn.execute("BEGIN IMMEDIATE;")
@@ -718,6 +733,7 @@ class FamilyTreeService:
 
     @_workspace_synchronized
     def resolve_unknown_parent_slot(self, slot_id: str, payload: dict[str, Any]) -> dict[str, Any]:
+        self._require_workspace_revision(payload.get("expected_workspace_revision"))
         parent_id = normalize_text(payload.get("parent_id"))
         raw_union_id = payload.get("union_id")
         union_id = normalize_text(raw_union_id) if raw_union_id else None
