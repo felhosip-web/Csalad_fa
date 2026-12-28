@@ -243,24 +243,38 @@ export default function App() {
         if (!query.trim()) setAllPersons(snap.persons);
         else if (fullSnap) setAllPersons(fullSnap.persons);
 
-        // Draft ownership is checked after the network request, not from the
-        // render-time closure. A user may start editing while the refresh is pending.
-        if (!preserveEditorDraft && !editorDirtyRef.current) {
+        // Slot-only refreshes intentionally update only the tree snapshot.
+        // Ordinary refreshes also reload the selected person's non-form data
+        // (sources and relationship collections), even while their form is dirty.
+        if (!preserveEditorDraft) {
           const peopleForSelection = fullSnap?.persons ?? (query.trim() ? allPersons : snap.persons);
-          const candidateId =
-            preferPersonId && peopleForSelection.some((person) => person.id === preferPersonId)
+          const draftIsDirty = editorDirtyRef.current;
+          const candidateId = draftIsDirty
+            ? selectedId && peopleForSelection.some((person) => person.id === selectedId)
+              ? selectedId
+              : null
+            : preferPersonId && peopleForSelection.some((person) => person.id === preferPersonId)
               ? preferPersonId
-              : selectedId && snap.persons.some((person) => person.id === selectedId)
+              : selectedId && peopleForSelection.some((person) => person.id === selectedId)
                 ? selectedId
                 : snap.persons[0]?.id ?? null;
 
           if (candidateId) {
             const personBundle = await familyApi.getPersonBundle(candidateId);
-            if (requestId !== snapshotRequestSeqRef.current || editorDirtyRef.current) return;
-            setSelectedId(candidateId);
-            setBundle(personBundle);
-          } else {
-            if (editorDirtyRef.current) return;
+            if (requestId !== snapshotRequestSeqRef.current) return;
+            if (editorDirtyRef.current) {
+              // Keep the existing person object stable so PersonEditorDrawer
+              // does not reset unsaved form fields when only bundle data changes.
+              setBundle((current) =>
+                current?.person.id === candidateId
+                  ? { ...personBundle, person: current.person }
+                  : current ?? personBundle,
+              );
+            } else {
+              setSelectedId(candidateId);
+              setBundle(personBundle);
+            }
+          } else if (!editorDirtyRef.current) {
             setSelectedId(null);
             setBundle(null);
             setEditorOpen(false);
@@ -740,7 +754,7 @@ export default function App() {
       <Footer
         frontendVersion={__FRONTEND_VERSION__}
         backendState={backendVersionState}
-        onRetryBackendVersion={() => void loadBackendVersion()}
+        onRetryBackendVersion={() => void (snapshot ? loadBackendVersion() : loadSnapshot())}
       />
 
       {settingsOpen && snapshot && (
