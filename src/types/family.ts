@@ -155,6 +155,7 @@ export interface VersionResponse {
   backend_version: string;
   engine: string;
   schema_version: number;
+  api_contract_version: number;
 }
 
 export const GENDER_LABELS: Record<Gender, string> = {
