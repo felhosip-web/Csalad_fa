@@ -508,6 +508,7 @@ export const familyApi = {
   },
 
   async exportPackageBlob(): Promise<Blob> {
+    await assertApiCompatibility();
     let res: Response;
     try {
       res = await fetch('/api/package/export');
@@ -543,6 +544,7 @@ export const familyApi = {
   },
 
   async exportGedcomBlob(): Promise<Blob> {
+    await assertApiCompatibility();
     let res: Response;
     try {
       res = await fetch('/api/gedcom/export');
