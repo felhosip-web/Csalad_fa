@@ -311,6 +311,7 @@ export default function App() {
       const previousBundle = bundle;
       const previousPersonId = previousBundle?.person.id ?? null;
       const previousEditorOpen = editorOpen;
+      const snapshotSeqAtSelection = snapshotRequestSeqRef.current;
       if (personId === null) {
         editorVisibilitySeqRef.current += 1;
         setSelectedId(null);
@@ -336,8 +337,17 @@ export default function App() {
         setBundle(personBundle);
       } catch (err) {
         if (requestId !== personSelectionSeqRef.current) return;
-        setSelectedId(previousPersonId);
-        setBundle(previousBundle);
+        // A successful workspace refresh owns newer bundle data. In that
+        // case restore only the visible selection; never reinstall the
+        // pre-refresh bundle captured when this request started.
+        if (snapshotRequestSeqRef.current === snapshotSeqAtSelection) {
+          setSelectedId(previousPersonId);
+          setBundle(previousBundle);
+        } else {
+          setSelectedId((current) =>
+            current === personId ? previousPersonId : current,
+          );
+        }
         // A user-initiated close while the request was pending owns the
         // drawer state and must not be undone by this failed request.
         if (editorVisibilitySeqRef.current === visibilityRequestId) {
