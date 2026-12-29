@@ -1950,7 +1950,7 @@ class SchemaAndServiceTests(unittest.TestCase):
         def child_family_xref(name_line: str) -> str:
             record = next(
                 item for item in exported.split("0 @")[1:]
-                if " INDI\\n" in item and name_line in item
+                if " INDI\n" in item and name_line in item
             )
             match = re.search(r"^1 FAMC (@[^@]+@)$", record, re.MULTILINE)
             self.assertIsNotNone(match)
