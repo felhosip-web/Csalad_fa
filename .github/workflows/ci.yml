@@ -33,6 +33,7 @@ jobs:
         run: |
           python -m pip install --upgrade pip
           python -m pip install "pillow>=10.4.0" "fastapi>=0.115.0" "python-multipart>=0.0.12"
+          python -m pip install "pytest>=9.2.0"
 
       - name: Python backend tesztek futtatása (Linux)
         if: runner.os == 'Linux'
@@ -62,6 +63,9 @@ jobs:
       - name: Python backend tesztek futtatása (Windows)
         if: runner.os == 'Windows'
         run: python -m unittest discover -s backend/tests -v
+
+      - name: Pytest 9 backend tesztek futtatása
+        run: python -m pytest backend/tests -v
 
   frontend-check:
     name: React és TypeScript ellenőrzés
