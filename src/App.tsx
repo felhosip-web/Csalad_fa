@@ -108,6 +108,7 @@ export default function App() {
 
   const focusSeqRef = useRef(0);
   const snapshotRequestSeqRef = useRef(0);
+  const snapshotCommitSeqRef = useRef(0);
   const personSelectionSeqRef = useRef(0);
   const editorVisibilitySeqRef = useRef(0);
   const editorDirtyRef = useRef(false);
@@ -242,6 +243,7 @@ export default function App() {
         if (requestId !== snapshotRequestSeqRef.current) return;
 
         setSnapshot(snap);
+        snapshotCommitSeqRef.current += 1;
         if (!query.trim()) setAllPersons(snap.persons);
         else if (fullSnap) setAllPersons(fullSnap.persons);
 
@@ -311,7 +313,7 @@ export default function App() {
       const previousBundle = bundle;
       const previousPersonId = previousBundle?.person.id ?? null;
       const previousEditorOpen = editorOpen;
-      const snapshotSeqAtSelection = snapshotRequestSeqRef.current;
+      const snapshotSeqAtSelection = snapshotCommitSeqRef.current;
       if (personId === null) {
         editorVisibilitySeqRef.current += 1;
         setSelectedId(null);
@@ -340,7 +342,7 @@ export default function App() {
         // A successful workspace refresh owns newer bundle data. In that
         // case restore only the visible selection; never reinstall the
         // pre-refresh bundle captured when this request started.
-        if (snapshotRequestSeqRef.current === snapshotSeqAtSelection) {
+        if (snapshotCommitSeqRef.current === snapshotSeqAtSelection) {
           setSelectedId(previousPersonId);
           setBundle(previousBundle);
         } else {
