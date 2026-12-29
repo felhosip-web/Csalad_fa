@@ -1947,17 +1947,17 @@ class SchemaAndServiceTests(unittest.TestCase):
         imported.import_gedcom(gedcom.encode("utf-8"))
         exported = imported.export_gedcom()
 
-        def child_family_xref(name: str) -> str:
+        def child_family_xref(name_line: str) -> str:
             record = next(
                 item for item in exported.split("0 @")[1:]
-                if " INDI\n" in item and name in item
+                if " INDI\\n" in item and name_line in item
             )
             match = re.search(r"^1 FAMC (@[^@]+@)$", record, re.MULTILINE)
             self.assertIsNotNone(match)
             return match.group(1)
 
-        first_xref = child_family_xref("Első Gyermek")
-        second_xref = child_family_xref("Második Gyermek")
+        first_xref = child_family_xref("NAME /Első/ Gyermek")
+        second_xref = child_family_xref("NAME /Második/ Gyermek")
         self.assertNotEqual(first_xref, second_xref)
 
         parent_record = next(
