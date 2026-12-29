@@ -66,20 +66,21 @@ async function parseErrorResponse(res: Response): Promise<ApiError> {
   return new ApiError(msg, res.status, code, hint);
 }
 
-async function assertApiCompatibility(): Promise<void> {
+async function assertApiCompatibility(readOnly = false): Promise<void> {
+  const operationLabel = readOnly ? 'adatlekérés' : 'módosítás';
   let versionResponse: Response;
   try {
     versionResponse = await fetch('/api/version', { cache: 'no-store' });
   } catch {
     throw new ApiError(
-      'A háttérprogram verziója nem ellenőrizhető; az adatvédelmi és kompatibilitási biztonság érdekében a módosítás leállt.',
+      `A háttérprogram verziója nem ellenőrizhető; az adatvédelmi és kompatibilitási biztonság érdekében az ${operationLabel} leállt.`,
       0,
       'BACKEND_VERSION_UNAVAILABLE',
     );
   }
   if (!versionResponse.ok) {
     throw new ApiError(
-      'A háttérprogram verziója nem ellenőrizhető; a módosítás leállt.',
+      `A háttérprogram verziója nem ellenőrizhető; az ${operationLabel} leállt.`,
       versionResponse.status,
       'BACKEND_VERSION_UNAVAILABLE',
     );
@@ -101,7 +102,7 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
   // All workspace data requests must fail closed against an incompatible
   // backend, not only writes. Version and health are the bootstrap endpoints.
   if (path !== '/api/version' && path !== '/api/health') {
-    await assertApiCompatibility();
+    await assertApiCompatibility((init?.method ?? 'GET').toUpperCase() === 'GET');
   }
 
   let res: Response;
@@ -508,7 +509,7 @@ export const familyApi = {
   },
 
   async exportPackageBlob(): Promise<Blob> {
-    await assertApiCompatibility();
+    await assertApiCompatibility(true);
     let res: Response;
     try {
       res = await fetch('/api/package/export');
@@ -544,7 +545,7 @@ export const familyApi = {
   },
 
   async exportGedcomBlob(): Promise<Blob> {
-    await assertApiCompatibility();
+    await assertApiCompatibility(true);
     let res: Response;
     try {
       res = await fetch('/api/gedcom/export');
