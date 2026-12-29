@@ -536,9 +536,14 @@ def export_gedcom_text(
         if target_union_id is not None and not union_can_represent_known_links(
             target_union_id, rel.child_id
         ):
-            retained_famc_xref = union_metadata.get(target_union_id, {}).get("original_xref")
+            # This relationship must be emitted as a synthetic single-parent
+            # family. Prefer provenance from the accepted relation-only source;
+            # fall back to the original union XREF only when none was retained.
+            retained_famc_xref = relation_original_fam_by_pair.get(
+                (rel.parent_id, rel.child_id)
+            ) or union_metadata.get(target_union_id, {}).get("original_xref")
             target_union_id = None
-        if target_union_id is None and retained_famc_xref is None:
+        elif target_union_id is None:
             retained_famc_xref = relation_original_fam_by_pair.get(
                 (rel.parent_id, rel.child_id)
             )
