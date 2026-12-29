@@ -7,6 +7,7 @@ import hashlib
 import io
 import json
 import os
+import re
 import sqlite3
 import subprocess
 import sys
@@ -1831,7 +1832,7 @@ class SchemaAndServiceTests(unittest.TestCase):
     def test_gedcom_famc_metadata_survives_synthetic_single_parent_family(self) -> None:
         gedcom = (
             GEDCOM_HEADER
-            + "0 @I1@ INDI\n1 NAME /Szülő/ A\n"
+            + "0 @I1@ INDI\n1 NAME /Szülő/ A\n1 FAMS @F1@\n2 NOTE Eredeti szülői családi metaadat\n"
             + "0 @I2@ INDI\n1 NAME /Szülő/ B\n"
             + "0 @I3@ INDI\n1 NAME /Gyermek/ C\n"
             + "1 FAMC @F1@\n2 NOTE Eredeti kutatási megjegyzés\n"
@@ -1847,12 +1848,138 @@ class SchemaAndServiceTests(unittest.TestCase):
         exported = self.service.export_gedcom()
         self.assertIn("Eredeti kutatási megjegyzés", exported)
         self.assertEqual(exported.count("1 FAMC "), 1)
+        child_record = next(
+            record for record in exported.split("0 @")[1:]
+            if " INDI\n" in record and "NAME /Gyermek/ C" in record
+        )
+        famc_match = re.search(r"^1 FAMC (@[^@]+@)$", child_record, re.MULTILINE)
+        self.assertIsNotNone(famc_match)
+        synthetic_family_xref = famc_match.group(1)
+        parent_record = next(
+            record for record in exported.split("0 @")[1:]
+            if " INDI\n" in record and "NAME /Szülő/ A" in record
+        )
+        self.assertIn(
+            f"1 FAMS {synthetic_family_xref}\n2 NOTE Eredeti szülői családi metaadat",
+            parent_record,
+        )
         child_family = next(
             record for record in exported.split("0 @")[1:]
-            if " FAM\n" in record and "1 CHIL @I3@" in record
+            if " FAM\n" in record and f"1 CHIL @I3@" in record
         )
         self.assertIn("1 HUSB @I1@", child_family)
         self.assertNotIn("1 WIFE @I2@", child_family)
+
+    def test_relation_only_provenance_ignores_earlier_placeholder_family(self) -> None:
+        gedcom = (
+            GEDCOM_HEADER
+            + "0 @I1@ INDI\n1 NAME /Szülő/ A\n"
+            + "1 FAMS @F1@\n2 NOTE Placeholder szülői metaadat\n"
+            + "1 FAMS @F2@\n2 NOTE Elfogadott szülői metaadat\n"
+            + "0 @I2@ INDI\n1 NAME /Gyermek/ B\n"
+            + "1 FAMC @F1@\n2 NOTE Placeholder gyermeki metaadat\n"
+            + "1 FAMC @F2@\n2 NOTE Elfogadott gyermeki metaadat\n"
+            + "0 @F1@ FAM\n1 HUSB @I1@\n"
+            + "1 CHIL @I2@\n2 _UNKP Y\n"
+            + "1 _FTREE_LINK_ONLY 2\n"
+            + "0 @F2@ FAM\n1 HUSB @I1@\n"
+            + "1 CHIL @I2@\n2 _PEDI biological\n"
+            + "1 _FTREE_LINK_ONLY 2\n"
+            + "0 TRLR\n"
+        )
+        imported = FamilyTreeService(Path(self.tmp.name) / "relation-only-placeholder-provenance")
+        imported.import_gedcom(gedcom.encode("utf-8"))
+        exported = imported.export_gedcom()
+
+        child_record = next(
+            record for record in exported.split("0 @")[1:]
+            if " INDI\n" in record and "NAME /Gyermek/ B" in record
+        )
+        famc_match = re.search(r"^1 FAMC (@[^@]+@)$", child_record, re.MULTILINE)
+        self.assertIsNotNone(famc_match)
+        synthetic_family_xref = famc_match.group(1)
+        parent_record = next(
+            record for record in exported.split("0 @")[1:]
+            if " INDI\n" in record and "NAME /Szülő/ A" in record
+        )
+        self.assertIn(
+            f"1 FAMS {synthetic_family_xref}\n2 NOTE Elfogadott szülői metaadat",
+            parent_record,
+        )
+        self.assertNotIn(
+            f"1 FAMS {synthetic_family_xref}\n2 NOTE Placeholder szülői metaadat",
+            parent_record,
+        )
+        self.assertIn("Elfogadott gyermeki metaadat", child_record)
+        self.assertNotIn("Placeholder gyermeki metaadat", child_record)
+
+    def test_relation_only_famc_metadata_survives_without_reciprocal_fams(self) -> None:
+        gedcom = (
+            GEDCOM_HEADER
+            + "0 @I1@ INDI\n1 NAME /Szülő/ A\n"
+            + "0 @I2@ INDI\n1 NAME /Gyermek/ B\n1 FAMC @F1@\n2 NOTE Egyoldalú FAMC metaadat\n"
+            + "0 @F1@ FAM\n1 HUSB @I1@\n1 CHIL @I2@\n2 _PEDI biological\n"
+            + "1 _FTREE_LINK_ONLY 2\n0 TRLR\n"
+        )
+        imported = FamilyTreeService(Path(self.tmp.name) / "relation-only-famc-one-sided")
+        imported.import_gedcom(gedcom.encode("utf-8"))
+        exported = imported.export_gedcom()
+        self.assertIn("Egyoldalú FAMC metaadat", exported)
+        self.assertIn("1 _FTREE_LINK_ONLY 2", exported)
+
+    def test_relation_only_multiple_families_sharing_parent_keep_distinct_metadata(self) -> None:
+        gedcom = (
+            GEDCOM_HEADER
+            + "0 @I1@ INDI\n1 NAME /Közös/ Szülő\n"
+            + "1 FAMS @F1@\n2 NOTE Szülői metaadat A\n"
+            + "1 FAMS @F2@\n2 NOTE Szülői metaadat B\n"
+            + "0 @I2@ INDI\n1 NAME /Első/ Gyermek\n"
+            + "1 FAMC @F1@\n2 NOTE Gyermeki metaadat A\n"
+            + "0 @I3@ INDI\n1 NAME /Második/ Gyermek\n"
+            + "1 FAMC @F2@\n2 NOTE Gyermeki metaadat B\n"
+            + "0 @F1@ FAM\n1 HUSB @I1@\n1 CHIL @I2@\n"
+            + "2 _PEDI biological\n1 _FTREE_LINK_ONLY 2\n"
+            + "0 @F2@ FAM\n1 HUSB @I1@\n1 CHIL @I3@\n"
+            + "2 _PEDI adoptive\n1 _FTREE_LINK_ONLY 2\n"
+            + "0 TRLR\n"
+        )
+        imported = FamilyTreeService(Path(self.tmp.name) / "relation-only-shared-parent")
+        imported.import_gedcom(gedcom.encode("utf-8"))
+        exported = imported.export_gedcom()
+
+        def child_family_xref(name_line: str) -> str:
+            record = next(
+                item for item in exported.split("0 @")[1:]
+                if " INDI\n" in item and name_line in item
+            )
+            match = re.search(r"^1 FAMC (@[^@]+@)$", record, re.MULTILINE)
+            self.assertIsNotNone(match)
+            return match.group(1)
+
+        first_xref = child_family_xref("NAME /Első/ Gyermek")
+        second_xref = child_family_xref("NAME /Második/ Gyermek")
+        self.assertNotEqual(first_xref, second_xref)
+
+        parent_record = next(
+            item for item in exported.split("0 @")[1:]
+            if " INDI\n" in item and "Közös/ Szülő" in item
+        )
+        self.assertIn(
+            f"1 FAMS {first_xref}\n2 NOTE Szülői metaadat A",
+            parent_record,
+        )
+        self.assertIn(
+            f"1 FAMS {second_xref}\n2 NOTE Szülői metaadat B",
+            parent_record,
+        )
+
+        restored = FamilyTreeService(Path(self.tmp.name) / "relation-only-shared-parent-roundtrip")
+        restored.import_gedcom(exported.encode("utf-8"))
+        roundtrip = restored.export_gedcom()
+        self.assertIn("Gyermeki metaadat A", roundtrip)
+        self.assertIn("Gyermeki metaadat B", roundtrip)
+        self.assertIn("Szülői metaadat A", roundtrip)
+        self.assertIn("Szülői metaadat B", roundtrip)
 
     def test_gedcom_relation_only_marker_rejects_nested_metadata_before_swap(self) -> None:
         before = self.service.get_tree_snapshot()
@@ -2715,6 +2842,35 @@ workspace.replace_workspace(root, prepared)
         with self.assertRaises(PackageError) as db_error:
             self.service.import_package(corrupt_archive)
         self.assertEqual(db_error.exception.code, "INVALID_DATABASE")
+        self.assertEqual(self._workspace_state(), before)
+
+        # A database claiming schema v5 but missing the new table must be
+        # rejected before replace_workspace can touch the active generation.
+        malformed_db = Path(self.tmp.name) / "missing-v5-table.db"
+        with zipfile.ZipFile(valid_archive) as source_zip:
+            malformed_db.write_bytes(source_zip.read("family.db"))
+        malformed_conn = sqlite3.connect(malformed_db)
+        try:
+            self.assertEqual(malformed_conn.execute("PRAGMA user_version;").fetchone()[0], 5)
+            malformed_conn.execute("DROP TABLE unknown_parent_slots;")
+            malformed_conn.commit()
+        finally:
+            malformed_conn.close()
+        malformed_bytes = malformed_db.read_bytes()
+        malformed_archive = Path(self.tmp.name) / "missing-v5-table.ftree"
+        with zipfile.ZipFile(valid_archive) as source_zip, zipfile.ZipFile(malformed_archive, "w") as target_zip:
+            for entry in source_zip.infolist():
+                data = source_zip.read(entry.filename)
+                if entry.filename == "family.db":
+                    data = malformed_bytes
+                elif entry.filename == "meta.json":
+                    metadata = json.loads(data.decode("utf-8"))
+                    metadata["checksums"]["family.db"] = hashlib.sha256(malformed_bytes).hexdigest()
+                    data = json.dumps(metadata, ensure_ascii=False).encode("utf-8")
+                target_zip.writestr(entry.filename, data)
+        with self.assertRaises(PackageError) as schema_error:
+            self.service.import_package(malformed_archive)
+        self.assertEqual(schema_error.exception.code, "INVALID_DATABASE_SCHEMA")
         self.assertEqual(self._workspace_state(), before)
 
     def test_metadata_staging_and_failed_rollback_are_reported(self) -> None:

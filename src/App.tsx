@@ -108,6 +108,9 @@ export default function App() {
 
   const focusSeqRef = useRef(0);
   const snapshotRequestSeqRef = useRef(0);
+  const snapshotCommitSeqRef = useRef(0);
+  const personSelectionSeqRef = useRef(0);
+  const editorVisibilitySeqRef = useRef(0);
   const editorDirtyRef = useRef(false);
   const listEditorRef = useRef<HTMLElement | null>(null);
 
@@ -240,6 +243,7 @@ export default function App() {
         if (requestId !== snapshotRequestSeqRef.current) return;
 
         setSnapshot(snap);
+        snapshotCommitSeqRef.current += 1;
         if (!query.trim()) setAllPersons(snap.persons);
         else if (fullSnap) setAllPersons(fullSnap.persons);
 
@@ -303,16 +307,27 @@ export default function App() {
 
   const performSelectPerson = useCallback(
     async (personId: string | null, openDrawer = false, focusTree = false) => {
-      setSelectedId(personId);
+      const requestId = ++personSelectionSeqRef.current;
+      // Roll back only to the person whose bundle is actually displayed.
+      // selectedId may already belong to an earlier, still-pending request.
+      const previousBundle = bundle;
+      const previousPersonId = previousBundle?.person.id ?? null;
+      const previousEditorOpen = editorOpen;
+      const snapshotSeqAtSelection = snapshotCommitSeqRef.current;
       if (personId === null) {
+        editorVisibilitySeqRef.current += 1;
+        setSelectedId(null);
         setBundle(null);
         setEditorOpen(false);
         handleEditorDirtyChange(false);
         return;
       }
       if (openDrawer) {
+        editorVisibilitySeqRef.current += 1;
         setEditorOpen(true);
       }
+      const visibilityRequestId = editorVisibilitySeqRef.current;
+      setSelectedId(personId);
       if (focusTree) {
         setTab('tree');
         focusSeqRef.current += 1;
@@ -320,12 +335,30 @@ export default function App() {
       }
       try {
         const personBundle = await familyApi.getPersonBundle(personId);
+        if (requestId !== personSelectionSeqRef.current) return;
         setBundle(personBundle);
       } catch (err) {
+        if (requestId !== personSelectionSeqRef.current) return;
+        // A successful workspace refresh owns newer bundle data. In that
+        // case restore only the visible selection; never reinstall the
+        // pre-refresh bundle captured when this request started.
+        if (snapshotCommitSeqRef.current === snapshotSeqAtSelection) {
+          setSelectedId(previousPersonId);
+          setBundle(previousBundle);
+        } else {
+          setSelectedId((current) =>
+            current === personId ? previousPersonId : current,
+          );
+        }
+        // A user-initiated close while the request was pending owns the
+        // drawer state and must not be undone by this failed request.
+        if (editorVisibilitySeqRef.current === visibilityRequestId) {
+          setEditorOpen(previousEditorOpen);
+        }
         showError(err, { title: 'Adatlap betöltési hiba' });
       }
     },
-    [showError],
+    [bundle, editorOpen, selectedId, showError],
   );
 
   const requestSelectPerson = useCallback(
@@ -583,6 +616,7 @@ export default function App() {
                   availableSources={snapshot.sources ?? []}
                   showCloseButton
                   onClose={() => {
+                    editorVisibilitySeqRef.current += 1;
                     setEditorOpen(false);
                     handleEditorDirtyChange(false);
                   }}

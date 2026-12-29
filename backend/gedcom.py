@@ -453,10 +453,28 @@ def export_gedcom_text(
             }
         )
 
-    single_parent_fam_idx: dict[str, int] = {}
+    single_parent_fam_idx: dict[tuple[str, str | None], int] = {}
     seen_fam_child: set[tuple[int, str]] = set()
     person_famc: dict[str, list[tuple[str, str, str | None]]] = {}
     person_fams: dict[str, list[str]] = {}
+    person_fams_metadata_xref: dict[tuple[str, str], str] = {}
+
+    # Relation-only FAM records do not become unions in the data model. Keep
+    # their original reciprocal FAMC/FAMS XREF so custom membership metadata
+    # can be emitted on the corresponding synthetic record during export.
+    famc_people_by_xref: dict[str, set[str]] = {}
+    for child_id, child_data in person_metadata.items():
+        for original_xref in child_data.get("family_links", {}).get("FAMC", {}):
+            famc_people_by_xref.setdefault(original_xref, set()).add(child_id)
+    relation_original_fam_by_pair: dict[tuple[str, str], str] = {}
+    for child_id, child_data in person_metadata.items():
+        for original_xref, parent_ids in child_data.get("relation_only_family_parents", {}).items():
+            for parent_id in parent_ids:
+                relation_original_fam_by_pair.setdefault((parent_id, child_id), original_xref)
+    for parent_id, parent_data in person_metadata.items():
+        for original_xref in parent_data.get("family_links", {}).get("FAMS", {}):
+            for child_id in famc_people_by_xref.get(original_xref, set()):
+                relation_original_fam_by_pair.setdefault((parent_id, child_id), original_xref)
 
     # Unknown-parent slots use a separate family-level extension. They are
     # deliberately not emitted as ordinary CHIL records, because GEDCOM would
@@ -518,15 +536,25 @@ def export_gedcom_text(
         if target_union_id is not None and not union_can_represent_known_links(
             target_union_id, rel.child_id
         ):
-            retained_famc_xref = union_metadata.get(target_union_id, {}).get("original_xref")
+            # This relationship must be emitted as a synthetic single-parent
+            # family. Prefer provenance from the accepted relation-only source;
+            # fall back to the original union XREF only when none was retained.
+            retained_famc_xref = relation_original_fam_by_pair.get(
+                (rel.parent_id, rel.child_id)
+            ) or union_metadata.get(target_union_id, {}).get("original_xref")
             target_union_id = None
+        elif target_union_id is None:
+            retained_famc_xref = relation_original_fam_by_pair.get(
+                (rel.parent_id, rel.child_id)
+            )
         if target_union_id is not None:
             fam_idx = union_to_fam_idx[target_union_id]
         else:
-            if rel.parent_id not in single_parent_fam_idx:
+            family_key = (rel.parent_id, retained_famc_xref)
+            if family_key not in single_parent_fam_idx:
                 fam_idx = len(families)
                 xref = _allocate_xref(None, "F", fam_idx + 1, used_xrefs)
-                single_parent_fam_idx[rel.parent_id] = fam_idx
+                single_parent_fam_idx[family_key] = fam_idx
                 families.append(
                     {
                         "xref": xref,
@@ -544,22 +572,18 @@ def export_gedcom_text(
                     }
                 )
                 person_fams.setdefault(rel.parent_id, []).append(xref)
-            fam_idx = single_parent_fam_idx[rel.parent_id]
+            fam_idx = single_parent_fam_idx[family_key]
 
         fam_xref = families[fam_idx]["xref"]
+        if retained_famc_xref:
+            person_fams_metadata_xref[(rel.parent_id, fam_xref)] = retained_famc_xref
         if (fam_idx, rel.child_id) not in seen_fam_child:
             seen_fam_child.add((fam_idx, rel.child_id))
-            existing_index = next(
-                (i for i, entry in enumerate(families[fam_idx]["children"]) if entry[0] == rel.child_id),
-                None,
+            # seen_fam_child guarantees one known link per family/child pair;
+            # appending directly avoids a repeated linear scan of the children list.
+            families[fam_idx]["children"].append(
+                (rel.child_id, rel.relation_type, [], True, rel.union_id)
             )
-            if existing_index is None:
-                families[fam_idx]["children"].append((rel.child_id, rel.relation_type, [], True, rel.union_id))
-            else:
-                child_id, _old_relation_type, unknown_types, _has_known_relation, _old_union_id = families[fam_idx]["children"][existing_index]
-                families[fam_idx]["children"][existing_index] = (
-                    child_id, rel.relation_type, unknown_types, True, rel.union_id
-                )
             person_famc.setdefault(rel.child_id, []).append(
                 (fam_xref, rel.relation_type, retained_famc_xref)
             )
@@ -683,7 +707,8 @@ def export_gedcom_text(
 
         for fam_xref in dict.fromkeys(person_fams.get(p.id, [])):
             lines.append(f"1 FAMS {fam_xref}")
-            for extra in person_data.get("family_links", {}).get("FAMS", {}).get(fam_xref, []):
+            metadata_fams_xref = person_fams_metadata_xref.get((p.id, fam_xref), fam_xref)
+            for extra in person_data.get("family_links", {}).get("FAMS", {}).get(metadata_fams_xref, []):
                 _emit_saved_node(lines, extra, 2)
 
         citation_metadata = person_data.get("citations", {})
@@ -1853,6 +1878,21 @@ def parse_gedcom_bytes(raw_bytes: bytes, *, override_tree_name: str | None = Non
                             "relation_type": rel_type,
                         }
                     )
+                    if relation_only:
+                        # Keep provenance only for the first accepted known
+                        # relationship. Placeholder and duplicate entries must
+                        # never claim ownership of its membership metadata.
+                        person_metadata[child_id].setdefault(
+                            "relation_only_family_parents", {}
+                        ).setdefault(
+                            fam_xref,
+                            [],
+                        )
+                        retained_parents = person_metadata[child_id][
+                            "relation_only_family_parents"
+                        ][fam_xref]
+                        if parent_id not in retained_parents:
+                            retained_parents.append(parent_id)
 
     extra_records = [
         _node_to_data(node)

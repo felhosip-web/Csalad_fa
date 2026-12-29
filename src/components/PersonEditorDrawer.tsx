@@ -1,6 +1,7 @@
 import {
   useCallback,
   useEffect,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -135,6 +136,31 @@ export function PersonEditorDrawer({
       death_date: string; is_living: boolean; notes: string;
     };
   } | null>(null);
+  const saveContextRef = useRef({ personId: person.id, generation: 0 });
+  const saveInFlightPersonIdsRef = useRef(new Set<string>());
+  const pendingOperationsByPersonRef = useRef(new Map<string, number>());
+  function beginPersonOperation(personId: string) {
+    const next = (pendingOperationsByPersonRef.current.get(personId) ?? 0) + 1;
+    pendingOperationsByPersonRef.current.set(personId, next);
+    if (saveContextRef.current.personId === personId) setSaving(true);
+  }
+  function endPersonOperation(personId: string) {
+    const next = (pendingOperationsByPersonRef.current.get(personId) ?? 1) - 1;
+    if (next > 0) pendingOperationsByPersonRef.current.set(personId, next);
+    else pendingOperationsByPersonRef.current.delete(personId);
+    if (saveContextRef.current.personId === personId) {
+      setSaving((pendingOperationsByPersonRef.current.get(personId) ?? 0) > 0);
+    }
+  }
+  useLayoutEffect(() => {
+    if (saveContextRef.current.personId !== person.id) {
+      saveContextRef.current = {
+        personId: person.id,
+        generation: saveContextRef.current.generation + 1,
+      };
+    }
+    setSaving((pendingOperationsByPersonRef.current.get(person.id) ?? 0) > 0);
+  }, [person.id]);
 
   // Forrás hozzáadása űrlap állapot
   const [addingSource, setAddingSource] = useState(false);
@@ -159,6 +185,7 @@ export function PersonEditorDrawer({
   }, [initialValues]);
 
   useEffect(() => {
+    setSaving((pendingOperationsByPersonRef.current.get(person.id) ?? 0) > 0);
     setAddingSource(false);
     setDuplicateMatches(null);
     setSourceMode('new');
@@ -229,6 +256,9 @@ export function PersonEditorDrawer({
   }, [confirmState, duplicateMatches, onClose, requestClose, saving, showCloseButton]);
 
   async function savePerson(skipDuplicateCheck = false) {
+    const submittedPersonId = person.id;
+    if (saveInFlightPersonIdsRef.current.has(submittedPersonId)) return;
+    const saveContext = saveContextRef.current;
     const submittedPayload = {
       full_name: fullName,
       birth_name: birthName,
@@ -273,9 +303,17 @@ export function PersonEditorDrawer({
       }
     }
 
-    setSaving(true);
+    saveInFlightPersonIdsRef.current.add(submittedPersonId);
+    beginPersonOperation(submittedPersonId);
     try {
-      const response = await familyApi.updatePerson(person.id, payload);
+      const response = await familyApi.updatePerson(submittedPersonId, payload);
+      if (saveContextRef.current.personId !== submittedPersonId) {
+        // Another person is displayed. Refresh shared workspace data without
+        // navigating away. If the user has returned to this person, reconcile
+        // the committed baseline below while preserving newer draft fields.
+        await onRefresh(undefined, 'A korábbi személy mentése befejeződött; az adatok frissültek.');
+        return;
+      }
       pendingDuplicatePayloadRef.current = null;
       // Advance the baseline to the values actually persisted by the backend.
       // Fields edited while the request was pending remain untouched and are
@@ -299,14 +337,17 @@ export function PersonEditorDrawer({
       setDeathDate((current) => current === submittedFormValues.deathDate ? persistedValues.deathDate : current);
       setIsLiving((current) => current === submittedFormValues.isLiving ? persistedValues.isLiving : current);
       setNotes((current) => current === submittedFormValues.notes ? persistedValues.notes : current);
-      await onRefresh(person.id, 'A változások elmentve.');
+      await onRefresh(submittedPersonId, 'A változások elmentve.');
     } catch (err) {
       onError(err, {
-        title: 'Mentési hiba',
-        fallbackMessage: 'Nem sikerült elmenteni a személy adatait.',
+        title: saveContextRef.current === saveContext
+          ? 'Mentési hiba'
+          : `Korábbi személy mentése sikertelen: ${person.full_name}`,
+        fallbackMessage: 'A mentés nem sikerült. Ellenőrizd a személy adatait, majd próbáld újra.',
       });
     } finally {
-      setSaving(false);
+      saveInFlightPersonIdsRef.current.delete(submittedPersonId);
+      endPersonOperation(submittedPersonId);
     }
   }
 
@@ -332,17 +373,21 @@ export function PersonEditorDrawer({
   async function handleAvatarUpload(e: ChangeEvent<HTMLInputElement>) {
     const file = e.target.files?.[0];
     if (!file) return;
-    setSaving(true);
+    const submittedPersonId = person.id;
+    beginPersonOperation(submittedPersonId);
     try {
-      await familyApi.uploadAvatar(person.id, file);
-      await onRefresh(person.id, 'A portrékép frissítve.');
+      await familyApi.uploadAvatar(submittedPersonId, file);
+      await onRefresh(
+        saveContextRef.current.personId === submittedPersonId ? submittedPersonId : undefined,
+        'A portrékép frissítve.',
+      );
     } catch (err) {
       onError(err, {
         title: 'Képfeltöltési hiba',
         fallbackMessage: 'Nem sikerült feltölteni a portréképet.',
       });
     } finally {
-      setSaving(false);
+      endPersonOperation(submittedPersonId);
       e.target.value = '';
     }
   }
