@@ -34,6 +34,10 @@ permissions:
   contents: write
   pull-requests: write
 
+concurrency:
+  group: version-bump
+  cancel-in-progress: false
+
 jobs:
   bump:
     name: Backend és frontend verzió léptetése
@@ -50,6 +54,16 @@ jobs:
         with:
           python-version: "3.11"
 
+      - name: base_ref ellenőrzése
+        if: inputs.target == 'auto'
+        env:
+          BASE_REF: ${{ inputs.base_ref || 'HEAD~1' }}
+        run: |
+          if ! git rev-parse --verify --quiet "$BASE_REF^{commit}" >/dev/null; then
+            echo "::error::Ismeretlen base_ref: $BASE_REF"
+            exit 1
+          fi
+
       - name: Verziószámok kiszámítása és frissítése
         id: bump
         run: |
@@ -58,6 +72,19 @@ jobs:
             --bump "${{ inputs.bump }}" \
             --base-ref "${{ inputs.base_ref || 'HEAD~1' }}" \
             --github-output "$GITHUB_OUTPUT"
+
+      - name: Összefoglaló
+        env:
+          BE: ${{ steps.bump.outputs.backend_version }}
+          BE_CH: ${{ steps.bump.outputs.backend_changed }}
+          FE: ${{ steps.bump.outputs.frontend_version }}
+          FE_CH: ${{ steps.bump.outputs.frontend_changed }}
+        run: |
+          echo "Backend: $BE (változott: $BE_CH)" >> "$GITHUB_STEP_SUMMARY"
+          echo "Frontend: $FE (változott: $FE_CH)" >> "$GITHUB_STEP_SUMMARY"
+          if [[ "$BE_CH" != "true" && "$FE_CH" != "true" ]]; then
+            echo "::notice::Nem volt mit léptetni, nem készül PR."
+          fi
 
       - name: Backend tesztek futtatása frissített verzióval
         if: steps.bump.outputs.backend_changed == 'true'
