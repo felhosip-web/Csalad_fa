@@ -2,7 +2,7 @@
 # Note: backend/server.py also runs with zero external dependencies on Python 3.11+
 # Installing Pillow enables automatic EXIF orientation + WebP/JPEG portrait optimization.
 pillow>=13.0.0
-fastapi>=0.115.0
+fastapi>=0.168.5
 uvicorn[standard]>=0.58.0
 python-multipart>=0.0.37
 keyring>=25.6.0
