@@ -1,6 +1,7 @@
 import {
   useCallback,
   useEffect,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -108,6 +109,7 @@ export function PersonEditorDrawer({
     [person],
   );
 
+  const [savedBaseline, setSavedBaseline] = useState(initialValues);
   const [fullName, setFullName] = useState(initialValues.fullName);
   const [birthName, setBirthName] = useState(initialValues.birthName);
   const [gender, setGender] = useState<Gender>(initialValues.gender);
@@ -134,6 +136,31 @@ export function PersonEditorDrawer({
       death_date: string; is_living: boolean; notes: string;
     };
   } | null>(null);
+  const saveContextRef = useRef({ personId: person.id, generation: 0 });
+  const saveInFlightPersonIdsRef = useRef(new Set<string>());
+  const pendingOperationsByPersonRef = useRef(new Map<string, number>());
+  function beginPersonOperation(personId: string) {
+    const next = (pendingOperationsByPersonRef.current.get(personId) ?? 0) + 1;
+    pendingOperationsByPersonRef.current.set(personId, next);
+    if (saveContextRef.current.personId === personId) setSaving(true);
+  }
+  function endPersonOperation(personId: string) {
+    const next = (pendingOperationsByPersonRef.current.get(personId) ?? 1) - 1;
+    if (next > 0) pendingOperationsByPersonRef.current.set(personId, next);
+    else pendingOperationsByPersonRef.current.delete(personId);
+    if (saveContextRef.current.personId === personId) {
+      setSaving((pendingOperationsByPersonRef.current.get(personId) ?? 0) > 0);
+    }
+  }
+  useLayoutEffect(() => {
+    if (saveContextRef.current.personId !== person.id) {
+      saveContextRef.current = {
+        personId: person.id,
+        generation: saveContextRef.current.generation + 1,
+      };
+    }
+    setSaving((pendingOperationsByPersonRef.current.get(person.id) ?? 0) > 0);
+  }, [person.id]);
 
   // Forrás hozzáadása űrlap állapot
   const [addingSource, setAddingSource] = useState(false);
@@ -147,6 +174,7 @@ export function PersonEditorDrawer({
   const [sourceSaving, setSourceSaving] = useState(false);
 
   useEffect(() => {
+    setSavedBaseline(initialValues);
     setFullName(initialValues.fullName);
     setBirthName(initialValues.birthName);
     setGender(initialValues.gender);
@@ -157,6 +185,7 @@ export function PersonEditorDrawer({
   }, [initialValues]);
 
   useEffect(() => {
+    setSaving((pendingOperationsByPersonRef.current.get(person.id) ?? 0) > 0);
     setAddingSource(false);
     setDuplicateMatches(null);
     setSourceMode('new');
@@ -170,20 +199,20 @@ export function PersonEditorDrawer({
 
   const hasUnsavedChanges = useMemo(
     () =>
-      fullName !== initialValues.fullName ||
-      birthName !== initialValues.birthName ||
-      gender !== initialValues.gender ||
-      birthDate !== initialValues.birthDate ||
-      deathDate !== initialValues.deathDate ||
-      isLiving !== initialValues.isLiving ||
-      notes !== initialValues.notes,
+      fullName !== savedBaseline.fullName ||
+      birthName !== savedBaseline.birthName ||
+      gender !== savedBaseline.gender ||
+      birthDate !== savedBaseline.birthDate ||
+      deathDate !== savedBaseline.deathDate ||
+      isLiving !== savedBaseline.isLiving ||
+      notes !== savedBaseline.notes,
     [
       birthDate,
       birthName,
       deathDate,
       fullName,
       gender,
-      initialValues,
+      savedBaseline,
       isLiving,
       notes,
     ],
@@ -227,6 +256,9 @@ export function PersonEditorDrawer({
   }, [confirmState, duplicateMatches, onClose, requestClose, saving, showCloseButton]);
 
   async function savePerson(skipDuplicateCheck = false) {
+    const submittedPersonId = person.id;
+    if (saveInFlightPersonIdsRef.current.has(submittedPersonId)) return;
+    const saveContext = saveContextRef.current;
     const submittedPayload = {
       full_name: fullName,
       birth_name: birthName,
@@ -243,10 +275,19 @@ export function PersonEditorDrawer({
       return;
     }
     const payload = skipDuplicateCheck && pending ? pending.payload : submittedPayload;
+    const submittedFormValues = {
+      fullName: payload.full_name,
+      birthName: payload.birth_name,
+      gender: payload.gender,
+      birthDate: payload.birth_date,
+      deathDate: payload.death_date,
+      isLiving: payload.is_living,
+      notes: payload.notes,
+    };
     const identityChanged =
-      fullName !== initialValues.fullName ||
-      birthName !== initialValues.birthName ||
-      birthDate !== initialValues.birthDate;
+      fullName !== savedBaseline.fullName ||
+      birthName !== savedBaseline.birthName ||
+      birthDate !== savedBaseline.birthDate;
     if (!skipDuplicateCheck && identityChanged) {
       const matches = findPotentialDuplicates(
         existingPersons,
@@ -262,18 +303,51 @@ export function PersonEditorDrawer({
       }
     }
 
-    setSaving(true);
+    saveInFlightPersonIdsRef.current.add(submittedPersonId);
+    beginPersonOperation(submittedPersonId);
     try {
-      await familyApi.updatePerson(person.id, payload);
+      const response = await familyApi.updatePerson(submittedPersonId, payload);
+      if (saveContextRef.current.personId !== submittedPersonId) {
+        // Another person is displayed. Refresh shared workspace data without
+        // navigating away. If the user has returned to this person, reconcile
+        // the committed baseline below while preserving newer draft fields.
+        await onRefresh(undefined, 'A korábbi személy mentése befejeződött; az adatok frissültek.');
+        return;
+      }
       pendingDuplicatePayloadRef.current = null;
-      await onRefresh(person.id, 'A változások elmentve.');
+      // Advance the baseline to the values actually persisted by the backend.
+      // Fields edited while the request was pending remain untouched and are
+      // now correctly considered unsaved against this new baseline.
+      const persistedValues = {
+        fullName: response.person.full_name,
+        birthName: response.person.birth_name,
+        gender: response.person.gender,
+        birthDate: formatHungarianDate(response.person.birth_date),
+        deathDate: formatHungarianDate(response.person.death_date),
+        isLiving: response.person.is_living,
+        notes: response.person.notes,
+      };
+      setSavedBaseline(persistedValues);
+      // Normalize fields that still match the submitted values. If the user
+      // edited a field while the request was pending, keep that newer draft.
+      setFullName((current) => current === submittedFormValues.fullName ? persistedValues.fullName : current);
+      setBirthName((current) => current === submittedFormValues.birthName ? persistedValues.birthName : current);
+      setGender((current) => current === submittedFormValues.gender ? persistedValues.gender : current);
+      setBirthDate((current) => current === submittedFormValues.birthDate ? persistedValues.birthDate : current);
+      setDeathDate((current) => current === submittedFormValues.deathDate ? persistedValues.deathDate : current);
+      setIsLiving((current) => current === submittedFormValues.isLiving ? persistedValues.isLiving : current);
+      setNotes((current) => current === submittedFormValues.notes ? persistedValues.notes : current);
+      await onRefresh(submittedPersonId, 'A változások elmentve.');
     } catch (err) {
       onError(err, {
-        title: 'Mentési hiba',
-        fallbackMessage: 'Nem sikerült elmenteni a személy adatait.',
+        title: saveContextRef.current === saveContext
+          ? 'Mentési hiba'
+          : `Korábbi személy mentése sikertelen: ${person.full_name}`,
+        fallbackMessage: 'A mentés nem sikerült. Ellenőrizd a személy adatait, majd próbáld újra.',
       });
     } finally {
-      setSaving(false);
+      saveInFlightPersonIdsRef.current.delete(submittedPersonId);
+      endPersonOperation(submittedPersonId);
     }
   }
 
@@ -299,17 +373,21 @@ export function PersonEditorDrawer({
   async function handleAvatarUpload(e: ChangeEvent<HTMLInputElement>) {
     const file = e.target.files?.[0];
     if (!file) return;
-    setSaving(true);
+    const submittedPersonId = person.id;
+    beginPersonOperation(submittedPersonId);
     try {
-      await familyApi.uploadAvatar(person.id, file);
-      await onRefresh(person.id, 'A portrékép frissítve.');
+      await familyApi.uploadAvatar(submittedPersonId, file);
+      await onRefresh(
+        saveContextRef.current.personId === submittedPersonId ? submittedPersonId : undefined,
+        'A portrékép frissítve.',
+      );
     } catch (err) {
       onError(err, {
         title: 'Képfeltöltési hiba',
         fallbackMessage: 'Nem sikerült feltölteni a portréképet.',
       });
     } finally {
-      setSaving(false);
+      endPersonOperation(submittedPersonId);
       e.target.value = '';
     }
   }

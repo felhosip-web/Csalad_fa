@@ -15,6 +15,7 @@ from .models import (
     Person,
     PersonSourceLink,
     SourceRecord,
+    UnknownParentSlot,
     UnionRecord,
 )
 from .validators import utc_now_iso
@@ -54,6 +55,16 @@ def _row_to_parent_child(row: sqlite3.Row) -> ParentChild:
     return ParentChild(
         child_id=str(row["child_id"]),
         parent_id=str(row["parent_id"]),
+        union_id=str(row["union_id"]) if row["union_id"] is not None else None,
+        relation_type=str(row["relation_type"]),
+        created_at=str(row["created_at"]),
+    )
+
+
+def _row_to_unknown_parent_slot(row: sqlite3.Row) -> UnknownParentSlot:
+    return UnknownParentSlot(
+        id=str(row["id"]),
+        child_id=str(row["child_id"]),
         union_id=str(row["union_id"]) if row["union_id"] is not None else None,
         relation_type=str(row["relation_type"]),
         created_at=str(row["created_at"]),
@@ -464,6 +475,41 @@ class FamilyRepository:
             (child_id, parent_id),
         )
         self.conn.commit()
+
+    # --- Explicit unknown parent slots ---
+    def list_unknown_parent_slots(self) -> list[UnknownParentSlot]:
+        rows = self.conn.execute(
+            "SELECT * FROM unknown_parent_slots ORDER BY created_at ASC, id ASC;"
+        ).fetchall()
+        return [_row_to_unknown_parent_slot(row) for row in rows]
+
+    def get_unknown_parent_slot(self, slot_id: str) -> UnknownParentSlot:
+        row = self.conn.execute(
+            "SELECT * FROM unknown_parent_slots WHERE id = ?;", (slot_id,)
+        ).fetchone()
+        if row is None:
+            raise NotFoundError("Az ismeretlen szülői hely nem található.")
+        return _row_to_unknown_parent_slot(row)
+
+    def create_unknown_parent_slot(
+        self, *, child_id: str, union_id: str | None = None,
+        relation_type: str = "biological", slot_id: str | None = None
+    ) -> UnknownParentSlot:
+        slot_key = slot_id or uuid.uuid4().hex
+        now = utc_now_iso()
+        self.conn.execute(
+            """
+            INSERT INTO unknown_parent_slots (id, child_id, union_id, relation_type, created_at)
+            VALUES (?, ?, ?, ?, ?);
+            """,
+            (slot_key, child_id, union_id, relation_type, now),
+        )
+        return self.get_unknown_parent_slot(slot_key)
+
+    def delete_unknown_parent_slot(self, slot_id: str) -> UnknownParentSlot:
+        slot = self.get_unknown_parent_slot(slot_id)
+        self.conn.execute("DELETE FROM unknown_parent_slots WHERE id = ?;", (slot_id,))
+        return slot
 
     # --- Sources & Citations ---
     def list_sources(self, search: str = "") -> list[SourceRecord]:

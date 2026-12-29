@@ -104,11 +104,21 @@ class FamilyTreeService:
         conn = connect_sqlite(self.db_path)
         return conn, FamilyRepository(conn)
 
-    def _push_undo(self, label: str, *, media_paths: list[str] | None = None) -> None:
-        """Save a SQLite backup and changed media before a mutating operation."""
-        self._undo_stack.append(self._make_undo_snapshot(label, media_paths=media_paths))
+    def _prepare_undo(
+        self, label: str, *, media_paths: list[str] | None = None
+    ) -> _UndoSnapshot:
+        """Prepare a rollback snapshot without changing the visible undo history."""
+        return self._make_undo_snapshot(label, media_paths=media_paths)
+
+    def _commit_undo(self, snapshot: _UndoSnapshot) -> None:
+        """Publish an undo snapshot only after the corresponding write commits."""
+        self._undo_stack.append(snapshot)
         if len(self._undo_stack) > MAX_UNDO_STEPS:
             self._undo_stack.pop(0)
+
+    def _push_undo(self, label: str, *, media_paths: list[str] | None = None) -> None:
+        """Save and publish an undo snapshot for legacy non-transactional callers."""
+        self._commit_undo(self._prepare_undo(label, media_paths=media_paths))
 
     def _make_undo_snapshot(
         self, label: str, *, media_paths: list[str] | None = None
@@ -190,6 +200,7 @@ class FamilyTreeService:
             persons = all_persons if not search else repo.list_persons(search=search)
             unions = repo.list_unions()
             relations = repo.list_parent_child()
+            unknown_parent_slots = repo.list_unknown_parent_slots()
             sources = repo.list_sources()
             person_sources = repo.list_person_sources()
             gedcom_metadata = repo.list_gedcom_metadata()
@@ -203,6 +214,7 @@ class FamilyTreeService:
                 "persons": [person.to_dict() for person in all_persons],
                 "unions": [union.to_dict() for union in unions],
                 "parent_child": [relation.to_dict() for relation in relations],
+                "unknown_parent_slots": [slot.to_dict() for slot in unknown_parent_slots],
                 "sources": [source.to_dict() for source in sources],
                 "person_sources": [link.to_dict() for link in person_sources],
                 "gedcom_metadata": gedcom_metadata,
@@ -228,6 +240,7 @@ class FamilyTreeService:
                 "persons": [person.to_dict() for person in persons],
                 "unions": [union.to_dict() for union in unions],
                 "parent_child": [relation.to_dict() for relation in relations],
+                "unknown_parent_slots": [slot.to_dict() for slot in unknown_parent_slots],
                 "sources": [source.to_dict() for source in sources],
                 "person_sources": [link.to_dict() for link in person_sources],
                 "workspace_revision": workspace_revision,
@@ -575,10 +588,15 @@ class FamilyTreeService:
     def delete_union(self, union_id: str) -> dict[str, Any]:
         conn, repo = self._repo()
         try:
+            conn.execute("BEGIN IMMEDIATE;")
             repo.get_union(union_id)
             self._push_undo("Párkapcsolat törlése")
             deleted = repo.delete_union(union_id)
+            conn.commit()
             return {"deleted": deleted.to_dict()}
+        except Exception:
+            conn.rollback()
+            raise
         finally:
             conn.close()
 
@@ -632,6 +650,124 @@ class FamilyTreeService:
             self._push_undo("Szülő-gyermek kapcsolat törlése")
             repo.delete_parent_child(child_id, parent_id)
             return {"deleted": {"child_id": child_id, "parent_id": parent_id}}
+        finally:
+            conn.close()
+
+    def _require_workspace_revision(self, expected_revision: Any) -> None:
+        if not isinstance(expected_revision, str) or not expected_revision.strip():
+            raise ValidationError(
+                "A munkaterület-revízió hiányzik; frissítsd a családfát.",
+                code="WORKSPACE_REVISION_REQUIRED",
+            )
+        if expected_revision != self._workspace_revision():
+            raise ConflictError(
+                "A családfa időközben megváltozott vagy lecserélődött. A módosítás nem történt meg; frissítsd az oldalt.",
+                code="WORKSPACE_REVISION_MISMATCH",
+                hint="A régi böngészőlap adatai már nem tekinthetők aktuálisnak.",
+            )
+
+    @_workspace_synchronized
+    def add_unknown_parent_slot(self, payload: dict[str, Any]) -> dict[str, Any]:
+        self._require_workspace_revision(payload.get("expected_workspace_revision"))
+        child_id = normalize_text(payload.get("child_id"))
+        raw_union_id = payload.get("union_id")
+        union_id = normalize_text(raw_union_id) if raw_union_id else None
+        relation_type = validate_relation_type(payload.get("relation_type"))
+        if not child_id:
+            raise ValidationError("A gyermek azonosítója kötelező.")
+        conn, repo = self._repo()
+        try:
+            conn.execute("BEGIN IMMEDIATE;")
+            repo.get_person(child_id)
+            if union_id is not None:
+                union = repo.get_union(union_id)
+                known_parent_links = repo.get_parents_of(child_id)
+                if known_parent_links and not any(
+                    link.parent_id in (union.partner1_id, union.partner2_id)
+                    for link in known_parent_links
+                ):
+                    raise ValidationError(
+                        "A kiválasztott kapcsolat nem tartalmazza a gyermek egyik ismert szülőjét sem."
+                    )
+            if relation_type == "biological" and sum(
+                link.relation_type == "biological" for link in repo.get_parents_of(child_id)
+            ) >= 2:
+                raise ValidationError(
+                    "A gyermekhez már két ismert vér szerinti szülő van rögzítve."
+                )
+            if any(
+                slot.child_id == child_id
+                and slot.union_id == union_id
+                and slot.relation_type == relation_type
+                for slot in repo.list_unknown_parent_slots()
+            ):
+                raise ConflictError("Ehhez a gyermekhez már rögzítettél ilyen ismeretlen szülői helyet.")
+            undo_snapshot = self._prepare_undo("Ismeretlen szülő rögzítése")
+            slot = repo.create_unknown_parent_slot(child_id=child_id, union_id=union_id, relation_type=relation_type)
+            conn.commit()
+            self._commit_undo(undo_snapshot)
+            return slot.to_dict()
+        except Exception:
+            conn.rollback()
+            raise
+        finally:
+            conn.close()
+
+    @_workspace_synchronized
+    def delete_unknown_parent_slot(self, slot_id: str, expected_workspace_revision: str) -> dict[str, Any]:
+        self._require_workspace_revision(expected_workspace_revision)
+        conn, repo = self._repo()
+        try:
+            conn.execute("BEGIN IMMEDIATE;")
+            repo.get_unknown_parent_slot(slot_id)
+            undo_snapshot = self._prepare_undo("Ismeretlen szülői hely törlése")
+            deleted = repo.delete_unknown_parent_slot(slot_id)
+            conn.commit()
+            self._commit_undo(undo_snapshot)
+            return {"deleted": deleted.to_dict()}
+        except Exception:
+            conn.rollback()
+            raise
+        finally:
+            conn.close()
+
+    @_workspace_synchronized
+    def resolve_unknown_parent_slot(self, slot_id: str, payload: dict[str, Any]) -> dict[str, Any]:
+        self._require_workspace_revision(payload.get("expected_workspace_revision"))
+        parent_id = normalize_text(payload.get("parent_id"))
+        raw_union_id = payload.get("union_id")
+        union_id = normalize_text(raw_union_id) if raw_union_id else None
+        if not parent_id:
+            raise ValidationError("A szülő személyazonosítója kötelező.")
+        conn, repo = self._repo()
+        try:
+            conn.execute("BEGIN IMMEDIATE;")
+            slot = repo.get_unknown_parent_slot(slot_id)
+            repo.get_person(parent_id)
+            target_union_id = union_id or slot.union_id
+            if target_union_id is not None:
+                union = repo.get_union(target_union_id)
+                if parent_id not in (union.partner1_id, union.partner2_id):
+                    raise ValidationError("A megadott szülő nem tagja a kiválasztott kapcsolatnak.")
+            repo.ensure_parent_child_cycle_free(parent_id=parent_id, child_id=slot.child_id)
+            try:
+                repo.get_relation(slot.child_id, parent_id)
+            except NotFoundError:
+                pass
+            else:
+                raise ConflictError(
+                    "Ez a személy már ismert szülőként kapcsolódik ehhez a gyermekhez. "
+                    "A meglévő kapcsolat nem módosult; válaszd ki a megfelelő személyt vagy töröld külön a régi kapcsolatot."
+                )
+            undo_snapshot = self._prepare_undo("Ismeretlen szülő azonosítása")
+            relation = repo.upsert_parent_child(child_id=slot.child_id, parent_id=parent_id, union_id=target_union_id, relation_type=slot.relation_type)
+            repo.delete_unknown_parent_slot(slot_id)
+            conn.commit()
+            self._commit_undo(undo_snapshot)
+            return {"relation": relation.to_dict(), "resolved_slot_id": slot_id}
+        except Exception:
+            conn.rollback()
+            raise
         finally:
             conn.close()
 
@@ -985,6 +1121,7 @@ class FamilyTreeService:
                 persons=repo.list_persons(),
                 unions=repo.list_unions(),
                 relations=repo.list_parent_child(),
+                unknown_parent_slots=repo.list_unknown_parent_slots(),
                 sources=repo.list_sources(),
                 person_sources=repo.list_person_sources(),
                 gedcom_metadata=repo.list_gedcom_metadata(),
@@ -1050,6 +1187,12 @@ class FamilyTreeService:
                         parent_id=r["parent_id"],
                         union_id=r["union_id"],
                         relation_type=r["relation_type"],
+                    )
+                for slot in parsed.unknown_parent_slots:
+                    tmp_repo.create_unknown_parent_slot(
+                        child_id=slot["child_id"],
+                        union_id=slot["union_id"],
+                        relation_type=slot["relation_type"],
                     )
                 for ps in parsed.person_sources:
                     tmp_repo.link_person_source(

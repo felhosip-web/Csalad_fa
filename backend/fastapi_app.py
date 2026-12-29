@@ -25,7 +25,7 @@ from .db import CURRENT_SCHEMA_VERSION
 from .media import CONTENT_TYPES, PILLOW_AVAILABLE, snapshot_media_file
 from .models import BackendError, PackageError, ValidationError, format_error_payload
 from .service import FamilyTreeService
-from .version import BACKEND_VERSION
+from .version import API_CONTRACT_VERSION, BACKEND_VERSION
 
 logger = logging.getLogger(__name__)
 
@@ -101,6 +101,7 @@ def version() -> dict[str, Any]:
         "backend_version": BACKEND_VERSION,
         "engine": "fastapi-sqlite",
         "schema_version": CURRENT_SCHEMA_VERSION,
+        "api_contract_version": API_CONTRACT_VERSION,
     }
 
 
@@ -275,6 +276,21 @@ def delete_union(union_id: str) -> dict[str, Any]:
 @app.post("/api/relations", status_code=201)
 def create_relation(payload: dict[str, Any] = Body(...)) -> dict[str, Any]:
     return {"relation": service.add_parent_child(payload)}
+
+
+@app.post("/api/unknown-parent-slots", status_code=201)
+def create_unknown_parent_slot(payload: dict[str, Any] = Body(...)) -> dict[str, Any]:
+    return {"unknown_parent_slot": service.add_unknown_parent_slot(payload)}
+
+
+@app.delete("/api/unknown-parent-slots/{slot_id}")
+def delete_unknown_parent_slot(slot_id: str, payload: dict[str, Any] = Body(...)) -> dict[str, Any]:
+    return service.delete_unknown_parent_slot(slot_id, str(payload.get("expected_workspace_revision") or ""))
+
+
+@app.post("/api/unknown-parent-slots/{slot_id}/resolve")
+def resolve_unknown_parent_slot(slot_id: str, payload: dict[str, Any] = Body(...)) -> dict[str, Any]:
+    return service.resolve_unknown_parent_slot(slot_id, payload)
 
 
 @app.delete("/api/relations/{child_id}/{parent_id}")

@@ -24,7 +24,7 @@ from .db import CURRENT_SCHEMA_VERSION
 from .media import CONTENT_TYPES, PILLOW_AVAILABLE, snapshot_media_file
 from .models import BackendError, PackageError, ValidationError, format_error_payload
 from .service import FamilyTreeService
-from .version import BACKEND_VERSION
+from .version import API_CONTRACT_VERSION, BACKEND_VERSION
 
 logger = logging.getLogger(__name__)
 
@@ -230,6 +230,7 @@ class FamilyTreeRequestHandler(BaseHTTPRequestHandler):
                     "backend_version": BACKEND_VERSION,
                     "engine": "python-stdlib-sqlite",
                     "schema_version": CURRENT_SCHEMA_VERSION,
+                    "api_contract_version": API_CONTRACT_VERSION,
                 },
             )
             return
@@ -418,6 +419,21 @@ class FamilyTreeRequestHandler(BaseHTTPRequestHandler):
             self._send_json(201, {"relation": created})
             return
 
+        if path == "/api/unknown-parent-slots":
+            created = self.service.add_unknown_parent_slot(self._read_json())
+            self._send_json(201, {"unknown_parent_slot": created})
+            return
+
+        if (
+            len(parts) == 4
+            and parts[:2] == ["api", "unknown-parent-slots"]
+            and parts[3] == "resolve"
+        ):
+            slot_id = unquote(parts[2])
+            resolved = self.service.resolve_unknown_parent_slot(slot_id, self._read_json())
+            self._send_json(200, resolved)
+            return
+
         if path == "/api/package/new":
             data = self._read_json()
             tree_name = str(data.get("tree_name") or "Új családfa")
@@ -563,6 +579,12 @@ class FamilyTreeRequestHandler(BaseHTTPRequestHandler):
         if len(parts) == 3 and parts[:2] == ["api", "unions"]:
             union_id = unquote(parts[2])
             self._send_json(200, self.service.delete_union(union_id))
+            return
+
+        if len(parts) == 3 and parts[:2] == ["api", "unknown-parent-slots"]:
+            slot_id = unquote(parts[2])
+            payload = self._read_json()
+            self._send_json(200, self.service.delete_unknown_parent_slot(slot_id, str(payload.get("expected_workspace_revision") or "")))
             return
 
         if len(parts) == 4 and parts[:2] == ["api", "relations"]:

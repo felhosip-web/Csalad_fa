@@ -44,6 +44,14 @@ export interface ParentChild {
   created_at: string;
 }
 
+export interface UnknownParentSlot {
+  id: string;
+  child_id: string;
+  union_id: string | null;
+  relation_type: RelationType;
+  created_at: string;
+}
+
 export interface TreeMeta {
   format: string;
   format_version: number;
@@ -99,6 +107,7 @@ export interface TreeSnapshot {
   persons: Person[];
   unions: UnionRecord[];
   parent_child: ParentChild[];
+  unknown_parent_slots?: UnknownParentSlot[];
   sources?: SourceRecord[];
   person_sources?: PersonSourceItem[];
   workspace_revision: string;
@@ -146,6 +155,7 @@ export interface VersionResponse {
   backend_version: string;
   engine: string;
   schema_version: number;
+  api_contract_version: number;
 }
 
 export const GENDER_LABELS: Record<Gender, string> = {

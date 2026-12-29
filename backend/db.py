@@ -12,7 +12,7 @@ import weakref
 
 from .validators import utc_now_iso
 
-CURRENT_SCHEMA_VERSION = 3
+CURRENT_SCHEMA_VERSION = 5
 
 
 def _resolve_schema_sql_path() -> Path:
@@ -130,10 +130,41 @@ def _apply_gedcom_metadata_schema(conn: sqlite3.Connection) -> None:
 
 # Ordered list of schema migrations. Future versions append here so older .ftree
 # files migrate seamlessly without breaking existing fields.
+def _apply_unknown_parent_slots_schema(conn: sqlite3.Connection) -> None:
+    conn.executescript(
+        """
+        CREATE TABLE IF NOT EXISTS unknown_parent_slots (
+            id TEXT PRIMARY KEY,
+            child_id TEXT NOT NULL REFERENCES persons(id) ON DELETE CASCADE,
+            union_id TEXT REFERENCES unions(id) ON DELETE SET NULL,
+            relation_type TEXT NOT NULL DEFAULT 'biological'
+                CHECK (relation_type IN ('biological', 'adoptive', 'step', 'foster', 'guardian')),
+            created_at TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_unknown_parent_slots_child
+            ON unknown_parent_slots(child_id);
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_unknown_parent_slots_union_type
+            ON unknown_parent_slots(child_id, union_id, relation_type)
+            WHERE union_id IS NOT NULL;
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_unknown_parent_slots_unlinked_type
+            ON unknown_parent_slots(child_id, relation_type)
+            WHERE union_id IS NULL;
+        """
+    )
+
+
+def _apply_unknown_parent_slot_collision_fix(conn: sqlite3.Connection) -> None:
+    # FK SET NULL may turn several union-scoped slots into unlinked slots.
+    # Their distinct IDs must remain valid; do not constrain that transition.
+    conn.execute("DROP INDEX IF EXISTS idx_unknown_parent_slots_unlinked_type;")
+
+
 MIGRATIONS: list[Migration] = [
     Migration(version=1, name="initial_family_tree_schema", apply=_apply_initial_schema),
     Migration(version=2, name="sources_and_citations", apply=_apply_sources_schema),
     Migration(version=3, name="gedcom_metadata", apply=_apply_gedcom_metadata_schema),
+    Migration(version=4, name="unknown_parent_slots", apply=_apply_unknown_parent_slots_schema),
+    Migration(version=5, name="unknown_parent_slot_collision_fix", apply=_apply_unknown_parent_slot_collision_fix),
 ]
 
 
@@ -199,6 +230,11 @@ def ensure_schema(conn: sqlite3.Connection) -> int:
     """Initialize or migrate the SQLite database up to CURRENT_SCHEMA_VERSION."""
     configure_connection(conn)
     current_version = get_schema_version(conn)
+    if current_version > CURRENT_SCHEMA_VERSION:
+        raise sqlite3.DatabaseError(
+            f"UNSUPPORTED_SCHEMA_VERSION: database schema v{current_version} is newer "
+            f"than this backend supports (v{CURRENT_SCHEMA_VERSION}). Open it with a newer backend."
+        )
 
     for migration in MIGRATIONS:
         if migration.version <= current_version:

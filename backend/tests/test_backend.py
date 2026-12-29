@@ -7,6 +7,7 @@ import hashlib
 import io
 import json
 import os
+import re
 import sqlite3
 import subprocess
 import sys
@@ -1339,6 +1340,685 @@ class SchemaAndServiceTests(unittest.TestCase):
         self.assertEqual(ctx.exception.code, "INVALID_GEDCOM")
 
 
+    def test_unknown_parent_slot_crud_resolve_undo_and_ftree_roundtrip(self) -> None:
+        child = self.service.create_person({"full_name": "Ismeretlen szülő gyermeke"})
+        slot = self.service.add_unknown_parent_slot({"expected_workspace_revision": self.service.get_tree_snapshot()["workspace_revision"], "child_id": child["id"]})
+        snapshot = self.service.get_tree_snapshot()
+        self.assertEqual(len(snapshot["unknown_parent_slots"]), 1)
+        self.assertEqual(snapshot["unknown_parent_slots"][0]["id"], slot["id"])
+
+        archive = Path(self.tmp.name) / "unknown-parent.ftree"
+        self.service.export_package(archive)
+        restored = FamilyTreeService(Path(self.tmp.name) / "unknown-parent-restored")
+        restored.import_package(archive)
+        self.assertEqual(
+            restored.get_tree_snapshot()["unknown_parent_slots"][0]["child_id"],
+            child["id"],
+        )
+
+        parent = self.service.create_person({"full_name": "Később azonosított szülő"})
+        resolved = self.service.resolve_unknown_parent_slot(
+            slot["id"], {"expected_workspace_revision": self.service.get_tree_snapshot()["workspace_revision"], "parent_id": parent["id"]}
+        )
+        self.assertEqual(resolved["relation"]["parent_id"], parent["id"])
+        self.assertEqual(self.service.get_tree_snapshot()["unknown_parent_slots"], [])
+        self.service.undo_last_action()
+        self.assertEqual(len(self.service.get_tree_snapshot()["unknown_parent_slots"]), 1)
+        self.assertEqual(len(self.service.get_tree_snapshot()["parent_child"]), 0)
+
+    def test_failed_unknown_slot_mutations_do_not_change_undo_history(self) -> None:
+        child = self.service.create_person({"full_name": "Undo teszt gyermek"})
+        parent = self.service.create_person({"full_name": "Undo teszt szülő"})
+        initial_revision = self.service.get_tree_snapshot()["workspace_revision"]
+        slot = self.service.add_unknown_parent_slot({"expected_workspace_revision": initial_revision, "child_id": child["id"]})
+        revision = self.service.get_tree_snapshot()["workspace_revision"]
+
+        operations = [
+            (
+                "create_unknown_parent_slot",
+                lambda: self.service.add_unknown_parent_slot({"expected_workspace_revision": revision, "child_id": child["id"], "relation_type": "foster"}),
+            ),
+            (
+                "delete_unknown_parent_slot",
+                lambda: self.service.delete_unknown_parent_slot(slot["id"], revision),
+            ),
+            (
+                "upsert_parent_child",
+                lambda: self.service.resolve_unknown_parent_slot(slot["id"], {"expected_workspace_revision": revision, "parent_id": parent["id"]}),
+            ),
+        ]
+        for method_name, operation in operations:
+            with self.subTest(operation=method_name):
+                original_history = [mock.Mock(label="oldest") for _ in range(MAX_UNDO_STEPS)]
+                self.service._undo_stack = list(original_history)
+                with mock.patch.object(
+                    FamilyRepository,
+                    method_name,
+                    side_effect=sqlite3.OperationalError("database or disk is full"),
+                ):
+                    with self.assertRaises(sqlite3.OperationalError):
+                        operation()
+                self.assertEqual(self.service._undo_stack, original_history)
+
+    def test_unknown_parent_slot_gedcom_roundtrip(self) -> None:
+        child = self.service.create_person({"full_name": "GEDCOM ismeretlen szülő gyermeke"})
+        self.service.add_unknown_parent_slot({"expected_workspace_revision": self.service.get_tree_snapshot()["workspace_revision"], "child_id": child["id"]})
+        exported = self.service.export_gedcom()
+        self.assertIn("1 _UNKPS Y", exported)
+        self.assertEqual(exported.count("1 FAMC "), 0)
+
+        restored = FamilyTreeService(Path(self.tmp.name) / "unknown-parent-gedcom")
+        restored.import_gedcom(exported.encode("utf-8"))
+        snapshot = restored.get_tree_snapshot()
+        self.assertEqual(len(snapshot["unknown_parent_slots"]), 1)
+        restored_child = next(
+            person for person in snapshot["persons"]
+            if person["full_name"] == "GEDCOM ismeretlen szülő gyermeke"
+        )
+        self.assertEqual(
+            snapshot["unknown_parent_slots"][0]["child_id"], restored_child["id"]
+        )
+        self.assertEqual(snapshot["parent_child"], [])
+
+
+    def test_gedcom_roundtrip_keeps_linked_and_unlinked_same_type_slots_distinct(self) -> None:
+        child = self.service.create_person({"full_name": "Kétféle adoptív hely gyermeke"})
+        parent_a = self.service.create_person({"full_name": "Slot unió szülő A"})
+        parent_b = self.service.create_person({"full_name": "Slot unió szülő B"})
+        union = self.service.create_union({
+            "partner1_id": parent_a["id"],
+            "partner2_id": parent_b["id"],
+            "status": "partner",
+        })
+        self.service.add_unknown_parent_slot({"expected_workspace_revision": self.service.get_tree_snapshot()["workspace_revision"],
+            "child_id": child["id"], "union_id": union["id"], "relation_type": "adoptive"
+        })
+        self.service.add_unknown_parent_slot({"expected_workspace_revision": self.service.get_tree_snapshot()["workspace_revision"],
+            "child_id": child["id"], "relation_type": "adoptive"
+        })
+
+        exported = self.service.export_gedcom()
+        restored = FamilyTreeService(Path(self.tmp.name) / "linked-and-unlinked-slots")
+        restored.import_gedcom(exported.encode("utf-8"))
+        restored_child = next(
+            person for person in restored.get_tree_snapshot()["persons"]
+            if person["full_name"] == "Kétféle adoptív hely gyermeke"
+        )
+        slots = [
+            slot for slot in restored.get_tree_snapshot()["unknown_parent_slots"]
+            if slot["child_id"] == restored_child["id"]
+        ]
+        self.assertEqual(len(slots), 2)
+        self.assertEqual({slot["relation_type"] for slot in slots}, {"adoptive"})
+        self.assertEqual(sum(slot["union_id"] is None for slot in slots), 1)
+        self.assertEqual(sum(slot["union_id"] is not None for slot in slots), 1)
+
+    def test_unknown_parent_union_roundtrip_preserves_each_union(self) -> None:
+        child = self.service.create_person({"full_name": "Több unionos gyermek"})
+        parent_a = self.service.create_person({"full_name": "Első szülő"})
+        parent_b = self.service.create_person({"full_name": "Második szülő"})
+        parent_c = self.service.create_person({"full_name": "Harmadik szülő"})
+        union_a = self.service.create_union({"partner1_id": parent_a["id"], "partner2_id": parent_b["id"], "status": "partner"})
+        union_b = self.service.create_union({"partner1_id": parent_a["id"], "partner2_id": parent_c["id"], "status": "partner"})
+        self.service.add_unknown_parent_slot({"expected_workspace_revision": self.service.get_tree_snapshot()["workspace_revision"], "child_id": child["id"], "union_id": union_a["id"], "relation_type": "adoptive"})
+        self.service.add_unknown_parent_slot({"expected_workspace_revision": self.service.get_tree_snapshot()["workspace_revision"], "child_id": child["id"], "union_id": union_a["id"], "relation_type": "foster"})
+        self.service.add_unknown_parent_slot({"expected_workspace_revision": self.service.get_tree_snapshot()["workspace_revision"], "child_id": child["id"], "union_id": union_b["id"], "relation_type": "adoptive"})
+        exported = self.service.export_gedcom()
+        self.assertEqual(exported.count("1 _UNKPS Y"), 2)
+        self.assertEqual(exported.count("3 _UNKR "), 3)
+        restored = FamilyTreeService(Path(self.tmp.name) / "unknown-parent-union-gedcom")
+        restored.import_gedcom(exported.encode("utf-8"))
+        snapshot = restored.get_tree_snapshot()
+        slots = snapshot["unknown_parent_slots"]
+        self.assertEqual(len(slots), 3)
+        self.assertEqual(len({slot["union_id"] for slot in slots}), 2)
+        self.assertTrue(all(slot["union_id"] for slot in slots))
+        self.assertEqual({slot["relation_type"] for slot in slots}, {"adoptive", "foster"})
+        self.assertEqual({union["id"] for union in snapshot["unions"]}, {slot["union_id"] for slot in slots})
+        self.assertEqual(snapshot["parent_child"], [])
+
+    def test_union_scoped_slot_and_known_parent_share_one_gedcom_child(self) -> None:
+        child = self.service.create_person({"full_name": "Közös GEDCOM gyermek"})
+        parent_a = self.service.create_person({"full_name": "Ismert union partner"})
+        parent_b = self.service.create_person({"full_name": "Ismeretlen union partner"})
+        union = self.service.create_union({
+            "partner1_id": parent_a["id"],
+            "partner2_id": parent_b["id"],
+            "status": "partner",
+        })
+        self.service.add_parent_child({
+            "child_id": child["id"],
+            "parent_id": parent_a["id"],
+            "relation_type": "biological",
+        })
+        self.service.add_unknown_parent_slot({"expected_workspace_revision": self.service.get_tree_snapshot()["workspace_revision"],
+            "child_id": child["id"],
+            "union_id": union["id"],
+            "relation_type": "adoptive",
+        })
+
+        exported = self.service.export_gedcom()
+        child_lines = [
+            line for line in exported.splitlines()
+            if line.startswith("1 CHIL ")
+        ]
+        self.assertEqual(len(child_lines), 1)
+        self.assertEqual(exported.count("1 FAMC "), 1)
+        self.assertIn("2 _PEDI biological", exported)
+        self.assertIn("1 _UNKPS Y", exported)
+        self.assertIn("3 _UNKR adoptive", exported)
+
+        restored = FamilyTreeService(Path(self.tmp.name) / "mixed-known-unknown-gedcom")
+        restored.import_gedcom(exported.encode("utf-8"))
+        snapshot = restored.get_tree_snapshot()
+        restored_child = next(
+            person for person in snapshot["persons"]
+            if person["full_name"] == "Közös GEDCOM gyermek"
+        )
+        self.assertEqual(len(snapshot["unknown_parent_slots"]), 1)
+        self.assertEqual(snapshot["unknown_parent_slots"][0]["union_id"], snapshot["unions"][0]["id"])
+        self.assertEqual(len(snapshot["parent_child"]), 1)
+        self.assertEqual(snapshot["parent_child"][0]["child_id"], restored_child["id"])
+        restored_known_parent = next(
+            person for person in snapshot["persons"]
+            if person["full_name"] == "Ismert union partner"
+        )
+        self.assertEqual(snapshot["parent_child"][0]["parent_id"], restored_known_parent["id"])
+        self.assertEqual(snapshot["parent_child"][0]["relation_type"], "biological")
+
+    def test_mixed_known_parent_types_are_not_collapsed_by_union_slot(self) -> None:
+        child = self.service.create_person({"full_name": "Eltérő típusú szülőkapcsolatok gyermeke"})
+        parent_a = self.service.create_person({"full_name": "Adoptív ismert szülő"})
+        parent_b = self.service.create_person({"full_name": "Biológiai ismert szülő"})
+        union = self.service.create_union({
+            "partner1_id": parent_a["id"],
+            "partner2_id": parent_b["id"],
+            "status": "partner",
+        })
+        self.service.add_parent_child({
+            "child_id": child["id"], "parent_id": parent_a["id"], "relation_type": "adoptive"
+        })
+        self.service.add_parent_child({
+            "child_id": child["id"], "parent_id": parent_b["id"], "relation_type": "biological"
+        })
+        self.service.add_unknown_parent_slot({"expected_workspace_revision": self.service.get_tree_snapshot()["workspace_revision"],
+            "child_id": child["id"], "union_id": union["id"], "relation_type": "foster"
+        })
+
+        exported = self.service.export_gedcom()
+        self.assertEqual(exported.count("1 _UNKPS Y"), 1)
+        restored = FamilyTreeService(Path(self.tmp.name) / "mixed-known-parent-types")
+        restored.import_gedcom(exported.encode("utf-8"))
+        snapshot = restored.get_tree_snapshot()
+        restored_child = next(
+            person for person in snapshot["persons"]
+            if person["full_name"] == "Eltérő típusú szülőkapcsolatok gyermeke"
+        )
+        restored_parents = {
+            person["full_name"]: relation["relation_type"]
+            for relation in snapshot["parent_child"]
+            if relation["child_id"] == restored_child["id"]
+            for person in snapshot["persons"]
+            if person["id"] == relation["parent_id"]
+        }
+        self.assertEqual(restored_parents, {
+            "Adoptív ismert szülő": "adoptive",
+            "Biológiai ismert szülő": "biological",
+        })
+        self.assertTrue(all(
+            relation["union_id"] is None
+            for relation in snapshot["parent_child"]
+            if relation["child_id"] == restored_child["id"]
+        ))
+        self.assertEqual(len(snapshot["unknown_parent_slots"]), 1)
+        self.assertEqual(snapshot["unknown_parent_slots"][0]["relation_type"], "foster")
+
+    def test_mixed_parent_types_keep_explicit_union_assignment_in_gedcom(self) -> None:
+        child = self.service.create_person({"full_name": "Unióhoz rendelt eltérő típusú gyermek"})
+        parent_a = self.service.create_person({"full_name": "Unió adoptív szülő"})
+        parent_b = self.service.create_person({"full_name": "Unió biológiai szülő"})
+        union = self.service.create_union({
+            "partner1_id": parent_a["id"],
+            "partner2_id": parent_b["id"],
+            "status": "partner",
+        })
+        self.service.add_parent_child({
+            "child_id": child["id"], "parent_id": parent_a["id"],
+            "union_id": union["id"], "relation_type": "adoptive",
+        })
+        self.service.add_parent_child({
+            "child_id": child["id"], "parent_id": parent_b["id"],
+            "union_id": union["id"], "relation_type": "biological",
+        })
+        self.service.add_unknown_parent_slot({"expected_workspace_revision": self.service.get_tree_snapshot()["workspace_revision"],
+            "child_id": child["id"], "union_id": union["id"], "relation_type": "foster"
+        })
+
+        exported = self.service.export_gedcom()
+        self.assertEqual(exported.count("_FTREE_UNION "), 2)
+        restored = FamilyTreeService(Path(self.tmp.name) / "mixed-parent-types-with-union")
+        restored.import_gedcom(exported.encode("utf-8"))
+        snapshot = restored.get_tree_snapshot()
+        restored_child = next(
+            person for person in snapshot["persons"]
+            if person["full_name"] == "Unióhoz rendelt eltérő típusú gyermek"
+        )
+        restored_relations = [
+            relation for relation in snapshot["parent_child"]
+            if relation["child_id"] == restored_child["id"]
+        ]
+        self.assertEqual(
+            {relation["relation_type"] for relation in restored_relations},
+            {"adoptive", "biological"},
+        )
+        restored_slot = snapshot["unknown_parent_slots"][0]
+        self.assertTrue(all(
+            relation["union_id"] == restored_slot["union_id"]
+            for relation in restored_relations
+        ))
+
+    def test_partnered_legacy_family_level_unkp_y_remains_opaque(self) -> None:
+        raw = (
+            GEDCOM_HEADER
+            + "0 @I1@ INDI\n1 NAME Parent /Example/\n"
+            + "0 @I2@ INDI\n1 NAME Child /Example/\n"
+            + "0 @F1@ FAM\n1 HUSB @I1@\n1 CHIL @I2@\n1 _UNKP Y\n0 TRLR\n"
+        ).encode("utf-8")
+        imported = FamilyTreeService(Path(self.tmp.name) / "legacy-family-unkp-y")
+        imported.import_gedcom(raw)
+        snapshot = imported.get_tree_snapshot()
+        self.assertEqual(snapshot["unknown_parent_slots"], [])
+        self.assertEqual(len(snapshot["parent_child"]), 1)
+        union_id = snapshot["unions"][0]["id"]
+        child = next(person for person in snapshot["persons"] if person["full_name"] == "Child Example")
+        imported.add_unknown_parent_slot({"expected_workspace_revision": imported.get_tree_snapshot()["workspace_revision"], "child_id": child["id"], "union_id": union_id, "relation_type": "adoptive"})
+        exported = imported.export_gedcom()
+        self.assertEqual(exported.count("1 _UNKP Y"), 1)
+        self.assertEqual(exported.count("1 _UNKPS Y"), 1)
+        restored = FamilyTreeService(Path(self.tmp.name) / "legacy-family-unkp-y-roundtrip")
+        restored.import_gedcom(exported.encode("utf-8"))
+        self.assertEqual(len(restored.get_tree_snapshot()["unknown_parent_slots"]), 1)
+        self.assertIn("1 _UNKP Y", restored.export_gedcom())
+
+    def test_legacy_ftree_link_only_y_remains_opaque_and_keeps_union(self) -> None:
+        raw = (
+            GEDCOM_HEADER
+            + "0 @I1@ INDI\n1 NAME Parent /Legacy/\n"
+            + "0 @I2@ INDI\n1 NAME Child /Legacy/\n"
+            + "0 @F1@ FAM\n1 HUSB @I1@\n1 CHIL @I2@\n"
+            + "1 _FTREE_LINK_ONLY Y\n0 TRLR\n"
+        ).encode("utf-8")
+        restored = FamilyTreeService(Path(self.tmp.name) / "legacy-link-only-y")
+        restored.import_gedcom(raw)
+        snapshot = restored.get_tree_snapshot()
+        self.assertEqual(len(snapshot["unions"]), 1)
+        self.assertEqual(len(snapshot["parent_child"]), 1)
+        self.assertEqual(snapshot["parent_child"][0]["union_id"], snapshot["unions"][0]["id"])
+        exported = restored.export_gedcom()
+        self.assertIn("1 _FTREE_LINK_ONLY Y", exported)
+        roundtrip = FamilyTreeService(Path(self.tmp.name) / "legacy-link-only-y-roundtrip")
+        roundtrip.import_gedcom(exported.encode("utf-8"))
+        self.assertEqual(len(roundtrip.get_tree_snapshot()["unions"]), 1)
+
+    def test_new_relation_only_marker_v2_does_not_create_union(self) -> None:
+        raw = (
+            GEDCOM_HEADER
+            + "0 @I1@ INDI\n1 NAME Parent /Link/\n"
+            + "0 @I2@ INDI\n1 NAME Child /Link/\n"
+            + "0 @F1@ FAM\n1 HUSB @I1@\n1 _FTREE_LINK_ONLY 2\n"
+            + "1 CHIL @I2@\n2 _PEDI biological\n0 TRLR\n"
+        ).encode("utf-8")
+        restored = FamilyTreeService(Path(self.tmp.name) / "relation-only-v2")
+        restored.import_gedcom(raw)
+        snapshot = restored.get_tree_snapshot()
+        self.assertEqual(snapshot["unions"], [])
+        self.assertEqual(len(snapshot["parent_child"]), 1)
+        self.assertIsNone(snapshot["parent_child"][0]["union_id"])
+
+    def test_unknown_parent_slot_rejects_stale_workspace_revision_after_replacement(self) -> None:
+        old_person = self.service.create_person({"full_name": "Régi személy az eredeti fában"})
+        old_snapshot = self.service.get_tree_snapshot()
+        old_person_id = old_person["id"]
+        source = FamilyTreeService(Path(self.tmp.name) / "replacement-source")
+        conn, repo = source._repo()
+        try:
+            repo.create_person(person_id=old_person_id, full_name="Másik személy az új családfában")
+        finally:
+            conn.close()
+        archive = Path(self.tmp.name) / "replacement.ftree"
+        source.export_package(archive)
+        self.service.import_package(archive)
+        replaced = self.service.get_tree_snapshot()
+        self.assertNotEqual(old_snapshot["workspace_revision"], replaced["workspace_revision"])
+        self.assertEqual(replaced["persons"][0]["full_name"], "Másik személy az új családfában")
+        with self.assertRaises(ConflictError) as ctx:
+            self.service.add_unknown_parent_slot({
+                "child_id": old_person_id,
+                "expected_workspace_revision": old_snapshot["workspace_revision"],
+                "relation_type": "biological",
+            })
+        self.assertEqual(ctx.exception.code, "WORKSPACE_REVISION_MISMATCH")
+        self.assertEqual(self.service.get_tree_snapshot()["unknown_parent_slots"], [])
+
+    def test_relation_only_gedcom_family_rejects_unpreserved_metadata(self) -> None:
+        raw = (
+            GEDCOM_HEADER
+            + "0 @I1@ INDI\n1 NAME Parent /Example/\n"
+            + "0 @I2@ INDI\n1 NAME Child /Example/\n"
+            + "0 @F1@ FAM\n1 HUSB @I1@\n1 _FTREE_LINK_ONLY 2\n"
+            + "1 CHIL @I2@\n2 _PEDI biological\n"
+            + "1 NOTE Do not silently drop this note\n0 TRLR\n"
+        ).encode("utf-8")
+        with self.assertRaises(PackageError) as ctx:
+            parse_gedcom_bytes(raw)
+        self.assertEqual(ctx.exception.code, "UNSUPPORTED_GEDCOM_FAMILY_METADATA")
+
+    def test_parentless_unknown_gedcom_family_rejects_nested_metadata(self) -> None:
+        raw = (
+            GEDCOM_HEADER
+            + "0 @I1@ INDI\n1 NAME Child /Example/\n"
+            + "0 @F1@ FAM\n1 CHIL @I1@\n2 _UNKP Y\n2 _UNKR biological\n"
+            + "2 _CUSTOM Do not drop\n0 TRLR\n"
+        ).encode("utf-8")
+        with self.assertRaises(PackageError) as ctx:
+            parse_gedcom_bytes(raw)
+        self.assertEqual(ctx.exception.code, "UNSUPPORTED_UNKNOWN_PARENT_METADATA")
+
+    def test_union_delete_keeps_multiple_slots_and_database_integrity(self) -> None:
+        child = self.service.create_person({"full_name": "Törléspróba gyermek"})
+        parent_a = self.service.create_person({"full_name": "Törléspróba szülő A"})
+        parent_b = self.service.create_person({"full_name": "Törléspróba szülő B"})
+        union = self.service.create_union({"partner1_id": parent_a["id"], "partner2_id": parent_b["id"], "status": "partner"})
+        self.service.add_unknown_parent_slot({"expected_workspace_revision": self.service.get_tree_snapshot()["workspace_revision"], "child_id": child["id"], "union_id": union["id"], "relation_type": "adoptive"})
+        self.service.add_unknown_parent_slot({"expected_workspace_revision": self.service.get_tree_snapshot()["workspace_revision"], "child_id": child["id"], "relation_type": "adoptive"})
+
+        # Recreate the v4 index/state to verify that the v5 migration removes
+        # the collision-prone constraint before a union deletion is attempted.
+        conn = connect_sqlite(self.service.db_path)
+        try:
+            conn.execute(
+                "CREATE UNIQUE INDEX idx_unknown_parent_slots_unlinked_type "
+                "ON unknown_parent_slots(child_id, relation_type) WHERE union_id IS NULL;"
+            )
+            conn.execute("DELETE FROM schema_migrations WHERE version = 5;")
+            conn.execute("PRAGMA user_version = 4;")
+            conn.commit()
+            self.assertEqual(ensure_schema(conn), CURRENT_SCHEMA_VERSION)
+        finally:
+            conn.close()
+
+        self.service.delete_union(union["id"])
+
+        # Deleting a sole partner also deletes its one-person union and must
+        # safely unlink slots without violating the former v4 unique index.
+        sole_parent = self.service.create_person({"full_name": "Egyedüli partner"})
+        sole_union = self.service.create_union({
+            "partner1_id": sole_parent["id"], "partner2_id": None, "status": "partner"
+        })
+        self.service.add_unknown_parent_slot({"expected_workspace_revision": self.service.get_tree_snapshot()["workspace_revision"],
+            "child_id": child["id"], "union_id": sole_union["id"], "relation_type": "foster"
+        })
+        self.service.add_unknown_parent_slot({"expected_workspace_revision": self.service.get_tree_snapshot()["workspace_revision"], "child_id": child["id"], "relation_type": "foster"})
+        self.service.delete_person(sole_parent["id"])
+
+        slots = self.service.get_tree_snapshot()["unknown_parent_slots"]
+        self.assertEqual(len(slots), 4)
+        self.assertTrue(all(slot["union_id"] is None for slot in slots))
+        conn = connect_sqlite(self.service.db_path)
+        try:
+            self.assertEqual(conn.execute("PRAGMA integrity_check;").fetchone()[0], "ok")
+            self.assertEqual(conn.execute("PRAGMA foreign_key_check;").fetchall(), [])
+            indexes = {row["name"] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='index';").fetchall()}
+            self.assertNotIn("idx_unknown_parent_slots_unlinked_type", indexes)
+        finally:
+            conn.close()
+
+    def test_unknown_parent_union_accepts_known_parent_link_without_union_id(self) -> None:
+        child = self.service.create_person({"full_name": "Ismert szülős gyermek"})
+        parent_a = self.service.create_person({"full_name": "Ismert szülő"})
+        parent_b = self.service.create_person({"full_name": "Másik partner"})
+        union = self.service.create_union({"partner1_id": parent_a["id"], "partner2_id": parent_b["id"], "status": "partner"})
+        self.service.add_parent_child({"child_id": child["id"], "parent_id": parent_a["id"], "relation_type": "biological"})
+        slot = self.service.add_unknown_parent_slot({"expected_workspace_revision": self.service.get_tree_snapshot()["workspace_revision"], "child_id": child["id"], "union_id": union["id"], "relation_type": "adoptive"})
+        self.assertEqual(slot["union_id"], union["id"])
+
+    def test_resolve_unknown_slot_rejects_existing_parent_without_overwrite(self) -> None:
+        child = self.service.create_person({"full_name": "Kapcsolatot őrző gyermek"})
+        parent = self.service.create_person({"full_name": "Már ismert szülő"})
+        self.service.add_parent_child({"child_id": child["id"], "parent_id": parent["id"], "relation_type": "adoptive"})
+        slot = self.service.add_unknown_parent_slot({"expected_workspace_revision": self.service.get_tree_snapshot()["workspace_revision"], "child_id": child["id"], "relation_type": "biological"})
+        with self.assertRaises(ConflictError):
+            self.service.resolve_unknown_parent_slot(slot["id"], {"expected_workspace_revision": self.service.get_tree_snapshot()["workspace_revision"], "parent_id": parent["id"]})
+        snapshot = self.service.get_tree_snapshot()
+        relation = next(row for row in snapshot["parent_child"] if row["parent_id"] == parent["id"])
+        self.assertEqual(relation["relation_type"], "adoptive")
+        self.assertEqual(len(snapshot["unknown_parent_slots"]), 1)
+
+    def test_parentless_unknown_gedcom_family_rejects_unpreserved_metadata(self) -> None:
+        raw = (
+            GEDCOM_HEADER
+            + "0 @I1@ INDI\n1 NAME Child /Example/\n"
+            + "0 @F1@ FAM\n1 _UNKPS Y\n2 CHIL @I1@\n"
+            + "1 NOTE Do not silently drop this note\n0 TRLR\n"
+        ).encode("utf-8")
+        with self.assertRaises(PackageError) as ctx:
+            parse_gedcom_bytes(raw)
+        self.assertEqual(ctx.exception.code, "UNSUPPORTED_UNKNOWN_PARENT_METADATA")
+
+    def test_backend_rejects_database_schema_newer_than_supported(self) -> None:
+        conn = connect_sqlite(self.service.db_path)
+        try:
+            ensure_schema(conn)
+            conn.execute("INSERT INTO schema_migrations (version, name, applied_at) VALUES (999, 'future', '2026-01-01T00:00:00Z');")
+            conn.commit()
+            with self.assertRaisesRegex(sqlite3.DatabaseError, "UNSUPPORTED_SCHEMA_VERSION"):
+                ensure_schema(conn)
+        finally:
+            conn.close()
+
+    def test_partnered_family_non_y_unkp_remains_opaque_metadata(self) -> None:
+        raw = (
+            GEDCOM_HEADER
+            + "0 @I1@ INDI\n1 NAME Parent /Example/\n1 SEX M\n"
+            + "0 @I2@ INDI\n1 NAME Child /Example/\n"
+            + "0 @F1@ FAM\n1 HUSB @I1@\n1 CHIL @I2@\n1 _UNKP N\n0 TRLR\n"
+        ).encode("utf-8")
+        imported = FamilyTreeService(Path(self.tmp.name) / "opaque-unkp")
+        imported.import_gedcom(raw)
+        self.assertEqual(imported.get_tree_snapshot()["unknown_parent_slots"], [])
+        self.assertIn("1 _UNKP N", imported.export_gedcom())
+
+
+    def test_gedcom_famc_metadata_survives_synthetic_single_parent_family(self) -> None:
+        gedcom = (
+            GEDCOM_HEADER
+            + "0 @I1@ INDI\n1 NAME /Szülő/ A\n1 FAMS @F1@\n2 NOTE Eredeti szülői családi metaadat\n"
+            + "0 @I2@ INDI\n1 NAME /Szülő/ B\n"
+            + "0 @I3@ INDI\n1 NAME /Gyermek/ C\n"
+            + "1 FAMC @F1@\n2 NOTE Eredeti kutatási megjegyzés\n"
+            + "0 @F1@ FAM\n1 HUSB @I1@\n1 WIFE @I2@\n1 CHIL @I3@\n"
+            + "0 TRLR\n"
+        )
+        self.service.import_gedcom(gedcom.encode("utf-8"))
+        snapshot = self.service.get_tree_snapshot()
+        child = next(person for person in snapshot["persons"] if person["full_name"] == "Gyermek C")
+        parent_b = next(person for person in snapshot["persons"] if person["full_name"] == "Szülő B")
+        self.service.delete_parent_child(child["id"], parent_b["id"])
+
+        exported = self.service.export_gedcom()
+        self.assertIn("Eredeti kutatási megjegyzés", exported)
+        self.assertEqual(exported.count("1 FAMC "), 1)
+        child_record = next(
+            record for record in exported.split("0 @")[1:]
+            if " INDI\n" in record and "NAME /Gyermek/ C" in record
+        )
+        famc_match = re.search(r"^1 FAMC (@[^@]+@)$", child_record, re.MULTILINE)
+        self.assertIsNotNone(famc_match)
+        synthetic_family_xref = famc_match.group(1)
+        parent_record = next(
+            record for record in exported.split("0 @")[1:]
+            if " INDI\n" in record and "NAME /Szülő/ A" in record
+        )
+        self.assertIn(
+            f"1 FAMS {synthetic_family_xref}\n2 NOTE Eredeti szülői családi metaadat",
+            parent_record,
+        )
+        child_family = next(
+            record for record in exported.split("0 @")[1:]
+            if " FAM\n" in record and f"1 CHIL @I3@" in record
+        )
+        self.assertIn("1 HUSB @I1@", child_family)
+        self.assertNotIn("1 WIFE @I2@", child_family)
+
+    def test_relation_only_provenance_ignores_earlier_placeholder_family(self) -> None:
+        gedcom = (
+            GEDCOM_HEADER
+            + "0 @I1@ INDI\n1 NAME /Szülő/ A\n"
+            + "1 FAMS @F1@\n2 NOTE Placeholder szülői metaadat\n"
+            + "1 FAMS @F2@\n2 NOTE Elfogadott szülői metaadat\n"
+            + "0 @I2@ INDI\n1 NAME /Gyermek/ B\n"
+            + "1 FAMC @F1@\n2 NOTE Placeholder gyermeki metaadat\n"
+            + "1 FAMC @F2@\n2 NOTE Elfogadott gyermeki metaadat\n"
+            + "0 @F1@ FAM\n1 HUSB @I1@\n"
+            + "1 CHIL @I2@\n2 _UNKP Y\n"
+            + "1 _FTREE_LINK_ONLY 2\n"
+            + "0 @F2@ FAM\n1 HUSB @I1@\n"
+            + "1 CHIL @I2@\n2 _PEDI biological\n"
+            + "1 _FTREE_LINK_ONLY 2\n"
+            + "0 TRLR\n"
+        )
+        imported = FamilyTreeService(Path(self.tmp.name) / "relation-only-placeholder-provenance")
+        imported.import_gedcom(gedcom.encode("utf-8"))
+        exported = imported.export_gedcom()
+
+        child_record = next(
+            record for record in exported.split("0 @")[1:]
+            if " INDI\n" in record and "NAME /Gyermek/ B" in record
+        )
+        famc_match = re.search(r"^1 FAMC (@[^@]+@)$", child_record, re.MULTILINE)
+        self.assertIsNotNone(famc_match)
+        synthetic_family_xref = famc_match.group(1)
+        parent_record = next(
+            record for record in exported.split("0 @")[1:]
+            if " INDI\n" in record and "NAME /Szülő/ A" in record
+        )
+        self.assertIn(
+            f"1 FAMS {synthetic_family_xref}\n2 NOTE Elfogadott szülői metaadat",
+            parent_record,
+        )
+        self.assertNotIn(
+            f"1 FAMS {synthetic_family_xref}\n2 NOTE Placeholder szülői metaadat",
+            parent_record,
+        )
+        self.assertIn("Elfogadott gyermeki metaadat", child_record)
+        self.assertNotIn("Placeholder gyermeki metaadat", child_record)
+
+    def test_relation_only_famc_metadata_survives_without_reciprocal_fams(self) -> None:
+        gedcom = (
+            GEDCOM_HEADER
+            + "0 @I1@ INDI\n1 NAME /Szülő/ A\n"
+            + "0 @I2@ INDI\n1 NAME /Gyermek/ B\n1 FAMC @F1@\n2 NOTE Egyoldalú FAMC metaadat\n"
+            + "0 @F1@ FAM\n1 HUSB @I1@\n1 CHIL @I2@\n2 _PEDI biological\n"
+            + "1 _FTREE_LINK_ONLY 2\n0 TRLR\n"
+        )
+        imported = FamilyTreeService(Path(self.tmp.name) / "relation-only-famc-one-sided")
+        imported.import_gedcom(gedcom.encode("utf-8"))
+        exported = imported.export_gedcom()
+        self.assertIn("Egyoldalú FAMC metaadat", exported)
+        self.assertIn("1 _FTREE_LINK_ONLY 2", exported)
+
+    def test_relation_only_multiple_families_sharing_parent_keep_distinct_metadata(self) -> None:
+        gedcom = (
+            GEDCOM_HEADER
+            + "0 @I1@ INDI\n1 NAME /Közös/ Szülő\n"
+            + "1 FAMS @F1@\n2 NOTE Szülői metaadat A\n"
+            + "1 FAMS @F2@\n2 NOTE Szülői metaadat B\n"
+            + "0 @I2@ INDI\n1 NAME /Első/ Gyermek\n"
+            + "1 FAMC @F1@\n2 NOTE Gyermeki metaadat A\n"
+            + "0 @I3@ INDI\n1 NAME /Második/ Gyermek\n"
+            + "1 FAMC @F2@\n2 NOTE Gyermeki metaadat B\n"
+            + "0 @F1@ FAM\n1 HUSB @I1@\n1 CHIL @I2@\n"
+            + "2 _PEDI biological\n1 _FTREE_LINK_ONLY 2\n"
+            + "0 @F2@ FAM\n1 HUSB @I1@\n1 CHIL @I3@\n"
+            + "2 _PEDI adoptive\n1 _FTREE_LINK_ONLY 2\n"
+            + "0 TRLR\n"
+        )
+        imported = FamilyTreeService(Path(self.tmp.name) / "relation-only-shared-parent")
+        imported.import_gedcom(gedcom.encode("utf-8"))
+        exported = imported.export_gedcom()
+
+        def child_family_xref(name_line: str) -> str:
+            record = next(
+                item for item in exported.split("0 @")[1:]
+                if " INDI\n" in item and name_line in item
+            )
+            match = re.search(r"^1 FAMC (@[^@]+@)$", record, re.MULTILINE)
+            self.assertIsNotNone(match)
+            return match.group(1)
+
+        first_xref = child_family_xref("NAME /Első/ Gyermek")
+        second_xref = child_family_xref("NAME /Második/ Gyermek")
+        self.assertNotEqual(first_xref, second_xref)
+
+        parent_record = next(
+            item for item in exported.split("0 @")[1:]
+            if " INDI\n" in item and "Közös/ Szülő" in item
+        )
+        self.assertIn(
+            f"1 FAMS {first_xref}\n2 NOTE Szülői metaadat A",
+            parent_record,
+        )
+        self.assertIn(
+            f"1 FAMS {second_xref}\n2 NOTE Szülői metaadat B",
+            parent_record,
+        )
+
+        restored = FamilyTreeService(Path(self.tmp.name) / "relation-only-shared-parent-roundtrip")
+        restored.import_gedcom(exported.encode("utf-8"))
+        roundtrip = restored.export_gedcom()
+        self.assertIn("Gyermeki metaadat A", roundtrip)
+        self.assertIn("Gyermeki metaadat B", roundtrip)
+        self.assertIn("Szülői metaadat A", roundtrip)
+        self.assertIn("Szülői metaadat B", roundtrip)
+
+    def test_gedcom_relation_only_marker_rejects_nested_metadata_before_swap(self) -> None:
+        before = self.service.get_tree_snapshot()
+        gedcom = (
+            GEDCOM_HEADER
+            + "0 @I1@ INDI\n1 NAME /Szülő/ A\n"
+            + "0 @I2@ INDI\n1 NAME /Gyermek/ B\n"
+            + "0 @F1@ FAM\n1 HUSB @I1@\n1 CHIL @I2@\n"
+            + "1 _FTREE_LINK_ONLY 2\n2 NOTE Ne veszítsd el\n"
+            + "0 TRLR\n"
+        )
+        with self.assertRaises(PackageError) as ctx:
+            self.service.import_gedcom(gedcom.encode("utf-8"))
+        self.assertEqual(ctx.exception.code, "INVALID_GEDCOM_FAMILY")
+        self.assertEqual(self.service.get_tree_snapshot(), before)
+
+    def test_gedcom_empty_unknown_parent_marker_is_consumed(self) -> None:
+        gedcom = (
+            GEDCOM_HEADER
+            + "0 @I1@ INDI\n1 NAME /Szülő/ A\n"
+            + "0 @I2@ INDI\n1 NAME /Partner/ B\n"
+            + "0 @I3@ INDI\n1 NAME /Gyermek/ C\n"
+            + "0 @F1@ FAM\n1 HUSB @I1@\n1 WIFE @I2@\n1 CHIL @I3@\n"
+            + "1 _UNKPS Y\n"
+            + "0 TRLR\n"
+        )
+        self.service.import_gedcom(gedcom.encode("utf-8"))
+        snapshot = self.service.get_tree_snapshot()
+        union_id = snapshot["unions"][0]["id"]
+        child = next(person for person in snapshot["persons"] if person["full_name"] == "Gyermek C")
+        self.service.add_unknown_parent_slot({"expected_workspace_revision": self.service.get_tree_snapshot()["workspace_revision"],
+            "child_id": child["id"], "union_id": union_id, "relation_type": "adoptive"
+        })
+        exported = self.service.export_gedcom()
+        self.assertEqual(exported.count("1 _UNKPS Y"), 1)
+        restored = FamilyTreeService(Path(self.tmp.name) / "empty-marker-restored")
+        restored.import_gedcom(exported.encode("utf-8"))
+        self.assertEqual(len(restored.get_tree_snapshot()["unknown_parent_slots"]), 1)
+
 class WorkspaceAtomicityTests(unittest.TestCase):
     def setUp(self) -> None:
         self.tmp = tempfile.TemporaryDirectory()
@@ -2164,6 +2844,35 @@ workspace.replace_workspace(root, prepared)
         self.assertEqual(db_error.exception.code, "INVALID_DATABASE")
         self.assertEqual(self._workspace_state(), before)
 
+        # A database claiming schema v5 but missing the new table must be
+        # rejected before replace_workspace can touch the active generation.
+        malformed_db = Path(self.tmp.name) / "missing-v5-table.db"
+        with zipfile.ZipFile(valid_archive) as source_zip:
+            malformed_db.write_bytes(source_zip.read("family.db"))
+        malformed_conn = sqlite3.connect(malformed_db)
+        try:
+            self.assertEqual(malformed_conn.execute("PRAGMA user_version;").fetchone()[0], 5)
+            malformed_conn.execute("DROP TABLE unknown_parent_slots;")
+            malformed_conn.commit()
+        finally:
+            malformed_conn.close()
+        malformed_bytes = malformed_db.read_bytes()
+        malformed_archive = Path(self.tmp.name) / "missing-v5-table.ftree"
+        with zipfile.ZipFile(valid_archive) as source_zip, zipfile.ZipFile(malformed_archive, "w") as target_zip:
+            for entry in source_zip.infolist():
+                data = source_zip.read(entry.filename)
+                if entry.filename == "family.db":
+                    data = malformed_bytes
+                elif entry.filename == "meta.json":
+                    metadata = json.loads(data.decode("utf-8"))
+                    metadata["checksums"]["family.db"] = hashlib.sha256(malformed_bytes).hexdigest()
+                    data = json.dumps(metadata, ensure_ascii=False).encode("utf-8")
+                target_zip.writestr(entry.filename, data)
+        with self.assertRaises(PackageError) as schema_error:
+            self.service.import_package(malformed_archive)
+        self.assertEqual(schema_error.exception.code, "INVALID_DATABASE_SCHEMA")
+        self.assertEqual(self._workspace_state(), before)
+
     def test_metadata_staging_and_failed_rollback_are_reported(self) -> None:
         archive = Path(self.tmp.name) / "metadata-failure.ftree"
         self._package_with_person("Új generáció", archive)
@@ -2873,6 +3582,39 @@ class HTTPServerIntegrationTests(unittest.TestCase):
         except urllib.error.HTTPError as err:
             return err.code, json.loads(err.read().decode("utf-8"))
 
+    def test_unknown_parent_http_endpoints(self) -> None:
+        child = self.service.create_person({"full_name": "HTTP ismeretlen szülő gyermeke"})
+        parent = self.service.create_person({"full_name": "HTTP később ismert szülő"})
+
+        status, created = self._req(
+            "POST",
+            "/api/unknown-parent-slots",
+            {"child_id": child["id"], "relation_type": "biological", "expected_workspace_revision": self.service.get_tree_snapshot()["workspace_revision"]},
+        )
+        self.assertEqual(status, 201)
+        slot_id = created["unknown_parent_slot"]["id"]
+
+        status, resolved = self._req(
+            "POST",
+            f"/api/unknown-parent-slots/{slot_id}/resolve",
+            {"parent_id": parent["id"], "expected_workspace_revision": self.service.get_tree_snapshot()["workspace_revision"]},
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(resolved["relation"]["parent_id"], parent["id"])
+
+        status, created_again = self._req(
+            "POST",
+            "/api/unknown-parent-slots",
+            {"child_id": child["id"], "relation_type": "adoptive", "expected_workspace_revision": self.service.get_tree_snapshot()["workspace_revision"]},
+        )
+        self.assertEqual(status, 201)
+        second_slot_id = created_again["unknown_parent_slot"]["id"]
+        status, deleted = self._req(
+            "DELETE", f"/api/unknown-parent-slots/{second_slot_id}", {"expected_workspace_revision": self.service.get_tree_snapshot()["workspace_revision"]}
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(deleted["deleted"]["id"], second_slot_id)
+
     def test_media_socket_writes_do_not_hold_workspace_lock(self) -> None:
         (self.service.workspace_dir / "media" / "large.bin").write_bytes(b"x" * (128 * 1024))
         body_started = threading.Event()
@@ -3015,6 +3757,7 @@ class HTTPServerIntegrationTests(unittest.TestCase):
         self.assertEqual(status, 200)
         self.assertEqual(ver["backend_version"], BACKEND_VERSION)
         self.assertEqual(ver["schema_version"], CURRENT_SCHEMA_VERSION)
+        self.assertEqual(ver["api_contract_version"], 3)
 
         # 404 returns structured ok:false Hungarian error
         status, not_found = self._req("GET", "/api/ismeretlen-veg-pont")

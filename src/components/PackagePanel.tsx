@@ -1,4 +1,4 @@
-import { useEffect, useState, type ChangeEvent, type FormEvent } from 'react';
+import { useCallback, useEffect, useRef, useState, type ChangeEvent, type FormEvent } from 'react';
 import {
   AlertTriangle,
   CheckCircle2,
@@ -68,50 +68,67 @@ export function PackagePanel({ meta, workspaceRevision, onRefresh, onError }: Pa
   const [b2Backups, setB2Backups] = useState<B2Backup[]>([]);
   const [b2BackupsLoaded, setB2BackupsLoaded] = useState(false);
   const [b2Loading, setB2Loading] = useState(true);
+  const [b2LoadError, setB2LoadError] = useState(false);
+  const panelActiveRef = useRef(false);
+  const backupListRequestSeqRef = useRef(0);
 
   useEffect(() => {
     setTreeName(meta.tree_name);
   }, [meta.tree_name]);
 
-  useEffect(() => {
-    let active = true;
-    void familyApi
-      .getB2Settings()
-      .then((settings) => {
-        if (!active) return;
-        setB2Settings(settings);
-        setB2Form({
-          enabled: settings.enabled,
-          bucket_name: settings.bucket_name,
-          prefix: settings.prefix,
-          key_id: settings.key_id,
-          application_key: '',
-        });
-        if (settings.connected) {
-          void familyApi.listB2Backups().then((result) => {
-            if (active) {
-              setB2Backups(result.backups);
-              setB2BackupsLoaded(true);
-            }
-          }).catch((err) => {
-            if (active) onError(err, { title: 'B2-mentések betöltési hiba' });
-          });
-        } else {
-          setB2BackupsLoaded(false);
-        }
-      })
-      .catch((err) => {
-        if (active) {
-          onError(err, { title: 'B2 beállítások betöltési hiba' });
-        }
-      })
-      .finally(() => {
-        if (active) setB2Loading(false);
+  const loadB2Settings = useCallback(async () => {
+    const isActive = () => panelActiveRef.current;
+    if (!isActive()) return;
+    setB2Loading(true);
+    setB2LoadError(false);
+    try {
+      const settings = await familyApi.getB2Settings();
+      if (!isActive()) return;
+      setB2Settings(settings);
+      setB2Form({
+        enabled: settings.enabled,
+        bucket_name: settings.bucket_name,
+        prefix: settings.prefix,
+        key_id: settings.key_id,
+        application_key: '',
       });
-    return () => {
-      active = false;
-    };
+      if (settings.connected) {
+        const backupRequestId = ++backupListRequestSeqRef.current;
+        try {
+          const result = await familyApi.listB2Backups();
+          if (!isActive() || backupRequestId !== backupListRequestSeqRef.current) return;
+          setB2Backups(result.backups);
+          setB2BackupsLoaded(true);
+        } catch (err) {
+          if (isActive() && backupRequestId === backupListRequestSeqRef.current) {
+            setB2Backups([]);
+            setB2BackupsLoaded(false);
+            onError(err, { title: 'B2-mentések betöltési hiba' });
+          }
+        }
+      } else {
+        setB2Backups([]);
+        setB2BackupsLoaded(false);
+      }
+    } catch (err) {
+      if (isActive()) {
+        setB2Settings(null);
+        setB2LoadError(true);
+        onError(err, {
+          title: 'B2 beállítások betöltési hiba',
+          onRetry: () => loadB2Settings(),
+        });
+      }
+    } finally {
+      if (isActive()) setB2Loading(false);
+    }
   }, [onError]);
+
+  useEffect(() => {
+    panelActiveRef.current = true;
+    void loadB2Settings();
+    return () => { panelActiveRef.current = false; };
+  }, [loadB2Settings]);
 
   const safeFilename =
     (meta.tree_name || 'csaladfa')
@@ -270,6 +287,7 @@ export function PackagePanel({ meta, workspaceRevision, onRefresh, onError }: Pa
 
   async function handleSaveB2Settings(e: FormEvent) {
     e.preventDefault();
+    if (b2Loading || b2LoadError || !b2Settings) return;
     setBusy(true);
     try {
       const saved = await familyApi.saveB2Settings(b2Form);
@@ -330,11 +348,14 @@ export function PackagePanel({ meta, workspaceRevision, onRefresh, onError }: Pa
 
   async function handleRefreshB2Backups() {
     setBusy(true);
+    const backupRequestId = ++backupListRequestSeqRef.current;
     try {
       const result = await familyApi.listB2Backups();
+      if (backupRequestId !== backupListRequestSeqRef.current) return;
       setB2Backups(result.backups);
       setB2BackupsLoaded(true);
     } catch (err) {
+      if (backupRequestId !== backupListRequestSeqRef.current) return;
       await refreshB2SettingsAfterError();
       onError(err, {
         title: 'B2-mentések betöltési hiba',
@@ -588,6 +609,12 @@ export function PackagePanel({ meta, workspaceRevision, onRefresh, onError }: Pa
           </span>
         </div>
 
+        {b2LoadError && (
+          <div role="alert" className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-900">
+            <span>A B2-beállításokat nem sikerült betölteni. A mentés le van tiltva, amíg az aktuális beállítások nem ellenőrizhetők.</span>
+            <button type="button" onClick={() => void loadB2Settings()} disabled={b2Loading || busy} className="rounded-md border border-amber-300 bg-white px-3 py-1.5 font-medium disabled:opacity-50">Újrapróbálás</button>
+          </div>
+        )}
         <form onSubmit={handleSaveB2Settings} className="space-y-4">
           <label className="flex items-center gap-2 text-sm font-medium text-slate-800">
             <input
@@ -673,7 +700,7 @@ export function PackagePanel({ meta, workspaceRevision, onRefresh, onError }: Pa
           <div className="flex flex-wrap items-center gap-2">
             <button
               type="submit"
-              disabled={busy || b2Loading}
+              disabled={busy || b2Loading || b2LoadError || !b2Settings}
               className="inline-flex items-center gap-2 rounded-lg bg-emerald-700 px-4 py-2 text-xs font-medium text-white hover:bg-emerald-800 disabled:opacity-50"
             >
               {busy ? <LoaderCircle className="h-4 w-4 animate-spin" /> : <KeyRound className="h-4 w-4" />}

@@ -3,6 +3,7 @@ import type {
   Gender,
   HealthResponse,
   ParentChild,
+  UnknownParentSlot,
   Person,
   PersonBundle,
   PersonSourceItem,
@@ -65,7 +66,45 @@ async function parseErrorResponse(res: Response): Promise<ApiError> {
   return new ApiError(msg, res.status, code, hint);
 }
 
+async function assertApiCompatibility(readOnly = false): Promise<void> {
+  const operationLabel = readOnly ? 'adatlekérés' : 'módosítás';
+  let versionResponse: Response;
+  try {
+    versionResponse = await fetch('/api/version', { cache: 'no-store' });
+  } catch {
+    throw new ApiError(
+      `A háttérprogram verziója nem ellenőrizhető; az adatvédelmi és kompatibilitási biztonság érdekében az ${operationLabel} leállt.`,
+      0,
+      'BACKEND_VERSION_UNAVAILABLE',
+    );
+  }
+  if (!versionResponse.ok) {
+    throw new ApiError(
+      `A háttérprogram verziója nem ellenőrizhető; az ${operationLabel} leállt.`,
+      versionResponse.status,
+      'BACKEND_VERSION_UNAVAILABLE',
+    );
+  }
+  const versionData = await versionResponse.json().catch(() => null);
+  if (
+    !versionData ||
+    versionData.api_contract_version !== __API_CONTRACT_VERSION__
+  ) {
+    throw new ApiError(
+      'Nem kompatibilis háttérprogram. A művelet nem került elküldésre.',
+      409,
+      'INCOMPATIBLE_API_CONTRACT',
+    );
+  }
+}
+
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
+  // All workspace data requests must fail closed against an incompatible
+  // backend, not only writes. Version and health are the bootstrap endpoints.
+  if (path !== '/api/version' && path !== '/api/health') {
+    await assertApiCompatibility((init?.method ?? 'GET').toUpperCase() === 'GET');
+  }
+
   let res: Response;
   try {
     res = await fetch(path, init);
@@ -354,6 +393,46 @@ export const familyApi = {
     });
   },
 
+  createUnknownParentSlot(
+    payload: { child_id: string; union_id?: string | null; relation_type?: RelationType },
+    workspaceRevision: string,
+  ): Promise<{ unknown_parent_slot: UnknownParentSlot }> {
+    return request<{ unknown_parent_slot: UnknownParentSlot }>('/api/unknown-parent-slots', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ ...payload, expected_workspace_revision: workspaceRevision }),
+    });
+  },
+
+  deleteUnknownParentSlot(
+    slotId: string,
+    workspaceRevision: string,
+  ): Promise<{ deleted: { id: string } }> {
+    return request<{ deleted: { id: string } }>(
+      '/api/unknown-parent-slots/' + encodeURIComponent(slotId),
+      {
+        method: 'DELETE',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ expected_workspace_revision: workspaceRevision }),
+      },
+    );
+  },
+
+  resolveUnknownParentSlot(
+    slotId: string,
+    payload: { parent_id: string; union_id?: string | null },
+    workspaceRevision: string,
+  ): Promise<{ resolved_slot_id: string; relation: ParentChild }> {
+    return request<{ resolved_slot_id: string; relation: ParentChild }>(
+      '/api/unknown-parent-slots/' + encodeURIComponent(slotId) + '/resolve',
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ ...payload, expected_workspace_revision: workspaceRevision }),
+      },
+    );
+  },
+
   deleteRelation(childId: string, parentId: string): Promise<void> {
     return request<void>(
       `/api/relations/${encodeURIComponent(childId)}/${encodeURIComponent(parentId)}`,
@@ -430,6 +509,7 @@ export const familyApi = {
   },
 
   async exportPackageBlob(): Promise<Blob> {
+    await assertApiCompatibility(true);
     let res: Response;
     try {
       res = await fetch('/api/package/export');
@@ -465,6 +545,7 @@ export const familyApi = {
   },
 
   async exportGedcomBlob(): Promise<Blob> {
+    await assertApiCompatibility(true);
     let res: Response;
     try {
       res = await fetch('/api/gedcom/export');

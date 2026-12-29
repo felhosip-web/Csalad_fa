@@ -147,6 +147,18 @@ class ParentChild:
 
 
 @dataclass(slots=True)
+class UnknownParentSlot:
+    id: str
+    child_id: str
+    union_id: str | None
+    relation_type: str
+    created_at: str
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass(slots=True)
 class SourceRecord:
     id: str
     source_type: str

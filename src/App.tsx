@@ -108,7 +108,16 @@ export default function App() {
 
   const focusSeqRef = useRef(0);
   const snapshotRequestSeqRef = useRef(0);
+  const snapshotCommitSeqRef = useRef(0);
+  const personSelectionSeqRef = useRef(0);
+  const editorVisibilitySeqRef = useRef(0);
+  const editorDirtyRef = useRef(false);
   const listEditorRef = useRef<HTMLElement | null>(null);
+
+  const handleEditorDirtyChange = useCallback((dirty: boolean) => {
+    editorDirtyRef.current = dirty;
+    setEditorDirty(dirty);
+  }, []);
 
   const showToast = useCallback((message: string) => {
     setToast(message);
@@ -187,6 +196,10 @@ export default function App() {
     );
     try {
       const ver = await familyApi.version();
+      if (ver.api_contract_version !== __API_CONTRACT_VERSION__) {
+        setBackendVersionState({ status: 'unavailable' });
+        return;
+      }
       setBackendVersionState({
         status: 'ready',
         version: ver.backend_version,
@@ -198,10 +211,31 @@ export default function App() {
   }, []);
 
   const loadSnapshot = useCallback(
-    async (preferPersonId?: string, feedbackMessage?: string, query = search) => {
+    async (preferPersonId?: string, feedbackMessage?: string, query = search, preserveEditorDraft = false) => {
       const requestId = ++snapshotRequestSeqRef.current;
+      let versionCheckComplete = false;
       try {
         setModalError(null);
+        // Fail closed: never read or mutate a workspace until the running
+        // backend confirms the API contract expected by this frontend build.
+        const ver = await familyApi.version();
+        versionCheckComplete = true;
+        if (requestId !== snapshotRequestSeqRef.current) return;
+        if (ver.api_contract_version !== __API_CONTRACT_VERSION__) {
+          setBackendVersionState({ status: 'unavailable' });
+          showError(
+            new Error(
+              `Nem kompatibilis háttérprogram. A felület API-szerződése: v${__API_CONTRACT_VERSION__}, a háttérprogramé: v${String(ver.api_contract_version)}. Frissítsd a felületet és a háttérprogramot azonos kiadásra.`,
+            ),
+            { title: 'Nem kompatibilis háttérprogram' },
+          );
+          return;
+        }
+        setBackendVersionState({
+          status: 'ready',
+          version: ver.backend_version,
+          schemaVersion: ver.schema_version,
+        });
         const [snap, fullSnap] = await Promise.all([
           familyApi.getTree(query),
           query.trim() ? familyApi.getTree('').catch(() => null) : Promise.resolve(null),
@@ -209,63 +243,91 @@ export default function App() {
         if (requestId !== snapshotRequestSeqRef.current) return;
 
         setSnapshot(snap);
+        snapshotCommitSeqRef.current += 1;
         if (!query.trim()) setAllPersons(snap.persons);
         else if (fullSnap) setAllPersons(fullSnap.persons);
 
-        if (backendVersionState.status !== 'ready') {
-          void loadBackendVersion();
-        }
-
-        const peopleForSelection = fullSnap?.persons ?? (query.trim() ? allPersons : snap.persons);
-        const candidateId =
-          preferPersonId && peopleForSelection.some((person) => person.id === preferPersonId)
-            ? preferPersonId
-            : selectedId && snap.persons.some((person) => person.id === selectedId)
+        // Slot-only refreshes intentionally update only the tree snapshot.
+        // Ordinary refreshes also reload the selected person's non-form data
+        // (sources and relationship collections), even while their form is dirty.
+        if (!preserveEditorDraft) {
+          const peopleForSelection = fullSnap?.persons ?? (query.trim() ? allPersons : snap.persons);
+          const draftIsDirty = editorDirtyRef.current;
+          const candidateId = draftIsDirty
+            ? selectedId && peopleForSelection.some((person) => person.id === selectedId)
               ? selectedId
-              : snap.persons[0]?.id ?? null;
+              : null
+            : preferPersonId && peopleForSelection.some((person) => person.id === preferPersonId)
+              ? preferPersonId
+              : selectedId && peopleForSelection.some((person) => person.id === selectedId)
+                ? selectedId
+                : snap.persons[0]?.id ?? null;
 
-        setSelectedId(candidateId);
-        if (candidateId) {
-          const personBundle = await familyApi.getPersonBundle(candidateId);
-          if (requestId !== snapshotRequestSeqRef.current) return;
-          setBundle(personBundle);
-        } else {
-          setBundle(null);
-          setEditorOpen(false);
+          if (candidateId) {
+            const personBundle = await familyApi.getPersonBundle(candidateId);
+            if (requestId !== snapshotRequestSeqRef.current) return;
+            if (editorDirtyRef.current) {
+              // Keep the existing person object stable so PersonEditorDrawer
+              // does not reset unsaved form fields when only bundle data changes.
+              setBundle((current) =>
+                current?.person.id === candidateId
+                  ? { ...personBundle, person: current.person }
+                  : current ?? personBundle,
+              );
+            } else {
+              setSelectedId(candidateId);
+              setBundle(personBundle);
+            }
+          } else if (!editorDirtyRef.current) {
+            setSelectedId(null);
+            setBundle(null);
+            setEditorOpen(false);
+          }
         }
 
         if (feedbackMessage) showToast(feedbackMessage);
       } catch (err) {
         if (requestId !== snapshotRequestSeqRef.current) return;
+        if (!versionCheckComplete) setBackendVersionState({ status: 'unavailable' });
         showError(err, {
-          title: 'Betöltési hiba',
-          onRetry: () => loadSnapshot(preferPersonId, feedbackMessage, query),
+          title: versionCheckComplete ? 'Betöltési hiba' : 'Háttérprogram-verzió nem ellenőrizhető',
+          onRetry: () => loadSnapshot(preferPersonId, feedbackMessage, query, preserveEditorDraft),
         });
       } finally {
         if (requestId === snapshotRequestSeqRef.current) setLoading(false);
       }
     },
-    [allPersons, backendVersionState.status, loadBackendVersion, search, selectedId, showError, showToast],
+    [allPersons, search, selectedId, showError, showToast],
   );
 
   useEffect(() => {
     void loadSnapshot();
-    void loadBackendVersion();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
   const performSelectPerson = useCallback(
     async (personId: string | null, openDrawer = false, focusTree = false) => {
-      setSelectedId(personId);
+      const requestId = ++personSelectionSeqRef.current;
+      // Roll back only to the person whose bundle is actually displayed.
+      // selectedId may already belong to an earlier, still-pending request.
+      const previousBundle = bundle;
+      const previousPersonId = previousBundle?.person.id ?? null;
+      const previousEditorOpen = editorOpen;
+      const snapshotSeqAtSelection = snapshotCommitSeqRef.current;
       if (personId === null) {
+        editorVisibilitySeqRef.current += 1;
+        setSelectedId(null);
         setBundle(null);
         setEditorOpen(false);
-        setEditorDirty(false);
+        handleEditorDirtyChange(false);
         return;
       }
       if (openDrawer) {
+        editorVisibilitySeqRef.current += 1;
         setEditorOpen(true);
       }
+      const visibilityRequestId = editorVisibilitySeqRef.current;
+      setSelectedId(personId);
       if (focusTree) {
         setTab('tree');
         focusSeqRef.current += 1;
@@ -273,12 +335,30 @@ export default function App() {
       }
       try {
         const personBundle = await familyApi.getPersonBundle(personId);
+        if (requestId !== personSelectionSeqRef.current) return;
         setBundle(personBundle);
       } catch (err) {
+        if (requestId !== personSelectionSeqRef.current) return;
+        // A successful workspace refresh owns newer bundle data. In that
+        // case restore only the visible selection; never reinstall the
+        // pre-refresh bundle captured when this request started.
+        if (snapshotCommitSeqRef.current === snapshotSeqAtSelection) {
+          setSelectedId(previousPersonId);
+          setBundle(previousBundle);
+        } else {
+          setSelectedId((current) =>
+            current === personId ? previousPersonId : current,
+          );
+        }
+        // A user-initiated close while the request was pending owns the
+        // drawer state and must not be undone by this failed request.
+        if (editorVisibilitySeqRef.current === visibilityRequestId) {
+          setEditorOpen(previousEditorOpen);
+        }
         showError(err, { title: 'Adatlap betöltési hiba' });
       }
     },
-    [showError],
+    [bundle, editorOpen, selectedId, showError],
   );
 
   const requestSelectPerson = useCallback(
@@ -315,7 +395,7 @@ export default function App() {
     setModalError(null);
     try {
       const res = await familyApi.undo();
-      setEditorDirty(false);
+      handleEditorDirtyChange(false);
       await loadSnapshot(selectedId ?? undefined, `Visszavonva: ${res.undone_label}`);
     } catch (err) {
       showError(err, {
@@ -363,7 +443,7 @@ export default function App() {
     if (!pendingNav) return;
     const nav = pendingNav;
     setPendingNav(null);
-    setEditorDirty(false);
+    handleEditorDirtyChange(false);
     if (nav.kind === 'tab') {
       setTab(nav.tab);
     } else {
@@ -439,8 +519,11 @@ export default function App() {
             <button
               type="button"
               title="Új személy felvétele a családfába"
-              onClick={() => setQuickAdd({ type: 'root' })}
-              className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-700 px-4 py-2 text-xs font-medium text-white hover:bg-emerald-800 whitespace-nowrap shrink-0"
+              onClick={() => {
+                if (backendVersionState.status === 'ready') setQuickAdd({ type: 'root' });
+              }}
+              disabled={backendVersionState.status !== 'ready'}
+              className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-700 px-4 py-2 text-xs font-medium text-white hover:bg-emerald-800 whitespace-nowrap shrink-0 disabled:cursor-not-allowed disabled:opacity-50"
             >
               <Plus className="h-3.5 w-3.5" />
               Új személy
@@ -499,6 +582,17 @@ export default function App() {
                 showBirthGenerationLabels={showBirthGenerationLabels}
                 unions={snapshot.unions}
                 relations={snapshot.parent_child}
+                unknownParentSlots={snapshot.unknown_parent_slots ?? []}
+                onAddUnknownParent={async (childId) => {
+                  try {
+                    await familyApi.createUnknownParentSlot({ child_id: childId }, snapshot.workspace_revision);
+                    // Slot creation only changes snapshot state. Never replace
+                    // the selected editor bundle as part of this refresh.
+                    await loadSnapshot(childId, 'Ismeretlen szülő rögzítve.', search, true);
+                  } catch (err) {
+                    showError(err, { title: 'Mentési hiba', fallbackMessage: 'Nem sikerült rögzíteni az ismeretlen szülőt.' });
+                  }
+                }}
                 selectedId={selectedId}
                 onPrint={() => setPrintDialogOpen(true)}
                 focusTrigger={focusTrigger}
@@ -506,7 +600,9 @@ export default function App() {
                 undoBusy={undoBusy}
                 onSelectPerson={(id) => requestSelectPerson(id, false, false)}
                 onOpenEditor={(id) => requestSelectPerson(id, true, false)}
-                onOpenQuickAdd={(mode) => setQuickAdd(mode)}
+                onOpenQuickAdd={(mode) => {
+                    if (backendVersionState.status === 'ready') setQuickAdd(mode);
+                  }}
                 onUndo={handleUndo}
                 onSeedSample={handleSeedSample}
               />
@@ -520,13 +616,16 @@ export default function App() {
                   availableSources={snapshot.sources ?? []}
                   showCloseButton
                   onClose={() => {
+                    editorVisibilitySeqRef.current += 1;
                     setEditorOpen(false);
-                    setEditorDirty(false);
+                    handleEditorDirtyChange(false);
                   }}
                   onFocusOnTree={(id) => requestSelectPerson(id, false, true)}
                   onSelectPerson={(id) => void performSelectPerson(id, true, true)}
-                  onOpenQuickAdd={(mode) => setQuickAdd(mode)}
-                  onDirtyChange={setEditorDirty}
+                  onOpenQuickAdd={(mode) => {
+                    if (backendVersionState.status === 'ready') setQuickAdd(mode);
+                  }}
+                  onDirtyChange={handleEditorDirtyChange}
                   onRefresh={(id, msg) => loadSnapshot(id, msg)}
                   onError={showError}
                 />
@@ -669,8 +768,10 @@ export default function App() {
                   availableSources={snapshot.sources ?? []}
                   onFocusOnTree={(id) => requestSelectPerson(id, false, true)}
                   onSelectPerson={(id) => void performSelectPerson(id, false, false)}
-                  onOpenQuickAdd={(mode) => setQuickAdd(mode)}
-                  onDirtyChange={setEditorDirty}
+                  onOpenQuickAdd={(mode) => {
+                    if (backendVersionState.status === 'ready') setQuickAdd(mode);
+                  }}
+                  onDirtyChange={handleEditorDirtyChange}
                   onRefresh={(id, msg) => loadSnapshot(id, msg)}
                   onError={showError}
                 />
@@ -687,7 +788,7 @@ export default function App() {
       <Footer
         frontendVersion={__FRONTEND_VERSION__}
         backendState={backendVersionState}
-        onRetryBackendVersion={() => void loadBackendVersion()}
+        onRetryBackendVersion={() => void (snapshot ? loadBackendVersion() : loadSnapshot())}
       />
 
       {settingsOpen && snapshot && (
@@ -704,7 +805,7 @@ export default function App() {
         />
       )}
 
-      {quickAdd && (
+      {quickAdd && backendVersionState.status === 'ready' && (
         <QuickAddModal
           mode={quickAdd}
           existingPersons={allPersons}
