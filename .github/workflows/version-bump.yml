@@ -26,20 +26,19 @@ on:
         description: "Összehasonlítási git referencia (auto módban)"
         type: string
         required: false
-        default: HEAD~1
-      create_tag:
-        description: "Készítsen kiadási git taget (v...), ami elindítja a csomagolást?"
-        type: boolean
-        required: false
-        default: false
+        default: HEAD\~1
+      # create_tag most kivéve – a taget a PR merge után érdemes létrehozni
+      # (vagy egy külön release workflow-ban)
 
 permissions:
   contents: write
+  pull-requests: write
 
 jobs:
   bump:
     name: Backend és frontend verzió léptetése
     runs-on: ubuntu-latest
+
     steps:
       - name: Kódtár letöltése teljes előzménnyel
         uses: actions/checkout@v4
@@ -57,25 +56,36 @@ jobs:
           python scripts/bump_version.py \
             --target "${{ inputs.target }}" \
             --bump "${{ inputs.bump }}" \
-            --base-ref "${{ inputs.base_ref || 'HEAD~1' }}" \
+            --base-ref "${{ inputs.base_ref || 'HEAD\~1' }}" \
             --github-output "$GITHUB_OUTPUT"
 
       - name: Backend tesztek futtatása frissített verzióval
         if: steps.bump.outputs.backend_changed == 'true'
         run: python3 -m unittest discover -s backend/tests -v
 
-      - name: Változások commitolása és feltöltése
+      - name: Változások commitolása + PR nyitása
         if: steps.bump.outputs.backend_changed == 'true' || steps.bump.outputs.frontend_changed == 'true'
-        run: |
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add backend/version.py package.json
-          git commit -m "chore(version): be=${{ steps.bump.outputs.backend_version }} fe=${{ steps.bump.outputs.frontend_version }}"
-          git push
+        uses: peter-evans/create-pull-request@v7
+        with:
+          token: ${{ secrets.GITHUB_TOKEN }}
+          commit-message: |
+            chore(version): be=\( {{ steps.bump.outputs.backend_version }} fe= \){{ steps.bump.outputs.frontend_version }}
+          branch: chore/bump-version-\( {{ steps.bump.outputs.backend_version }}- \){{ steps.bump.outputs.frontend_version }}
+          delete-branch: true
+          title: "chore(version): be=\( {{ steps.bump.outputs.backend_version }} · fe= \){{ steps.bump.outputs.frontend_version }}"
+          body: |
+            ## Verzió léptetés
 
-      - name: Opcionális kiadási tag létrehozása
-        if: inputs.create_tag && (steps.bump.outputs.backend_changed == 'true' || steps.bump.outputs.frontend_changed == 'true')
-        run: |
-          TAG="${{ steps.bump.outputs.release_tag }}"
-          git tag -a "$TAG" -m "Kiadás: $TAG"
-          git push origin "$TAG"
+            | Komponens | Új verzió | Változott? |
+            |-----------|-----------|------------|
+            | Backend   | `${{ steps.bump.outputs.backend_version }}` | ${{ steps.bump.outputs.backend_changed }} |
+            | Frontend  | `${{ steps.bump.outputs.frontend_version }}` | ${{ steps.bump.outputs.frontend_changed }} |
+
+            **Bump típus:** `${{ inputs.bump }}`  
+            **Target:** `${{ inputs.target }}`
+
+            ---
+            Automatikusan generálta a **Verziószám léptetés** workflow.
+          labels: |
+            version-bump
+            chore
