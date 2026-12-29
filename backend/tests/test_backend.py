@@ -1927,6 +1927,60 @@ class SchemaAndServiceTests(unittest.TestCase):
         self.assertIn("Egyoldalú FAMC metaadat", exported)
         self.assertIn("1 _FTREE_LINK_ONLY 2", exported)
 
+    def test_relation_only_multiple_families_sharing_parent_keep_distinct_metadata(self) -> None:
+        gedcom = (
+            GEDCOM_HEADER
+            + "0 @I1@ INDI\\n1 NAME /Közös/ Szülő\\n"
+            + "1 FAMS @F1@\\n2 NOTE Szülői metaadat A\\n"
+            + "1 FAMS @F2@\\n2 NOTE Szülői metaadat B\\n"
+            + "0 @I2@ INDI\\n1 NAME /Első/ Gyermek\\n"
+            + "1 FAMC @F1@\\n2 NOTE Gyermeki metaadat A\\n"
+            + "0 @I3@ INDI\\n1 NAME /Második/ Gyermek\\n"
+            + "1 FAMC @F2@\\n2 NOTE Gyermeki metaadat B\\n"
+            + "0 @F1@ FAM\\n1 HUSB @I1@\\n1 CHIL @I2@\\n"
+            + "2 _PEDI biological\\n1 _FTREE_LINK_ONLY 2\\n"
+            + "0 @F2@ FAM\\n1 HUSB @I1@\\n1 CHIL @I3@\\n"
+            + "2 _PEDI adoptive\\n1 _FTREE_LINK_ONLY 2\\n"
+            + "0 TRLR\\n"
+        )
+        imported = FamilyTreeService(Path(self.tmp.name) / "relation-only-shared-parent")
+        imported.import_gedcom(gedcom.encode("utf-8"))
+        exported = imported.export_gedcom()
+
+        def child_family_xref(name: str) -> str:
+            record = next(
+                item for item in exported.split("0 @")[1:]
+                if " INDI\\n" in item and name in item
+            )
+            match = re.search(r"^1 FAMC (@[^@]+@)$", record, re.MULTILINE)
+            self.assertIsNotNone(match)
+            return match.group(1)
+
+        first_xref = child_family_xref("Első Gyermek")
+        second_xref = child_family_xref("Második Gyermek")
+        self.assertNotEqual(first_xref, second_xref)
+
+        parent_record = next(
+            item for item in exported.split("0 @")[1:]
+            if " INDI\\n" in item and "Közös/ Szülő" in item
+        )
+        self.assertIn(
+            f"1 FAMS {first_xref}\\n2 NOTE Szülői metaadat A",
+            parent_record,
+        )
+        self.assertIn(
+            f"1 FAMS {second_xref}\\n2 NOTE Szülői metaadat B",
+            parent_record,
+        )
+
+        restored = FamilyTreeService(Path(self.tmp.name) / "relation-only-shared-parent-roundtrip")
+        restored.import_gedcom(exported.encode("utf-8"))
+        roundtrip = restored.export_gedcom()
+        self.assertIn("Gyermeki metaadat A", roundtrip)
+        self.assertIn("Gyermeki metaadat B", roundtrip)
+        self.assertIn("Szülői metaadat A", roundtrip)
+        self.assertIn("Szülői metaadat B", roundtrip)
+
     def test_gedcom_relation_only_marker_rejects_nested_metadata_before_swap(self) -> None:
         before = self.service.get_tree_snapshot()
         gedcom = (
