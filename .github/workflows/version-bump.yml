@@ -41,12 +41,12 @@ jobs:
 
     steps:
       - name: Kódtár letöltése teljes előzménnyel
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
         with:
           fetch-depth: 0
 
       - name: Python 3.11 beállítása
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v6
         with:
           python-version: "3.11"
 
@@ -65,7 +65,7 @@ jobs:
 
       - name: Változások commitolása + PR nyitása
         if: steps.bump.outputs.backend_changed == 'true' || steps.bump.outputs.frontend_changed == 'true'
-        uses: peter-evans/create-pull-request@v7
+        uses: peter-evans/create-pull-request@v8
         with:
           token: ${{ secrets.GITHUB_TOKEN }}
           commit-message: |
