@@ -70,6 +70,7 @@ export function PackagePanel({ meta, workspaceRevision, onRefresh, onError }: Pa
   const [b2Loading, setB2Loading] = useState(true);
   const [b2LoadError, setB2LoadError] = useState(false);
   const panelActiveRef = useRef(false);
+  const backupListRequestSeqRef = useRef(0);
 
   useEffect(() => {
     setTreeName(meta.tree_name);
@@ -92,13 +93,14 @@ export function PackagePanel({ meta, workspaceRevision, onRefresh, onError }: Pa
         application_key: '',
       });
       if (settings.connected) {
+        const backupRequestId = ++backupListRequestSeqRef.current;
         try {
           const result = await familyApi.listB2Backups();
-          if (!isActive()) return;
+          if (!isActive() || backupRequestId !== backupListRequestSeqRef.current) return;
           setB2Backups(result.backups);
           setB2BackupsLoaded(true);
         } catch (err) {
-          if (isActive()) {
+          if (isActive() && backupRequestId === backupListRequestSeqRef.current) {
             setB2Backups([]);
             setB2BackupsLoaded(false);
             onError(err, { title: 'B2-mentések betöltési hiba' });
@@ -346,11 +348,14 @@ export function PackagePanel({ meta, workspaceRevision, onRefresh, onError }: Pa
 
   async function handleRefreshB2Backups() {
     setBusy(true);
+    const backupRequestId = ++backupListRequestSeqRef.current;
     try {
       const result = await familyApi.listB2Backups();
+      if (backupRequestId !== backupListRequestSeqRef.current) return;
       setB2Backups(result.backups);
       setB2BackupsLoaded(true);
     } catch (err) {
+      if (backupRequestId !== backupListRequestSeqRef.current) return;
       await refreshB2SettingsAfterError();
       onError(err, {
         title: 'B2-mentések betöltési hiba',
