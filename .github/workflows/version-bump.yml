@@ -26,7 +26,7 @@ on:
         description: "Összehasonlítási git referencia (auto módban)"
         type: string
         required: false
-        default: HEAD\~1
+        default: HEAD~1
       # create_tag most kivéve – a taget a PR merge után érdemes létrehozni
       # (vagy egy külön release workflow-ban)
 
@@ -56,7 +56,7 @@ jobs:
           python scripts/bump_version.py \
             --target "${{ inputs.target }}" \
             --bump "${{ inputs.bump }}" \
-            --base-ref "${{ inputs.base_ref || 'HEAD\~1' }}" \
+            --base-ref "${{ inputs.base_ref || 'HEAD~1' }}" \
             --github-output "$GITHUB_OUTPUT"
 
       - name: Backend tesztek futtatása frissített verzióval
@@ -69,10 +69,10 @@ jobs:
         with:
           token: ${{ secrets.GITHUB_TOKEN }}
           commit-message: |
-            chore(version): be=\( {{ steps.bump.outputs.backend_version }} fe= \){{ steps.bump.outputs.frontend_version }}
-          branch: chore/bump-version-\( {{ steps.bump.outputs.backend_version }}- \){{ steps.bump.outputs.frontend_version }}
+            chore(version): be=${{ steps.bump.outputs.backend_version }} fe=${{ steps.bump.outputs.frontend_version }}
+          branch: chore/bump-version-${{ steps.bump.outputs.backend_version }}-${{ steps.bump.outputs.frontend_version }}
           delete-branch: true
-          title: "chore(version): be=\( {{ steps.bump.outputs.backend_version }} · fe= \){{ steps.bump.outputs.frontend_version }}"
+          title: "chore(version): be=${{ steps.bump.outputs.backend_version }} · fe=${{ steps.bump.outputs.frontend_version }}"
           body: |
             ## Verzió léptetés
 
