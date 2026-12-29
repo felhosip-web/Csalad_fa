@@ -1930,18 +1930,18 @@ class SchemaAndServiceTests(unittest.TestCase):
     def test_relation_only_multiple_families_sharing_parent_keep_distinct_metadata(self) -> None:
         gedcom = (
             GEDCOM_HEADER
-            + "0 @I1@ INDI\\n1 NAME /Közös/ Szülő\\n"
-            + "1 FAMS @F1@\\n2 NOTE Szülői metaadat A\\n"
-            + "1 FAMS @F2@\\n2 NOTE Szülői metaadat B\\n"
-            + "0 @I2@ INDI\\n1 NAME /Első/ Gyermek\\n"
-            + "1 FAMC @F1@\\n2 NOTE Gyermeki metaadat A\\n"
-            + "0 @I3@ INDI\\n1 NAME /Második/ Gyermek\\n"
-            + "1 FAMC @F2@\\n2 NOTE Gyermeki metaadat B\\n"
-            + "0 @F1@ FAM\\n1 HUSB @I1@\\n1 CHIL @I2@\\n"
-            + "2 _PEDI biological\\n1 _FTREE_LINK_ONLY 2\\n"
-            + "0 @F2@ FAM\\n1 HUSB @I1@\\n1 CHIL @I3@\\n"
-            + "2 _PEDI adoptive\\n1 _FTREE_LINK_ONLY 2\\n"
-            + "0 TRLR\\n"
+            + "0 @I1@ INDI\n1 NAME /Közös/ Szülő\n"
+            + "1 FAMS @F1@\n2 NOTE Szülői metaadat A\n"
+            + "1 FAMS @F2@\n2 NOTE Szülői metaadat B\n"
+            + "0 @I2@ INDI\n1 NAME /Első/ Gyermek\n"
+            + "1 FAMC @F1@\n2 NOTE Gyermeki metaadat A\n"
+            + "0 @I3@ INDI\n1 NAME /Második/ Gyermek\n"
+            + "1 FAMC @F2@\n2 NOTE Gyermeki metaadat B\n"
+            + "0 @F1@ FAM\n1 HUSB @I1@\n1 CHIL @I2@\n"
+            + "2 _PEDI biological\n1 _FTREE_LINK_ONLY 2\n"
+            + "0 @F2@ FAM\n1 HUSB @I1@\n1 CHIL @I3@\n"
+            + "2 _PEDI adoptive\n1 _FTREE_LINK_ONLY 2\n"
+            + "0 TRLR\n"
         )
         imported = FamilyTreeService(Path(self.tmp.name) / "relation-only-shared-parent")
         imported.import_gedcom(gedcom.encode("utf-8"))
@@ -1950,7 +1950,7 @@ class SchemaAndServiceTests(unittest.TestCase):
         def child_family_xref(name: str) -> str:
             record = next(
                 item for item in exported.split("0 @")[1:]
-                if " INDI\\n" in item and name in item
+                if " INDI\n" in item and name in item
             )
             match = re.search(r"^1 FAMC (@[^@]+@)$", record, re.MULTILINE)
             self.assertIsNotNone(match)
@@ -1962,14 +1962,14 @@ class SchemaAndServiceTests(unittest.TestCase):
 
         parent_record = next(
             item for item in exported.split("0 @")[1:]
-            if " INDI\\n" in item and "Közös/ Szülő" in item
+            if " INDI\n" in item and "Közös/ Szülő" in item
         )
         self.assertIn(
-            f"1 FAMS {first_xref}\\n2 NOTE Szülői metaadat A",
+            f"1 FAMS {first_xref}\n2 NOTE Szülői metaadat A",
             parent_record,
         )
         self.assertIn(
-            f"1 FAMS {second_xref}\\n2 NOTE Szülői metaadat B",
+            f"1 FAMS {second_xref}\n2 NOTE Szülői metaadat B",
             parent_record,
         )
 
