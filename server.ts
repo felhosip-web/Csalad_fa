@@ -127,7 +127,7 @@ async function main(): Promise<void> {
     app.use(vite.middlewares);
   } else {
     const distDir = path.resolve(process.cwd(), 'dist');
-    registerProductionSpaRoutes(app, distDir);
+    await registerProductionSpaRoutes(app, distDir);
   }
 
   app.listen(PORT, HOST, () => {
