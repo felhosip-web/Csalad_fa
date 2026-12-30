@@ -84,19 +84,19 @@ class WorkspaceStateFileTests(unittest.TestCase):
             initialize_workspace(root)
             initialize_workspace(staged)
 
-            trash = read_state_file(root, "trash")
+            trash = read_state_file(staged, "trash")
             trash["revision"] = 1
             trash["items"] = [{"trash_item_id": "trash-1"}]
-            write_state_file(root, "trash", trash, expected_revision=0)
-            undo = read_state_file(root, "undo")
+            write_state_file(staged, "trash", trash, expected_revision=0)
+            undo = read_state_file(staged, "undo")
             undo["revision"] = 1
             undo["operations"] = [{"operation_id": "undo-1"}]
-            write_state_file(root, "undo", undo, expected_revision=0)
-            finalize_workspace(root)
+            write_state_file(staged, "undo", undo, expected_revision=0)
+            finalize_workspace(staged)
 
-            replace_workspace(staged, root)
-            self.assertEqual(read_state_file(staged, "trash")["items"], [{"trash_item_id": "trash-1"}])
-            self.assertEqual(read_state_file(staged, "undo")["operations"], [{"operation_id": "undo-1"}])
+            replace_workspace(root, staged)
+            self.assertEqual(read_state_file(root, "trash")["items"], [{"trash_item_id": "trash-1"}])
+            self.assertEqual(read_state_file(root, "undo")["operations"], [{"operation_id": "undo-1"}])
 
     def test_ftree_round_trip_contains_and_restores_sidecars(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
