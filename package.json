@@ -13,7 +13,7 @@
     "test": "node --test serverConfig.test.ts && tsx --test src/utils/*.test.ts"
   },
   "dependencies": {
-    "@google/genai": "^2.4.0",
+    "@google/genai": "^3.12.0",
     "@tailwindcss/vite": "^4.3.3",
     "@vitejs/plugin-react": "^6.4.0",
     "lucide-react": "^0.546.0",
