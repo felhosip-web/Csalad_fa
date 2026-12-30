@@ -18,6 +18,7 @@ from . import __version__
 from .db import CURRENT_SCHEMA_VERSION, connect_sqlite, ensure_schema
 from .models import ConflictError, PackageError, TreeMeta
 from .repository import FamilyRepository
+from .workspace_state import ensure_workspace_state_files
 from .validators import utc_now_iso
 from .workspace import replace_workspace
 
@@ -143,6 +144,7 @@ def initialize_workspace(workspace_dir: Path, *, tree_name: str = "Új családfa
             write_workspace_meta(workspace_dir, meta)
     finally:
         conn.close()
+    ensure_workspace_state_files(workspace_dir)
     return db_path
 
 
@@ -249,7 +251,12 @@ def finalize_workspace(workspace_dir: Path) -> TreeMeta:
                     relative = candidate.relative_to(workspace_dir.resolve()).as_posix()
                     if relative not in referenced_media:
                         candidate.unlink()
-        checksums = {"family.db": compute_sha256(db_path)}
+        ensure_workspace_state_files(workspace_dir)
+        checksums = {
+            "family.db": compute_sha256(db_path),
+            "trash.json": compute_sha256(workspace_dir / "trash.json"),
+            "undo.json": compute_sha256(workspace_dir / "undo.json"),
+        }
         for relative in sorted(referenced_media):
             candidate = (workspace_dir / relative).resolve()
             if (
@@ -319,9 +326,11 @@ def export_ftree_package(workspace_dir: Path, output_path: Path) -> Path:
             finally:
                 conn.close()
 
-            media_files: list[tuple[str, Path]] = []
+            ensure_workspace_state_files(workspace_dir)
+            media_files: list[tuple[str, Path]] = [(name, workspace_dir / name) for name in ("trash.json", "undo.json")]
             checksums: dict[str, str] = {
                 "family.db": compute_sha256(snapshot_db),
+                **{name: compute_sha256(path) for name, path in media_files},
             }
 
             media_root = (workspace_dir / "media").resolve()
@@ -364,7 +373,9 @@ def export_ftree_package(workspace_dir: Path, output_path: Path) -> Path:
                 ) as zf:
                     zf.writestr("meta.json", json.dumps(meta.to_dict(), ensure_ascii=False, indent=2))
                     zf.write(snapshot_db, arcname="family.db")
-                    for rel, candidate in media_files:
+                    for name, candidate in media_files:
+                        zf.write(candidate, arcname=name)
+                    for rel, candidate in media_files if rel.startswith("media/"):
                         zf.write(candidate, arcname=rel)
 
                 with tmp_zip.open("r+b") as fh:
@@ -448,7 +459,10 @@ def _verify_staged_checksums(staging: Path, raw_meta: dict[str, object] | None) 
             or rel_key.startswith("/")
             or "\\" in rel_key
             or ".." in PurePosixPath(rel_key).parts
-            or (rel_key != "family.db" and not rel_key.startswith("media/"))
+            or (
+                rel_key not in {"family.db", "trash.json", "undo.json"}
+                and not rel_key.startswith("media/")
+            )
         ):
             raise PackageError(
                 "A csomag ellenőrzőösszeg-listája érvénytelen hivatkozást tartalmaz.",
@@ -519,7 +533,7 @@ def import_ftree_package_checked(
 
                     dest = _validate_zip_member(info, staging)
                     rel = info.filename
-                    if rel not in ("meta.json", "family.db") and not rel.startswith("media/"):
+                    if rel not in ("meta.json", "family.db", "trash.json", "undo.json") and not rel.startswith("media/"):
                         raise PackageError(
                             "A csomag nem támogatott fájlt tartalmaz.",
                             code="UNEXPECTED_ARCHIVE_ENTRY",
@@ -562,6 +576,8 @@ def import_ftree_package_checked(
             raw_meta = loaded_meta
 
         checksums_enforced, legacy_warning = _verify_staged_checksums(staging, raw_meta)
+        # Legacy packages predate sidecar state; missing files start empty.
+        ensure_workspace_state_files(staging)
 
         staged_db = staging / "family.db"
         if not staged_db.is_file():
