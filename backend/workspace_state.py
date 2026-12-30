@@ -116,17 +116,21 @@ def write_state_file(
 ) -> dict[str, Any]:
     if kind not in {"trash", "undo"}:
         raise ValueError("Unknown workspace state kind")
-    path = Path(workspace_dir) / (TRASH_FILE if kind == "trash" else UNDO_FILE)
-    validated = _validate_document(document, kind=kind)
-    current = read_state_file(workspace_dir, kind)
-    if validated["workspace_id"] != current["workspace_id"]:
-        raise WorkspaceRecoveryError(f"A {path.name} workspace-azonosítója nem változtatható meg.")
-    if expected_revision is not None and current["revision"] != expected_revision:
-        raise WorkspaceRecoveryError(f"A {path.name} revíziója időközben megváltozott.")
-    if validated["revision"] != current["revision"] + 1:
-        raise WorkspaceRecoveryError(f"A {path.name} új revíziójának pontosan eggyel kell nőnie.")
-    _atomic_write(path, validated)
-    return validated
+    # Import locally to avoid workspace.py <-> workspace_state.py import cycle.
+    from .workspace import workspace_operation
+
+    with workspace_operation(workspace_dir):
+        path = Path(workspace_dir) / (TRASH_FILE if kind == "trash" else UNDO_FILE)
+        validated = _validate_document(document, kind=kind)
+        current = read_state_file(workspace_dir, kind)
+        if validated["workspace_id"] != current["workspace_id"]:
+            raise WorkspaceRecoveryError(f"A {path.name} workspace-azonosítója nem változtatható meg.")
+        if expected_revision is not None and current["revision"] != expected_revision:
+            raise WorkspaceRecoveryError(f"A {path.name} revíziója időközben megváltozott.")
+        if validated["revision"] != current["revision"] + 1:
+            raise WorkspaceRecoveryError(f"A {path.name} új revíziójának pontosan eggyel kell nőnie.")
+        _atomic_write(path, validated)
+        return validated
 
 
 def ensure_workspace_state_files(workspace_dir: str | Path) -> None:
@@ -135,6 +139,10 @@ def ensure_workspace_state_files(workspace_dir: str | Path) -> None:
     root.mkdir(parents=True, exist_ok=True)
     trash_path = root / TRASH_FILE
     undo_path = root / UNDO_FILE
+    # is_symlink() also detects dangling links; never replace an unsafe path as
+    # though it were a missing sidecar.
+    if trash_path.is_symlink() or undo_path.is_symlink():
+        raise WorkspaceRecoveryError("A Lomtár vagy Undo oldalfájl szimbolikus hivatkozás.")
     trash = read_state_file(root, "trash") if trash_path.exists() else None
     undo = read_state_file(root, "undo") if undo_path.exists() else None
     if trash and undo and trash["workspace_id"] != undo["workspace_id"]:
