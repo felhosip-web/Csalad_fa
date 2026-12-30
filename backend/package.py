@@ -16,7 +16,7 @@ from pathlib import Path, PurePosixPath
 
 from . import __version__
 from .db import CURRENT_SCHEMA_VERSION, connect_sqlite, ensure_schema
-from .models import ConflictError, PackageError, TreeMeta
+from .models import ConflictError, PackageError, TreeMeta, WorkspaceRecoveryError
 from .repository import FamilyRepository
 from .workspace_state import ensure_workspace_state_files
 from .validators import utc_now_iso
@@ -577,8 +577,28 @@ def import_ftree_package_checked(
             raw_meta = loaded_meta
 
         checksums_enforced, legacy_warning = _verify_staged_checksums(staging, raw_meta)
+        # A modern package must authenticate every sidecar it carries. Legacy
+        # packages without an enforced checksum manifest remain backward compatible.
+        if checksums_enforced:
+            raw_checksums = raw_meta.get("checksums") if isinstance(raw_meta, dict) else None
+            for sidecar_name in ("trash.json", "undo.json"):
+                sidecar_path = staging / sidecar_name
+                if sidecar_path.exists() and (
+                    not isinstance(raw_checksums, dict) or sidecar_name not in raw_checksums
+                ):
+                    raise PackageError(
+                        f"A csomag {sidecar_name} fájljához hiányzik az ellenőrzőösszeg.",
+                        code="CHECKSUM_MISMATCH",
+                    )
         # Legacy packages predate sidecar state; missing files start empty.
-        ensure_workspace_state_files(staging)
+        try:
+            ensure_workspace_state_files(staging)
+        except WorkspaceRecoveryError as exc:
+            raise PackageError(
+                "A csomag Lomtár vagy Undo oldalfájlja sérült vagy érvénytelen.",
+                code="INVALID_WORKSPACE_STATE",
+                hint="Az aktív családfa változatlan maradt. Próbálj meg egy ép .ftree mentést betölteni.",
+            ) from exc
 
         staged_db = staging / "family.db"
         if not staged_db.is_file():
