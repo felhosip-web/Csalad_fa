@@ -327,9 +327,16 @@ def _verify_workspace(
     if not check_checksums:
         return
 
+    state_documents: dict[str, dict[str, object]] = {}
     for state_kind, state_name in (("trash", TRASH_FILE), ("undo", UNDO_FILE)):
-        if (root / state_name).exists():
-            read_state_file(root, state_kind)
+        state_path = root / state_name
+        if state_path.is_symlink():
+            raise WorkspaceRecoveryError(f"A workspace oldalfájlja szimbolikus hivatkozás: {state_name}.")
+        if state_path.exists():
+            state_documents[state_kind] = read_state_file(root, state_kind)
+    if len(state_documents) == 2:
+        if state_documents["trash"]["workspace_id"] != state_documents["undo"]["workspace_id"]:
+            raise WorkspaceRecoveryError("A Lomtár és az Undo másik workspace-hez tartozik.")
     checksums = metadata.get("checksums")
     if not isinstance(checksums, dict) or not checksums.get("family.db"):
         raise WorkspaceRecoveryError("Az aktív workspace adatbázis-checksumja hiányzik.")
@@ -412,11 +419,14 @@ def _restore_old_workspace(root: Path, transaction: Path, journal: dict[str, obj
     old_dir = transaction / "old"
     flags = journal.get("old_present")
     names = ("family.db", "meta.json", "media", TRASH_FILE, UNDO_FILE)
-    if not isinstance(flags, dict) or any(
-        name in flags and type(flags.get(name)) is not bool for name in names
+    required_names = ("family.db", "meta.json", "media")
+    if (
+        not isinstance(flags, dict)
+        or any(name not in flags or type(flags.get(name)) is not bool for name in required_names)
+        or any(name in flags and type(flags.get(name)) is not bool for name in (TRASH_FILE, UNDO_FILE))
     ):
-        raise WorkspaceRecoveryError("A workspace-csere journal régi állapotjelzői hiányoznak.")
-    # Journals written before sidecar support legitimately omit the two new files.
+        raise WorkspaceRecoveryError("A workspace-csere journal régi állapotjelzői hiányoznak vagy érvénytelenek.")
+    # Journals written before sidecar support may omit only the two sidecar flags.
     flags = {name: bool(flags.get(name, False)) for name in names}
     if not old_dir.is_dir():
         raise WorkspaceRecoveryError("A workspace helyreállítási mentése hiányzik.")
