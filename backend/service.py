@@ -52,6 +52,7 @@ from .validators import (
     validate_union_status,
 )
 from .workspace import replace_workspace, workspace_operation
+from .workspace_state import TRASH_FILE, UNDO_FILE
 
 
 @dataclass
@@ -59,6 +60,8 @@ class _UndoSnapshot:
     label: str
     db_bytes: bytes
     meta_bytes: bytes
+    trash_bytes: bytes
+    undo_bytes: bytes
     media_backups: dict[str, bytes]
 
 
@@ -152,6 +155,8 @@ class FamilyTreeService:
             label=label,
             db_bytes=db_bytes,
             meta_bytes=(self.workspace_dir / "meta.json").read_bytes(),
+            trash_bytes=(self.workspace_dir / TRASH_FILE).read_bytes(),
+            undo_bytes=(self.workspace_dir / UNDO_FILE).read_bytes(),
             media_backups=media_backups,
         )
 
@@ -166,6 +171,8 @@ class FamilyTreeService:
             staged.mkdir()
             (staged / "family.db").write_bytes(snap.db_bytes)
             (staged / "meta.json").write_bytes(snap.meta_bytes)
+            (staged / TRASH_FILE).write_bytes(snap.trash_bytes)
+            (staged / UNDO_FILE).write_bytes(snap.undo_bytes)
             current_media = self.workspace_dir / "media"
             if current_media.is_dir():
                 shutil.copytree(current_media, staged / "media")
