@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdtemp, mkdir, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, mkdir, rm, unlink, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
@@ -16,7 +16,9 @@ test('Express 5 production routes serve root, nested SPA routes, and static asse
 
   const app = express();
   app.get('/api/health', (_req, res) => res.status(200).json({ status: 'ok' }));
-  registerProductionSpaRoutes(app, distDir);
+  await registerProductionSpaRoutes(app, distDir);
+  // The fallback must serve the startup-loaded shell without per-request file access.
+  await unlink(path.join(distDir, 'index.html'));
 
   const server = createServer(app);
   try {
