@@ -15,7 +15,9 @@ from backend.workspace_state import (
     read_state_file,
     write_state_file,
 )
-from backend.models import WorkspaceRecoveryError
+from backend.models import PackageError, WorkspaceRecoveryError
+from backend.service import FamilyTreeService
+import uuid
 
 
 class WorkspaceStateFileTests(unittest.TestCase):
@@ -124,6 +126,74 @@ class WorkspaceStateFileTests(unittest.TestCase):
             import_ftree_package_checked(archive, restored)
             self.assertEqual(read_state_file(restored, "trash")["items"], [{"trash_item_id": "trash-roundtrip"}])
             self.assertEqual(read_state_file(restored, "undo")["operations"], [{"operation_id": "undo-roundtrip"}])
+
+
+    def test_dangling_sidecar_symlink_is_rejected(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "workspace"
+            root.mkdir()
+            (root / TRASH_FILE).symlink_to(root / "missing-target")
+            with self.assertRaises(WorkspaceRecoveryError):
+                ensure_workspace_state_files(root)
+            self.assertTrue((root / TRASH_FILE).is_symlink())
+
+    def test_undo_snapshot_restores_both_sidecars_and_workspace_id(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "workspace"
+            service = FamilyTreeService(root)
+            before_trash = read_state_file(root, "trash")
+            before_undo = read_state_file(root, "undo")
+            snapshot = service._make_undo_snapshot("sidecar regression")
+            service._commit_undo(snapshot)
+
+            changed_trash = dict(before_trash)
+            changed_trash["revision"] = 1
+            changed_trash["items"] = [{"trash_item_id": "later-trash"}]
+            write_state_file(root, "trash", changed_trash, expected_revision=0)
+            changed_undo = dict(before_undo)
+            changed_undo["revision"] = 1
+            changed_undo["operations"] = [{"operation_id": "later-operation"}]
+            write_state_file(root, "undo", changed_undo, expected_revision=0)
+
+            service.undo_last_action()
+            self.assertEqual(read_state_file(root, "trash"), before_trash)
+            self.assertEqual(read_state_file(root, "undo"), before_undo)
+
+    def test_workspace_verification_rejects_mismatched_sidecar_ids(self) -> None:
+        from backend.workspace import _verify_workspace
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "workspace"
+            initialize_workspace(root)
+            undo = read_state_file(root, "undo")
+            undo["workspace_id"] = str(uuid.uuid4())
+            (root / UNDO_FILE).write_text(json.dumps(undo), encoding="utf-8")
+            with self.assertRaises(WorkspaceRecoveryError):
+                _verify_workspace(root, check_checksums=True)
+
+    def test_import_rejects_present_sidecar_without_checksum(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "source"
+            restored = Path(tmp) / "restored"
+            archive = Path(tmp) / "tree.ftree"
+            initialize_workspace(root)
+            finalize_workspace(root)
+            export_ftree_package(root, archive)
+
+            rewritten = Path(tmp) / "rewritten.ftree"
+            with zipfile.ZipFile(archive, "r") as source, zipfile.ZipFile(rewritten, "w") as target:
+                for info in source.infolist():
+                    payload = source.read(info.filename)
+                    if info.filename == "meta.json":
+                        metadata = json.loads(payload.decode("utf-8"))
+                        metadata["checksums"].pop(TRASH_FILE, None)
+                        payload = json.dumps(metadata, ensure_ascii=False).encode("utf-8")
+                    target.writestr(info, payload)
+
+            initialize_workspace(restored)
+            with self.assertRaises(PackageError) as raised:
+                import_ftree_package_checked(rewritten, restored)
+            self.assertEqual(raised.exception.code, "CHECKSUM_MISMATCH")
 
 
 if __name__ == "__main__":
