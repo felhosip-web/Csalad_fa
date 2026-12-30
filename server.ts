@@ -4,6 +4,7 @@ import path from 'node:path';
 import express from 'express';
 import { createServer as createViteServer } from 'vite';
 import { PYTHON_HOST, resolvePythonPort, resolveWebHost, resolveWebPort } from './serverConfig.ts';
+import { registerProductionSpaRoutes } from './serverRoutes.ts';
 
 const PORT = resolveWebPort(process.env);
 const PYTHON_PORT = resolvePythonPort(process.env);
@@ -126,10 +127,7 @@ async function main(): Promise<void> {
     app.use(vite.middlewares);
   } else {
     const distDir = path.resolve(process.cwd(), 'dist');
-    app.use(express.static(distDir));
-    app.get('/{*splat}', (_req, res) => {
-      res.sendFile(path.join(distDir, 'index.html'));
-    });
+    registerProductionSpaRoutes(app, distDir);
   }
 
   app.listen(PORT, HOST, () => {
