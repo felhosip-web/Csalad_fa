@@ -30,10 +30,10 @@ jobs:
 
     steps:
       - name: Kódtár letöltése
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Node.js 22 beállítása
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v7
         with:
           node-version: "22"
 
@@ -52,7 +52,7 @@ jobs:
           npm run build
 
       - name: Python 3.11 beállítása
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v7
         with:
           python-version: "3.11"
 
@@ -68,7 +68,7 @@ jobs:
         run: python packaging/build_bundle.py --version "${{ github.ref_name }}"
 
       - name: Elkészült csomag feltöltése artifactként
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: ${{ matrix.artifact }}
           path: release-artifacts/*
@@ -84,7 +84,7 @@ jobs:
       contents: write
     steps:
       - name: Csomagok letöltése
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           path: dist-release
           merge-multiple: true
@@ -94,7 +94,7 @@ jobs:
         run: sha256sum * > SHA256SUMS.txt
 
       - name: Kiadás létrehozása és csomagok csatolása
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@v3
         with:
           files: dist-release/*
           generate_release_notes: true
