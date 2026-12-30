@@ -132,7 +132,10 @@ class WorkspaceStateFileTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp) / "workspace"
             root.mkdir()
-            (root / TRASH_FILE).symlink_to(root / "missing-target")
+            try:
+                (root / TRASH_FILE).symlink_to(root / "missing-target")
+            except OSError:
+                self.skipTest("Symlink creation is not available on this platform.")
             with self.assertRaises(WorkspaceRecoveryError):
                 ensure_workspace_state_files(root)
             self.assertTrue((root / TRASH_FILE).is_symlink())
@@ -170,6 +173,49 @@ class WorkspaceStateFileTests(unittest.TestCase):
             (root / UNDO_FILE).write_text(json.dumps(undo), encoding="utf-8")
             with self.assertRaises(WorkspaceRecoveryError):
                 _verify_workspace(root, check_checksums=True)
+
+    def test_revision_compare_and_swap_serializes_concurrent_writers(self) -> None:
+        import threading
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "workspace"
+            ensure_workspace_state_files(root)
+            barrier = threading.Barrier(2)
+            outcomes: list[str] = []
+
+            def update(operation_id: str) -> None:
+                document = read_state_file(root, "undo")
+                document["revision"] = 1
+                document["operations"] = [{"operation_id": operation_id}]
+                barrier.wait()
+                try:
+                    write_state_file(root, "undo", document, expected_revision=0)
+                    outcomes.append("success")
+                except WorkspaceRecoveryError:
+                    outcomes.append("conflict")
+
+            threads = [threading.Thread(target=update, args=(f"op-{i}",)) for i in range(2)]
+            for thread in threads:
+                thread.start()
+            for thread in threads:
+                thread.join(timeout=5)
+            self.assertEqual(sorted(outcomes), ["conflict", "success"])
+            self.assertEqual(read_state_file(root, "undo")["revision"], 1)
+
+    def test_recovery_journal_requires_legacy_presence_flags(self) -> None:
+        from backend.workspace import _restore_old_workspace
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "workspace"
+            transaction = root / ".workspace-txn-00000000000000000000000000000000"
+            initialize_workspace(root)
+            (transaction / "old").mkdir(parents=True)
+            journal = {
+                "transaction_id": "00000000000000000000000000000000",
+                "old_present": {"family.db": True, "media": True},
+            }
+            with self.assertRaises(WorkspaceRecoveryError):
+                _restore_old_workspace(root, transaction, journal)
 
     def test_import_rejects_present_sidecar_without_checksum(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
