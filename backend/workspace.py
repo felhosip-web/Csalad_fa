@@ -17,6 +17,7 @@ from typing import BinaryIO, Iterator
 
 from .db import assert_no_open_sqlite_connections
 from .models import WorkspaceRecoveryError, WorkspaceSwapError
+from .workspace_state import TRASH_FILE, UNDO_FILE, read_state_file
 
 _JOURNAL_NAME = ".workspace-journal.json"
 _TRANSACTION_JOURNAL_NAME = "journal.json"
@@ -326,6 +327,9 @@ def _verify_workspace(
     if not check_checksums:
         return
 
+    for state_kind, state_name in (("trash", TRASH_FILE), ("undo", UNDO_FILE)):
+        if (root / state_name).exists():
+            read_state_file(root, state_kind)
     checksums = metadata.get("checksums")
     if not isinstance(checksums, dict) or not checksums.get("family.db"):
         raise WorkspaceRecoveryError("Az aktív workspace adatbázis-checksumja hiányzik.")
@@ -338,11 +342,14 @@ def _verify_workspace(
             or relative.startswith("/")
             or "\\" in relative
             or ".." in Path(relative).parts
-            or (relative != "family.db" and not relative.startswith("media/"))
+            or (
+                relative not in {"family.db", TRASH_FILE, UNDO_FILE}
+                and not relative.startswith("media/")
+            )
         ):
             raise WorkspaceRecoveryError("A workspace checksum-listája érvénytelen.")
         target = (root / relative).resolve()
-        if relative == "family.db":
+        if relative in {"family.db", TRASH_FILE, UNDO_FILE}:
             allowed_root = root.resolve()
         else:
             allowed_root = media_root
@@ -404,9 +411,13 @@ def _restore_old_workspace(root: Path, transaction: Path, journal: dict[str, obj
 
     old_dir = transaction / "old"
     flags = journal.get("old_present")
-    names = ("family.db", "meta.json", "media")
-    if not isinstance(flags, dict) or any(type(flags.get(name)) is not bool for name in names):
+    names = ("family.db", "meta.json", "media", TRASH_FILE, UNDO_FILE)
+    if not isinstance(flags, dict) or any(
+        name in flags and type(flags.get(name)) is not bool for name in names
+    ):
         raise WorkspaceRecoveryError("A workspace-csere journal régi állapotjelzői hiányoznak.")
+    # Journals written before sidecar support legitimately omit the two new files.
+    flags = {name: bool(flags.get(name, False)) for name in names}
     if not old_dir.is_dir():
         raise WorkspaceRecoveryError("A workspace helyreállítási mentése hiányzik.")
 
@@ -471,7 +482,7 @@ def _transaction_changed_live_files(transaction: Path) -> bool:
     previous_dir = transaction / "previous-live"
     return any(
         (previous_dir / name).exists() or not (new_dir / name).exists()
-        for name in ("family.db", "media", "meta.json")
+        for name in ("family.db", "media", "meta.json", TRASH_FILE, UNDO_FILE)
     )
 
 
@@ -635,11 +646,13 @@ def replace_workspace(workspace_dir: str | Path, prepared_workspace: str | Path)
             _copy_file_durable(prepared / "family.db", new_dir / "family.db")
             _copy_file_durable(prepared / "meta.json", new_dir / "meta.json")
             _copy_tree_durable(prepared / "media", new_dir / "media")
+            for name in (TRASH_FILE, UNDO_FILE):
+                _copy_file_durable(prepared / name, new_dir / name)
             _verify_workspace(new_dir, check_checksums=True)
 
             old_present = {
                 name: (root / name).exists()
-                for name in ("family.db", "meta.json", "media")
+                for name in ("family.db", "meta.json", "media", TRASH_FILE, UNDO_FILE)
             }
             try:
                 _checkpoint_workspace_wal(root)
@@ -653,6 +666,9 @@ def replace_workspace(workspace_dir: str | Path, prepared_workspace: str | Path)
                 _copy_file_durable(root / "meta.json", old_dir / "meta.json")
             if old_present["media"]:
                 _copy_tree_durable(root / "media", old_dir / "media")
+            for name in (TRASH_FILE, UNDO_FILE):
+                if old_present[name]:
+                    _copy_file_durable(root / name, old_dir / name)
 
             for path in sorted(
                 (item for item in transaction.rglob("*") if item.is_dir()),
@@ -672,7 +688,7 @@ def replace_workspace(workspace_dir: str | Path, prepared_workspace: str | Path)
             try:
                 _write_transaction_journal(transaction, journal)
                 _write_json_durable(root / _JOURNAL_NAME, journal)
-                for name in ("family.db", "media", "meta.json"):
+                for name in ("family.db", "media", "meta.json", TRASH_FILE, UNDO_FILE):
                     install_started = True
                     _install_path(new_dir / name, root / name, previous_dir / name)
                 _verify_workspace(root, check_checksums=True)
