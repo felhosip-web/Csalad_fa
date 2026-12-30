@@ -81,6 +81,8 @@ def read_state_file(workspace_dir: str | Path, kind: str) -> dict[str, Any]:
     if kind not in {"trash", "undo"}:
         raise ValueError("Unknown workspace state kind")
     path = Path(workspace_dir) / (TRASH_FILE if kind == "trash" else UNDO_FILE)
+    if path.is_symlink() or not path.is_file():
+        raise WorkspaceRecoveryError(f"A {path.name} hiányzik vagy nem szabályos fájl.")
     try:
         value = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
