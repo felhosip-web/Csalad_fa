@@ -327,10 +327,11 @@ def export_ftree_package(workspace_dir: Path, output_path: Path) -> Path:
                 conn.close()
 
             ensure_workspace_state_files(workspace_dir)
-            media_files: list[tuple[str, Path]] = [(name, workspace_dir / name) for name in ("trash.json", "undo.json")]
+            sidecar_files: list[tuple[str, Path]] = [(name, workspace_dir / name) for name in ("trash.json", "undo.json")]
+            media_files: list[tuple[str, Path]] = []
             checksums: dict[str, str] = {
                 "family.db": compute_sha256(snapshot_db),
-                **{name: compute_sha256(path) for name, path in media_files},
+                **{name: compute_sha256(path) for name, path in sidecar_files},
             }
 
             media_root = (workspace_dir / "media").resolve()
@@ -373,9 +374,9 @@ def export_ftree_package(workspace_dir: Path, output_path: Path) -> Path:
                 ) as zf:
                     zf.writestr("meta.json", json.dumps(meta.to_dict(), ensure_ascii=False, indent=2))
                     zf.write(snapshot_db, arcname="family.db")
-                    for name, candidate in media_files:
+                    for name, candidate in sidecar_files:
                         zf.write(candidate, arcname=name)
-                    for rel, candidate in media_files if rel.startswith("media/"):
+                    for rel, candidate in media_files:
                         zf.write(candidate, arcname=rel)
 
                 with tmp_zip.open("r+b") as fh:
