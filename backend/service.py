@@ -573,6 +573,23 @@ class FamilyTreeService:
                         "Egy hivatkozott forrás már nem található; előbb állítsd helyre a forrást.",
                         code="RESTORE_SOURCE_MISSING",
                     )
+            restored_union_ids = {str(row["id"]) for row in before_unions}
+            for row in payload.get("unknown_parent_slots", []):
+                if str(row["child_id"]) != person_id and not conn.execute(
+                    "SELECT 1 FROM persons WHERE id = ?;", (row["child_id"],)
+                ).fetchone():
+                    raise ConflictError(
+                        "Egy ismeretlen szülői helyhez tartozó gyermek már nem található.",
+                        code="RESTORE_DEPENDENCY_MISSING",
+                    )
+                union_id = row.get("union_id")
+                if union_id and str(union_id) not in restored_union_ids and not conn.execute(
+                    "SELECT 1 FROM unions WHERE id = ?;", (union_id,)
+                ).fetchone():
+                    raise ConflictError(
+                        "Egy ismeretlen szülői hely párkapcsolata már nem található.",
+                        code="RESTORE_DEPENDENCY_MISSING",
+                    )
 
             conn.execute(
                 """INSERT INTO persons
@@ -1533,6 +1550,13 @@ class FamilyTreeService:
                         tmp_repo.set_gedcom_metadata(entity_type, entity_id, payload)
             finally:
                 tmp_conn.close()
+
+            # GEDCOM replaces the live genealogy but remains in the same workspace:
+            # keep the persistent trash/undo identity and history across the import.
+            for state_name in (TRASH_FILE, UNDO_FILE):
+                source_state = self.workspace_dir / state_name
+                if source_state.is_file() and not source_state.is_symlink():
+                    shutil.copy2(source_state, tmp_ws / state_name)
 
             finalize_workspace(tmp_ws)
             conn, repo = self._repo()
