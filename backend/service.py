@@ -467,9 +467,28 @@ class FamilyTreeService:
                 if union_ids else "SELECT * FROM unions WHERE 0;",
                 union_ids,
             ).fetchall()
+            after_relations = conn.execute(
+                """SELECT * FROM parent_child WHERE
+                   (child_id, parent_id) IN (
+                     SELECT child_id, parent_id FROM parent_child
+                     WHERE child_id = ? OR parent_id = ?
+                        OR union_id IN (SELECT id FROM unions WHERE partner1_id = ? OR partner2_id = ?)
+                   ) ORDER BY child_id, parent_id;""",
+                (person_id, person_id, person_id, person_id),
+            ).fetchall()
+            after_slots = conn.execute(
+                """SELECT * FROM unknown_parent_slots WHERE
+                   id IN (SELECT id FROM unknown_parent_slots
+                          WHERE child_id = ?
+                             OR union_id IN (SELECT id FROM unions WHERE partner1_id = ? OR partner2_id = ?))
+                   ORDER BY id;""",
+                (person_id, person_id, person_id),
+            ).fetchall()
             item["status"] = "deleted"
             item["deleted_at"] = utc_now_iso()
             item["unions_after"] = [dict(row) for row in after_rows]
+            item["relations_after"] = [dict(row) for row in after_relations]
+            item["unknown_parent_slots_after"] = [dict(row) for row in after_slots]
             latest = self._trash_document()
             latest_items = [
                 item if row["trash_item_id"] == item_id else row
@@ -555,18 +574,56 @@ class FamilyTreeService:
                     (union["id"], union["partner1_id"], union["partner2_id"], union["status"],
                      union["start_date"], union["end_date"], union["notes"], union["created_at"], union["updated_at"]),
                 )
+            relations_after = {
+                (str(row["child_id"]), str(row["parent_id"])): row
+                for row in item.get("relations_after", [])
+            }
             for row in payload.get("relations", []):
-                conn.execute(
-                    """INSERT INTO parent_child (child_id, parent_id, union_id, relation_type, created_at)
-                       VALUES (?, ?, ?, ?, ?);""",
-                    (row["child_id"], row["parent_id"], row["union_id"], row["relation_type"], row["created_at"]),
-                )
+                key = (str(row["child_id"]), str(row["parent_id"]))
+                live = conn.execute(
+                    "SELECT * FROM parent_child WHERE child_id = ? AND parent_id = ?;", key
+                ).fetchone()
+                expected = relations_after.get(key)
+                if (dict(live) if live is not None else None) != expected:
+                    raise ConflictError(
+                        "Egy szülő–gyermek kapcsolat időközben megváltozott; a visszaállítás nem írhatja felül.",
+                        code="RESTORE_RELATION_CONFLICT",
+                    )
+                if live is None:
+                    conn.execute(
+                        """INSERT INTO parent_child (child_id, parent_id, union_id, relation_type, created_at)
+                           VALUES (?, ?, ?, ?, ?);""",
+                        (row["child_id"], row["parent_id"], row["union_id"], row["relation_type"], row["created_at"]),
+                    )
+                else:
+                    conn.execute(
+                        """UPDATE parent_child SET union_id = ?, relation_type = ?, created_at = ?
+                           WHERE child_id = ? AND parent_id = ?;""",
+                        (row["union_id"], row["relation_type"], row["created_at"], row["child_id"], row["parent_id"]),
+                    )
+            slots_after = {str(row["id"]): row for row in item.get("unknown_parent_slots_after", [])}
             for row in payload.get("unknown_parent_slots", []):
-                conn.execute(
-                    """INSERT INTO unknown_parent_slots (id, child_id, union_id, relation_type, created_at)
-                       VALUES (?, ?, ?, ?, ?);""",
-                    (row["id"], row["child_id"], row["union_id"], row["relation_type"], row["created_at"]),
-                )
+                live = conn.execute(
+                    "SELECT * FROM unknown_parent_slots WHERE id = ?;", (row["id"],)
+                ).fetchone()
+                expected = slots_after.get(str(row["id"]))
+                if (dict(live) if live is not None else None) != expected:
+                    raise ConflictError(
+                        "Egy ismeretlen szülői hely időközben megváltozott; a visszaállítás nem írhatja felül.",
+                        code="RESTORE_UNKNOWN_SLOT_CONFLICT",
+                    )
+                if live is None:
+                    conn.execute(
+                        """INSERT INTO unknown_parent_slots (id, child_id, union_id, relation_type, created_at)
+                           VALUES (?, ?, ?, ?, ?);""",
+                        (row["id"], row["child_id"], row["union_id"], row["relation_type"], row["created_at"]),
+                    )
+                else:
+                    conn.execute(
+                        """UPDATE unknown_parent_slots SET child_id = ?, union_id = ?, relation_type = ?, created_at = ?
+                           WHERE id = ?;""",
+                        (row["child_id"], row["union_id"], row["relation_type"], row["created_at"], row["id"]),
+                    )
             for row in payload.get("person_sources", []):
                 conn.execute(
                     """INSERT INTO person_sources (person_id, source_id, citation_note, created_at)
