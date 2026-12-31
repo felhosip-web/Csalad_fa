@@ -467,23 +467,21 @@ class FamilyTreeService:
                 if union_ids else "SELECT * FROM unions WHERE 0;",
                 union_ids,
             ).fetchall()
-            after_relations = conn.execute(
-                """SELECT * FROM parent_child WHERE
-                   (child_id, parent_id) IN (
-                     SELECT child_id, parent_id FROM parent_child
-                     WHERE child_id = ? OR parent_id = ?
-                        OR union_id IN (SELECT id FROM unions WHERE partner1_id = ? OR partner2_id = ?)
-                   ) ORDER BY child_id, parent_id;""",
-                (person_id, person_id, person_id, person_id),
-            ).fetchall()
-            after_slots = conn.execute(
-                """SELECT * FROM unknown_parent_slots WHERE
-                   id IN (SELECT id FROM unknown_parent_slots
-                          WHERE child_id = ?
-                             OR union_id IN (SELECT id FROM unions WHERE partner1_id = ? OR partner2_id = ?))
-                   ORDER BY id;""",
-                (person_id, person_id, person_id),
-            ).fetchall()
+            after_relations = []
+            for before_row in relation_rows:
+                after_row = conn.execute(
+                    "SELECT * FROM parent_child WHERE child_id = ? AND parent_id = ?;",
+                    (before_row["child_id"], before_row["parent_id"]),
+                ).fetchone()
+                if after_row is not None:
+                    after_relations.append(dict(after_row))
+            after_slots = []
+            for before_row in slot_rows:
+                after_row = conn.execute(
+                    "SELECT * FROM unknown_parent_slots WHERE id = ?;", (before_row["id"],)
+                ).fetchone()
+                if after_row is not None:
+                    after_slots.append(dict(after_row))
             item["status"] = "deleted"
             item["deleted_at"] = utc_now_iso()
             item["unions_after"] = [dict(row) for row in after_rows]
