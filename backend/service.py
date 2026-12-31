@@ -434,6 +434,7 @@ class FamilyTreeService:
 
     @_workspace_synchronized
     def delete_person(self, person_id: str) -> dict[str, Any]:
+        self._recover_pending_tombstones()
         conn, repo = self._repo()
         current = self._trash_document()
         item_id = uuid.uuid4().hex
