@@ -56,6 +56,27 @@ class WorkspaceStateFileTests(unittest.TestCase):
             with self.assertRaises(WorkspaceRecoveryError):
                 ensure_workspace_state_files(root)
 
+    def test_trash_rejects_missing_or_mismatched_person_payload(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "workspace"
+            ensure_workspace_state_files(root)
+            current = read_state_file(root, "trash")
+            invalid = {
+                **current,
+                "revision": 1,
+                "items": [{
+                    "trash_item_id": "trash-1",
+                    "person_id": "person-1",
+                    "status": "deleted",
+                }],
+            }
+            with self.assertRaises(WorkspaceRecoveryError):
+                write_state_file(root, "trash", invalid, expected_revision=0)
+
+            invalid["items"][0]["payload"] = {"person": {"id": "different-person"}}
+            with self.assertRaises(WorkspaceRecoveryError):
+                write_state_file(root, "trash", invalid, expected_revision=0)
+
     def test_revision_compare_and_swap_and_unique_ids(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp) / "workspace"
