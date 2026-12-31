@@ -62,6 +62,18 @@ def _validate_document(value: Any, *, kind: str) -> dict[str, Any]:
         if not isinstance(entry_id, str) or not entry_id or entry_id in seen:
             raise WorkspaceRecoveryError(f"A {filename} bejegyzésazonosítója hiányzik vagy ismétlődik.")
         seen.add(entry_id)
+        if kind == "trash":
+            status = entry.get("status")
+            if status not in {"pending", "deleted", "restored", "permanently_deleted"}:
+                raise WorkspaceRecoveryError(f"A {filename} egyik bejegyzésének állapota érvénytelen.")
+            person_id = entry.get("person_id")
+            if not isinstance(person_id, str) or not person_id:
+                raise WorkspaceRecoveryError(f"A {filename} egyik bejegyzéséből hiányzik a személyazonosító.")
+            if status in {"pending", "deleted", "restored"}:
+                payload = entry.get("payload")
+                person = payload.get("person") if isinstance(payload, dict) else None
+                if not isinstance(person, dict) or person.get("id") != person_id:
+                    raise WorkspaceRecoveryError(f"A {filename} egyik személy-adatcsomagja hiányzik vagy érvénytelen.")
     return value
 
 
