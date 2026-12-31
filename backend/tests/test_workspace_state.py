@@ -1,0 +1,272 @@
+from __future__ import annotations
+
+import json
+from pathlib import Path
+import tempfile
+import unittest
+import zipfile
+
+from backend.package import export_ftree_package, finalize_workspace, import_ftree_package_checked, initialize_workspace
+from backend.workspace import replace_workspace
+from backend.workspace_state import (
+    TRASH_FILE,
+    UNDO_FILE,
+    ensure_workspace_state_files,
+    read_state_file,
+    write_state_file,
+)
+from backend.models import PackageError, WorkspaceRecoveryError
+from backend.service import FamilyTreeService
+import uuid
+
+
+class WorkspaceStateFileTests(unittest.TestCase):
+    def test_initialization_creates_separate_versioned_files_with_shared_workspace_id(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "workspace"
+            ensure_workspace_state_files(root)
+
+            trash = read_state_file(root, "trash")
+            undo = read_state_file(root, "undo")
+
+            self.assertEqual(trash["format"], "csaladfa-trash")
+            self.assertEqual(undo["format"], "csaladfa-undo")
+            self.assertEqual(trash["format_version"], 1)
+            self.assertEqual(undo["format_version"], 1)
+            self.assertEqual(trash["workspace_id"], undo["workspace_id"])
+            self.assertTrue((root / TRASH_FILE).is_file())
+            self.assertTrue((root / UNDO_FILE).is_file())
+
+    def test_missing_sidecar_is_recreated_using_existing_workspace_id(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "workspace"
+            ensure_workspace_state_files(root)
+            original_id = read_state_file(root, "trash")["workspace_id"]
+            (root / UNDO_FILE).unlink()
+
+            ensure_workspace_state_files(root)
+
+            self.assertEqual(read_state_file(root, "undo")["workspace_id"], original_id)
+
+    def test_corrupt_or_mismatched_sidecar_fails_closed(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "workspace"
+            ensure_workspace_state_files(root)
+            (root / TRASH_FILE).write_text("{broken", encoding="utf-8")
+            with self.assertRaises(WorkspaceRecoveryError):
+                ensure_workspace_state_files(root)
+
+    def test_revision_compare_and_swap_and_unique_ids(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "workspace"
+            ensure_workspace_state_files(root)
+            current = read_state_file(root, "undo")
+            updated = dict(current)
+            updated["revision"] = 1
+            updated["operations"] = [{"operation_id": "op-1", "operation_type": "test"}]
+            write_state_file(root, "undo", updated, expected_revision=0)
+
+            self.assertEqual(read_state_file(root, "undo")["revision"], 1)
+            with self.assertRaises(WorkspaceRecoveryError):
+                write_state_file(root, "undo", updated, expected_revision=0)
+
+            duplicate = dict(updated)
+            duplicate["revision"] = 2
+            duplicate["operations"] = [
+                {"operation_id": "same"},
+                {"operation_id": "same"},
+            ]
+            with self.assertRaises(WorkspaceRecoveryError):
+                write_state_file(root, "undo", duplicate, expected_revision=1)
+
+    def test_workspace_swap_preserves_and_restores_both_sidecars(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "active"
+            staged = Path(tmp) / "staged"
+            initialize_workspace(root)
+            initialize_workspace(staged)
+
+            trash = read_state_file(staged, "trash")
+            trash["revision"] = 1
+            trash["items"] = [{"trash_item_id": "trash-1"}]
+            write_state_file(staged, "trash", trash, expected_revision=0)
+            undo = read_state_file(staged, "undo")
+            undo["revision"] = 1
+            undo["operations"] = [{"operation_id": "undo-1"}]
+            write_state_file(staged, "undo", undo, expected_revision=0)
+            finalize_workspace(staged)
+
+            replace_workspace(root, staged)
+            self.assertEqual(read_state_file(root, "trash")["items"], [{"trash_item_id": "trash-1"}])
+            self.assertEqual(read_state_file(root, "undo")["operations"], [{"operation_id": "undo-1"}])
+
+    def test_ftree_round_trip_contains_and_restores_sidecars(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "source"
+            restored = Path(tmp) / "restored"
+            archive = Path(tmp) / "tree.ftree"
+            initialize_workspace(root)
+
+            trash = read_state_file(root, "trash")
+            trash["revision"] = 1
+            trash["items"] = [{"trash_item_id": "trash-roundtrip"}]
+            write_state_file(root, "trash", trash, expected_revision=0)
+            undo = read_state_file(root, "undo")
+            undo["revision"] = 1
+            undo["operations"] = [{"operation_id": "undo-roundtrip"}]
+            write_state_file(root, "undo", undo, expected_revision=0)
+            finalize_workspace(root)
+
+            export_ftree_package(root, archive)
+            with zipfile.ZipFile(archive) as package:
+                self.assertIn(TRASH_FILE, package.namelist())
+                self.assertIn(UNDO_FILE, package.namelist())
+
+            initialize_workspace(restored)
+            import_ftree_package_checked(archive, restored)
+            self.assertEqual(read_state_file(restored, "trash")["items"], [{"trash_item_id": "trash-roundtrip"}])
+            self.assertEqual(read_state_file(restored, "undo")["operations"], [{"operation_id": "undo-roundtrip"}])
+
+
+    def test_dangling_sidecar_symlink_is_rejected(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "workspace"
+            root.mkdir()
+            try:
+                (root / TRASH_FILE).symlink_to(root / "missing-target")
+            except OSError:
+                self.skipTest("Symlink creation is not available on this platform.")
+            with self.assertRaises(WorkspaceRecoveryError):
+                ensure_workspace_state_files(root)
+            self.assertTrue((root / TRASH_FILE).is_symlink())
+
+    def test_undo_snapshot_restores_both_sidecars_and_workspace_id(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "workspace"
+            service = FamilyTreeService(root)
+            before_trash = read_state_file(root, "trash")
+            before_undo = read_state_file(root, "undo")
+            snapshot = service._make_undo_snapshot("sidecar regression")
+            service._commit_undo(snapshot)
+
+            changed_trash = dict(before_trash)
+            changed_trash["revision"] = 1
+            changed_trash["items"] = [{"trash_item_id": "later-trash"}]
+            write_state_file(root, "trash", changed_trash, expected_revision=0)
+            changed_undo = dict(before_undo)
+            changed_undo["revision"] = 1
+            changed_undo["operations"] = [{"operation_id": "later-operation"}]
+            write_state_file(root, "undo", changed_undo, expected_revision=0)
+
+            service.undo_last_action()
+            self.assertEqual(read_state_file(root, "trash"), before_trash)
+            self.assertEqual(read_state_file(root, "undo"), before_undo)
+
+    def test_workspace_verification_rejects_mismatched_sidecar_ids(self) -> None:
+        from backend.workspace import _verify_workspace
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "workspace"
+            initialize_workspace(root)
+            undo = read_state_file(root, "undo")
+            undo["workspace_id"] = str(uuid.uuid4())
+            (root / UNDO_FILE).write_text(json.dumps(undo), encoding="utf-8")
+            with self.assertRaisesRegex(WorkspaceRecoveryError, "másik workspace-hez tartozik"):
+                _verify_workspace(root, check_checksums=False)
+
+    def test_corrupt_backup_sidecar_is_rejected_before_live_workspace_changes(self) -> None:
+        from backend.workspace import _restore_old_workspace
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "workspace"
+            transaction = root / ".workspace-txn-00000000000000000000000000000000"
+            old_dir = transaction / "old"
+            initialize_workspace(root)
+            initialize_workspace(old_dir)
+            original_trash = (root / TRASH_FILE).read_bytes()
+            (old_dir / TRASH_FILE).write_text("{broken", encoding="utf-8")
+            journal = {
+                "transaction_id": "00000000000000000000000000000000",
+                "old_present": {
+                    "family.db": True,
+                    "meta.json": True,
+                    "media": True,
+                    TRASH_FILE: True,
+                    UNDO_FILE: True,
+                },
+            }
+            with self.assertRaises(WorkspaceRecoveryError):
+                _restore_old_workspace(root, transaction, journal)
+            self.assertEqual((root / TRASH_FILE).read_bytes(), original_trash)
+            self.assertTrue((root / "family.db").is_file())
+
+    def test_revision_compare_and_swap_serializes_concurrent_writers(self) -> None:
+        import threading
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "workspace"
+            ensure_workspace_state_files(root)
+            barrier = threading.Barrier(2)
+            outcomes: list[str] = []
+
+            def update(operation_id: str) -> None:
+                document = read_state_file(root, "undo")
+                document["revision"] = 1
+                document["operations"] = [{"operation_id": operation_id}]
+                barrier.wait()
+                try:
+                    write_state_file(root, "undo", document, expected_revision=0)
+                    outcomes.append("success")
+                except WorkspaceRecoveryError:
+                    outcomes.append("conflict")
+
+            threads = [threading.Thread(target=update, args=(f"op-{i}",)) for i in range(2)]
+            for thread in threads:
+                thread.start()
+            for thread in threads:
+                thread.join(timeout=5)
+            self.assertEqual(sorted(outcomes), ["conflict", "success"])
+            self.assertEqual(read_state_file(root, "undo")["revision"], 1)
+
+    def test_recovery_journal_requires_legacy_presence_flags(self) -> None:
+        from backend.workspace import _restore_old_workspace
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "workspace"
+            transaction = root / ".workspace-txn-00000000000000000000000000000000"
+            initialize_workspace(root)
+            (transaction / "old").mkdir(parents=True)
+            journal = {
+                "transaction_id": "00000000000000000000000000000000",
+                "old_present": {"family.db": True, "media": True},
+            }
+            with self.assertRaises(WorkspaceRecoveryError):
+                _restore_old_workspace(root, transaction, journal)
+
+    def test_import_rejects_present_sidecar_without_checksum(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "source"
+            restored = Path(tmp) / "restored"
+            archive = Path(tmp) / "tree.ftree"
+            initialize_workspace(root)
+            finalize_workspace(root)
+            export_ftree_package(root, archive)
+
+            rewritten = Path(tmp) / "rewritten.ftree"
+            with zipfile.ZipFile(archive, "r") as source, zipfile.ZipFile(rewritten, "w") as target:
+                for info in source.infolist():
+                    payload = source.read(info.filename)
+                    if info.filename == "meta.json":
+                        metadata = json.loads(payload.decode("utf-8"))
+                        metadata["checksums"].pop(TRASH_FILE, None)
+                        payload = json.dumps(metadata, ensure_ascii=False).encode("utf-8")
+                    target.writestr(info, payload)
+
+            initialize_workspace(restored)
+            with self.assertRaises(PackageError) as raised:
+                import_ftree_package_checked(rewritten, restored)
+            self.assertEqual(raised.exception.code, "CHECKSUM_MISMATCH")
+
+
+if __name__ == "__main__":
+    unittest.main()
