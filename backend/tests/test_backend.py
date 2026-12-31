@@ -321,10 +321,7 @@ class SchemaAndServiceTests(unittest.TestCase):
             if row["child_id"] == child["id"] and row["parent_id"] == parent["id"]
         )
         self.assertEqual(restored_relation["union_id"], relation["union_id"])
-        self.assertEqual(
-            next(row for row in restarted.list_trash() if row["trash_item_id"] == items[0]["trash_item_id"])["status"],
-            "restored",
-        )
+        self.assertEqual(restarted.list_trash(), [])
 
     def test_interrupted_tombstone_finalize_recovers_restore_payload(self) -> None:
         person = self.service.create_person({"full_name": "Megszakított törlés"})
