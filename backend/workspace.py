@@ -272,6 +272,18 @@ def _file_sha256(path: Path) -> str:
     return digest.hexdigest()
 
 
+def _verify_workspace_sidecars(root: Path) -> None:
+    documents: dict[str, dict[str, object]] = {}
+    for kind, name in (("trash", TRASH_FILE), ("undo", UNDO_FILE)):
+        path = root / name
+        if path.is_symlink():
+            raise WorkspaceRecoveryError(f"A workspace oldalfájlja szimbolikus hivatkozás: {name}.")
+        if path.exists():
+            documents[kind] = read_state_file(root, kind)
+    if len(documents) == 2 and documents["trash"]["workspace_id"] != documents["undo"]["workspace_id"]:
+        raise WorkspaceRecoveryError("A Lomtár és az Undo másik workspace-hez tartozik.")
+
+
 def _verify_workspace(
     root: Path,
     *,
@@ -279,6 +291,7 @@ def _verify_workspace(
     require_meta: bool = True,
     check_meta: bool = True,
 ) -> None:
+    _verify_workspace_sidecars(root)
     db_path = root / "family.db"
     meta_path = root / "meta.json"
     if not db_path.is_file():
@@ -327,16 +340,6 @@ def _verify_workspace(
     if not check_checksums:
         return
 
-    state_documents: dict[str, dict[str, object]] = {}
-    for state_kind, state_name in (("trash", TRASH_FILE), ("undo", UNDO_FILE)):
-        state_path = root / state_name
-        if state_path.is_symlink():
-            raise WorkspaceRecoveryError(f"A workspace oldalfájlja szimbolikus hivatkozás: {state_name}.")
-        if state_path.exists():
-            state_documents[state_kind] = read_state_file(root, state_kind)
-    if len(state_documents) == 2:
-        if state_documents["trash"]["workspace_id"] != state_documents["undo"]["workspace_id"]:
-            raise WorkspaceRecoveryError("A Lomtár és az Undo másik workspace-hez tartozik.")
     checksums = metadata.get("checksums")
     if not isinstance(checksums, dict) or not checksums.get("family.db"):
         raise WorkspaceRecoveryError("Az aktív workspace adatbázis-checksumja hiányzik.")
@@ -430,6 +433,10 @@ def _restore_old_workspace(root: Path, transaction: Path, journal: dict[str, obj
     flags = {name: bool(flags.get(name, False)) for name in names}
     if not old_dir.is_dir():
         raise WorkspaceRecoveryError("A workspace helyreállítási mentése hiányzik.")
+
+    # Validate any present backup sidecars before touching live files. Older
+    # journals may legitimately have no sidecars.
+    _verify_workspace_sidecars(old_dir)
 
     for name in names:
         if not flags[name]:
