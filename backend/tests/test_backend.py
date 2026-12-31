@@ -354,6 +354,22 @@ class SchemaAndServiceTests(unittest.TestCase):
         restored_union = next(row for row in restarted.get_tree_snapshot()["unions"] if row["id"] == union["id"])
         self.assertEqual(restored_union["partner1_id"], person["id"])
 
+    def test_interrupted_restore_is_reconciled_before_person_edit(self) -> None:
+        person = self.service.create_person({"full_name": "Visszaállított személy"})
+        deleted = self.service.delete_person(person["id"])
+
+        with mock.patch.object(self.service, "_write_trash_items", side_effect=OSError("simulated write failure")):
+            with self.assertRaises(OSError):
+                self.service.restore_person_from_trash(deleted["trash_item_id"])
+            with self.assertRaises(OSError):
+                self.service.update_person(person["id"], {"full_name": "Új név"})
+            self.assertEqual(self.service.list_persons(), [person])
+
+        updated = self.service.update_person(person["id"], {"full_name": "Új név"})
+        restarted = FamilyTreeService(self.workspace)
+        self.assertEqual(restarted.list_trash(), [])
+        self.assertEqual(restarted.delete_person(person["id"])["deleted"], updated)
+
     def test_tombstone_restore_refuses_to_overwrite_changed_union(self) -> None:
         person = self.service.create_person({"full_name": "Törölt partner"})
         partner = self.service.create_person({"full_name": "Megmaradó partner"})

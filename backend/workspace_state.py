@@ -17,6 +17,48 @@ TRASH_FORMAT = "csaladfa-trash"
 UNDO_FORMAT = "csaladfa-undo"
 STATE_FORMAT_VERSION = 1
 
+_PERSON_TEXT_FIELDS = (
+    "id", "full_name", "birth_name", "gender", "birth_date", "death_date",
+    "avatar_path", "notes", "created_at", "updated_at",
+)
+_UNION_ROW = (
+    ("id", "partner1_id", "status", "start_date", "end_date", "notes", "created_at", "updated_at"),
+    ("partner2_id",),
+)
+_RELATION_ROW = (("child_id", "parent_id", "relation_type", "created_at"), ("union_id",))
+_SLOT_ROW = (("id", "child_id", "relation_type", "created_at"), ("union_id",))
+_PAYLOAD_ROWS = {
+    "unions_before": _UNION_ROW,
+    "relations": _RELATION_ROW,
+    "unknown_parent_slots": _SLOT_ROW,
+    "person_sources": (("person_id", "source_id", "citation_note", "created_at"), ()),
+    "gedcom_metadata": (("entity_type", "entity_id", "payload_json"), ()),
+}
+_AFTER_ROWS = {
+    "unions_after": _UNION_ROW,
+    "relations_after": _RELATION_ROW,
+    "unknown_parent_slots_after": _SLOT_ROW,
+}
+
+
+def _has_text_fields(row: Any, required: tuple[str, ...], nullable: tuple[str, ...] = ()) -> bool:
+    return (
+        isinstance(row, dict)
+        and all(isinstance(row.get(key), str) for key in required)
+        and all(key in row and isinstance(row[key], (str, type(None))) for key in nullable)
+    )
+
+
+def _validate_tombstone_rows(
+    container: dict[str, Any], schemas: dict[str, tuple[tuple[str, ...], tuple[str, ...]]]
+) -> None:
+    for key, (required, nullable) in schemas.items():
+        rows = container.get(key, [])
+        if not isinstance(rows, list) or any(
+            not _has_text_fields(row, required, nullable) for row in rows
+        ):
+            raise WorkspaceRecoveryError(f"A {TRASH_FILE} egyik {key} mezője érvénytelen.")
+
 
 def _fsync_directory(path: Path) -> None:
     if os.name == "nt":
@@ -64,7 +106,7 @@ def _validate_document(value: Any, *, kind: str) -> dict[str, Any]:
         seen.add(entry_id)
         if kind == "trash" and "status" in entry:
             status = entry.get("status")
-            if status not in {"pending", "deleted", "restored", "permanently_deleted"}:
+            if not isinstance(status, str) or status not in {"pending", "deleted", "restored", "permanently_deleted"}:
                 raise WorkspaceRecoveryError(f"A {filename} egyik bejegyzésének állapota érvénytelen.")
             person_id = entry.get("person_id")
             if not isinstance(person_id, str) or not person_id:
@@ -72,8 +114,15 @@ def _validate_document(value: Any, *, kind: str) -> dict[str, Any]:
             if status in {"pending", "deleted", "restored"}:
                 payload = entry.get("payload")
                 person = payload.get("person") if isinstance(payload, dict) else None
-                if not isinstance(person, dict) or person.get("id") != person_id:
+                if (
+                    not _has_text_fields(person, _PERSON_TEXT_FIELDS)
+                    or person["id"] != person_id
+                    or type(person.get("is_living")) not in (bool, int)
+                    or person["is_living"] not in (0, 1)
+                ):
                     raise WorkspaceRecoveryError(f"A {filename} egyik személy-adatcsomagja hiányzik vagy érvénytelen.")
+                _validate_tombstone_rows(payload, _PAYLOAD_ROWS)
+                _validate_tombstone_rows(entry, _AFTER_ROWS)
     return value
 
 

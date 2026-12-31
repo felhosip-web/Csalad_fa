@@ -77,6 +77,40 @@ class WorkspaceStateFileTests(unittest.TestCase):
             with self.assertRaises(WorkspaceRecoveryError):
                 write_state_file(root, "trash", invalid, expected_revision=0)
 
+            invalid["items"][0]["payload"]["person"]["id"] = "person-1"
+            with self.assertRaises(WorkspaceRecoveryError):
+                write_state_file(root, "trash", invalid, expected_revision=0)
+
+    def test_trash_rejects_malformed_nested_rows_on_read_and_write(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "workspace"
+            service = FamilyTreeService(root)
+            person = service.create_person({"full_name": "Teszt személy"})
+            service.delete_person(person["id"])
+            current = read_state_file(root, "trash")
+            for location, key, value in (
+                ("payload", "unions_before", {}),
+                ("payload", "relations", [None]),
+                ("payload", "unknown_parent_slots", [{"id": "slot-1"}]),
+                ("payload", "person_sources", [{"source_id": "source-1"}]),
+                ("payload", "gedcom_metadata", [{"entity_id": "person-1"}]),
+                ("item", "unions_after", [{}]),
+                ("item", "relations_after", [{"child_id": "child-1"}]),
+                ("item", "unknown_parent_slots_after", [1]),
+            ):
+                with self.subTest(key=key):
+                    invalid = json.loads(json.dumps(current))
+                    invalid["revision"] += 1
+                    item = invalid["items"][0]
+                    target = item["payload"] if location == "payload" else item
+                    target[key] = value
+                    with self.assertRaises(WorkspaceRecoveryError):
+                        write_state_file(root, "trash", invalid, expected_revision=current["revision"])
+                    (root / TRASH_FILE).write_text(json.dumps(invalid), encoding="utf-8")
+                    with self.assertRaises(WorkspaceRecoveryError):
+                        read_state_file(root, "trash")
+                    (root / TRASH_FILE).write_text(json.dumps(current), encoding="utf-8")
+
     def test_revision_compare_and_swap_and_unique_ids(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp) / "workspace"

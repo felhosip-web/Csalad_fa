@@ -319,6 +319,7 @@ class FamilyTreeService:
     @_workspace_synchronized
     def update_person(self, person_id: str, payload: dict[str, Any]) -> dict[str, Any]:
         cleaned = self._validate_person_payload(payload, partial=True)
+        self._recover_pending_tombstones()
         conn, repo = self._repo()
         try:
             existing = repo.get_person(person_id)
@@ -352,7 +353,7 @@ class FamilyTreeService:
         )
 
     def _recover_pending_tombstones(self) -> None:
-        """Resolve an interrupted delete using the live SQLite row as the commit marker."""
+        """Reconcile interrupted deletes and restores against the live SQLite rows."""
         current = self._trash_document()
         changed = False
         items: list[dict[str, Any]] = []
@@ -720,6 +721,7 @@ class FamilyTreeService:
 
     @_workspace_synchronized
     def upload_person_avatar(self, person_id: str, raw_bytes: bytes) -> dict[str, Any]:
+        self._recover_pending_tombstones()
         conn, repo = self._repo()
         saved_path = ""
         try:
@@ -748,6 +750,7 @@ class FamilyTreeService:
 
     @_workspace_synchronized
     def remove_person_avatar(self, person_id: str) -> dict[str, Any]:
+        self._recover_pending_tombstones()
         conn, repo = self._repo()
         try:
             existing = repo.get_person(person_id)
@@ -1580,6 +1583,7 @@ class FamilyTreeService:
 
             # GEDCOM replaces the live genealogy but remains in the same workspace:
             # keep the persistent trash/undo identity and history across the import.
+            self._recover_pending_tombstones()
             for state_name in (TRASH_FILE, UNDO_FILE):
                 source_state = self.workspace_dir / state_name
                 if source_state.is_file() and not source_state.is_symlink():
