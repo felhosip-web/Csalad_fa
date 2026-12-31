@@ -349,8 +349,8 @@ class SchemaAndServiceTests(unittest.TestCase):
         deleted = self.service.delete_person(person["id"])
         raw = (
             GEDCOM_HEADER
-            + "0 @I1@ INDI\\n1 NAME Importált /Személy/\\n"
-            + "0 TRLR\\n"
+            + "0 @I1@ INDI\n1 NAME Importált /Személy/\n"
+            + "0 TRLR\n"
         ).encode("utf-8")
         self.service.import_gedcom(raw)
         items = self.service.list_trash()
