@@ -371,10 +371,36 @@ class FamilyTreeService:
                         # SQLite did not commit the delete; discard the prepared payload.
                         changed = True
                         continue
+                    payload = item.get("payload", {})
+                    unions_before = payload.get("unions_before", [])
+                    union_ids = [str(row["id"]) for row in unions_before]
+                    unions_after = conn.execute(
+                        f"SELECT * FROM unions WHERE id IN ({','.join('?' for _ in union_ids)}) ORDER BY id;"
+                        if union_ids else "SELECT * FROM unions WHERE 0;",
+                        union_ids,
+                    ).fetchall()
+                    relations_after = []
+                    for row in payload.get("relations", []):
+                        live_relation = conn.execute(
+                            "SELECT * FROM parent_child WHERE child_id = ? AND parent_id = ?;",
+                            (row["child_id"], row["parent_id"]),
+                        ).fetchone()
+                        if live_relation is not None:
+                            relations_after.append(dict(live_relation))
+                    slots_after = []
+                    for row in payload.get("unknown_parent_slots", []):
+                        live_slot = conn.execute(
+                            "SELECT * FROM unknown_parent_slots WHERE id = ?;", (row["id"],)
+                        ).fetchone()
+                        if live_slot is not None:
+                            slots_after.append(dict(live_slot))
                     item = {
                         **item,
                         "status": "deleted",
                         "deleted_at": item.get("prepared_at", utc_now_iso()),
+                        "unions_after": [dict(row) for row in unions_after],
+                        "relations_after": relations_after,
+                        "unknown_parent_slots_after": slots_after,
                     }
                     items.append(item)
                     changed = True
