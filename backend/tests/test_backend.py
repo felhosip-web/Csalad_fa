@@ -326,6 +326,37 @@ class SchemaAndServiceTests(unittest.TestCase):
             "restored",
         )
 
+    def test_interrupted_tombstone_finalize_recovers_restore_payload(self) -> None:
+        person = self.service.create_person({"full_name": "Megszakított törlés"})
+        partner = self.service.create_person({"full_name": "Túlélő partner"})
+        union = self.service.create_union({
+            "partner1_id": person["id"],
+            "partner2_id": partner["id"],
+            "status": "married",
+        })
+        original_write = self.service._write_trash_items
+        calls = 0
+
+        def fail_after_database_delete(current, items):
+            nonlocal calls
+            calls += 1
+            if calls == 2:
+                raise OSError("simulated sidecar finalize failure")
+            return original_write(current, items)
+
+        with mock.patch.object(self.service, "_write_trash_items", side_effect=fail_after_database_delete):
+            with self.assertRaises(OSError):
+                self.service.delete_person(person["id"])
+
+        restarted = FamilyTreeService(self.workspace)
+        items = restarted.list_trash()
+        self.assertEqual(len(items), 1)
+        self.assertEqual(items[0]["status"], "deleted")
+        restored = restarted.restore_person_from_trash(items[0]["trash_item_id"])
+        self.assertEqual(restored["restored_person_id"], person["id"])
+        restored_union = next(row for row in restarted.get_tree_snapshot()["unions"] if row["id"] == union["id"])
+        self.assertEqual(restored_union["partner1_id"], person["id"])
+
     def test_tombstone_restore_refuses_to_overwrite_changed_union(self) -> None:
         person = self.service.create_person({"full_name": "Törölt partner"})
         partner = self.service.create_person({"full_name": "Megmaradó partner"})
