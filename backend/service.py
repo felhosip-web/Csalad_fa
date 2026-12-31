@@ -10,6 +10,7 @@ from pathlib import Path
 import sqlite3
 import shutil
 import tempfile
+import uuid
 from typing import Any
 
 from .cloud_storage import BackblazeB2Storage
@@ -52,7 +53,7 @@ from .validators import (
     validate_union_status,
 )
 from .workspace import replace_workspace, workspace_operation
-from .workspace_state import TRASH_FILE, UNDO_FILE
+from .workspace_state import TRASH_FILE, UNDO_FILE, read_state_file, write_state_file
 
 
 @dataclass
@@ -339,21 +340,261 @@ class FamilyTreeService:
         finally:
             conn.close()
 
+    def _trash_document(self) -> dict[str, Any]:
+        return read_state_file(self.workspace_dir, "trash")
+
+    def _write_trash_items(self, current: dict[str, Any], items: list[dict[str, Any]]) -> dict[str, Any]:
+        updated = {**current, "revision": current["revision"] + 1, "items": items}
+        return write_state_file(
+            self.workspace_dir, "trash", updated, expected_revision=current["revision"]
+        )
+
+    def _recover_pending_tombstones(self) -> None:
+        """Resolve an interrupted delete using the live SQLite row as the commit marker."""
+        current = self._trash_document()
+        changed = False
+        items: list[dict[str, Any]] = []
+        conn, _repo = self._repo()
+        try:
+            for item in current["items"]:
+                if item.get("status") != "pending":
+                    items.append(item)
+                    continue
+                exists = conn.execute(
+                    "SELECT 1 FROM persons WHERE id = ?;", (item["person_id"],)
+                ).fetchone() is not None
+                if exists:
+                    # SQLite did not commit the delete; discard the prepared payload.
+                    changed = True
+                    continue
+                item = {**item, "status": "deleted", "deleted_at": item.get("prepared_at", utc_now_iso())}
+                items.append(item)
+                changed = True
+        finally:
+            conn.close()
+        if changed:
+            self._write_trash_items(current, items)
+
+    @_workspace_synchronized
+    def list_trash(self) -> list[dict[str, Any]]:
+        self._recover_pending_tombstones()
+        return [
+            item for item in self._trash_document()["items"]
+            if item.get("status") == "deleted"
+        ]
+
     @_workspace_synchronized
     def delete_person(self, person_id: str) -> dict[str, Any]:
         conn, repo = self._repo()
+        current = self._trash_document()
+        item_id = uuid.uuid4().hex
         try:
             existing = repo.get_person(person_id)
+            if any(
+                item.get("person_id") == person_id and item.get("status") == "deleted"
+                for item in current["items"]
+            ):
+                raise ConflictError(
+                    "Ehhez a személyazonosítóhoz már tartozik törlési előzmény.",
+                    code="PERSON_TOMBSTONE_EXISTS",
+                )
+
+            union_rows = conn.execute(
+                "SELECT * FROM unions WHERE partner1_id = ? OR partner2_id = ? ORDER BY id;",
+                (person_id, person_id),
+            ).fetchall()
+            union_ids = [str(row["id"]) for row in union_rows]
+            relation_rows = conn.execute(
+                """SELECT * FROM parent_child
+                   WHERE child_id = ? OR parent_id = ?
+                      OR union_id IN (SELECT id FROM unions WHERE partner1_id = ? OR partner2_id = ?)
+                   ORDER BY child_id, parent_id;""",
+                (person_id, person_id, person_id, person_id),
+            ).fetchall()
+            slot_rows = conn.execute(
+                """SELECT * FROM unknown_parent_slots
+                   WHERE child_id = ?
+                      OR union_id IN (SELECT id FROM unions WHERE partner1_id = ? OR partner2_id = ?)
+                   ORDER BY id;""",
+                (person_id, person_id, person_id),
+            ).fetchall()
+            source_rows = conn.execute(
+                "SELECT * FROM person_sources WHERE person_id = ? ORDER BY source_id;",
+                (person_id,),
+            ).fetchall()
+            metadata_rows = conn.execute(
+                """SELECT entity_type, entity_id, payload_json FROM gedcom_metadata
+                   WHERE (entity_type = 'person' AND entity_id = ?)
+                      OR (entity_type = 'union' AND entity_id IN
+                          (SELECT id FROM unions WHERE partner1_id = ? OR partner2_id = ?))
+                   ORDER BY entity_type, entity_id;""",
+                (person_id, person_id, person_id),
+            ).fetchall()
+
+            payload = {
+                "person": existing.to_dict(),
+                "unions_before": [dict(row) for row in union_rows],
+                "relations": [dict(row) for row in relation_rows],
+                "unknown_parent_slots": [dict(row) for row in slot_rows],
+                "person_sources": [dict(row) for row in source_rows],
+                "gedcom_metadata": [dict(row) for row in metadata_rows],
+            }
+            prepared_at = utc_now_iso()
+            item = {
+                "trash_item_id": item_id,
+                "person_id": person_id,
+                "status": "pending",
+                "prepared_at": prepared_at,
+                "payload": payload,
+            }
             self._push_undo(
-                f"Személy törlése: {existing.full_name}",
+                f"Személy Lomtárba helyezése: {existing.full_name}",
                 media_paths=[existing.avatar_path] if existing.avatar_path else None,
             )
-            deleted = repo.delete_person(person_id)
+            self._write_trash_items(current, [*current["items"], item])
+
+            try:
+                deleted = repo.delete_person(person_id)
+            except Exception:
+                # The pending entry is safe to remove if SQLite still contains the person.
+                latest = self._trash_document()
+                remaining = [row for row in latest["items"] if row["trash_item_id"] != item_id]
+                self._write_trash_items(latest, remaining)
+                raise
+
+            after_rows = conn.execute(
+                f"SELECT * FROM unions WHERE id IN ({','.join('?' for _ in union_ids)}) ORDER BY id;"
+                if union_ids else "SELECT * FROM unions WHERE 0;",
+                union_ids,
+            ).fetchall()
+            item["status"] = "deleted"
+            item["deleted_at"] = utc_now_iso()
+            item["unions_after"] = [dict(row) for row in after_rows]
+            latest = self._trash_document()
+            latest_items = [
+                item if row["trash_item_id"] == item_id else row
+                for row in latest["items"]
+            ]
+            self._write_trash_items(latest, latest_items)
+            return {"deleted": deleted.to_dict(), "trash_item_id": item_id}
         finally:
             conn.close()
-        if deleted.avatar_path:
-            delete_media_file(self.workspace_dir, deleted.avatar_path)
-        return {"deleted": deleted.to_dict()}
+
+    @_workspace_synchronized
+    def restore_person_from_trash(self, trash_item_id: str) -> dict[str, Any]:
+        self._recover_pending_tombstones()
+        current = self._trash_document()
+        item = next(
+            (row for row in current["items"]
+             if row["trash_item_id"] == trash_item_id and row.get("status") == "deleted"),
+            None,
+        )
+        if item is None:
+            raise NotFoundError("A kiválasztott Lomtár-bejegyzés nem található.")
+        payload = item.get("payload")
+        if not isinstance(payload, dict) or not isinstance(payload.get("person"), dict):
+            raise ValidationError("A Lomtár-bejegyzés adatszerkezete sérült.", code="INVALID_TRASH_PAYLOAD")
+
+        conn, _repo = self._repo()
+        try:
+            conn.execute("BEGIN IMMEDIATE;")
+            person = payload["person"]
+            person_id = str(person["id"])
+            if conn.execute("SELECT 1 FROM persons WHERE id = ?;", (person_id,)).fetchone():
+                raise ConflictError("A személy azonosítója már használatban van.", code="RESTORE_PERSON_ID_CONFLICT")
+
+            before_unions = payload.get("unions_before", [])
+            after_unions = item.get("unions_after", [])
+            after_by_id = {str(row["id"]): row for row in after_unions}
+            for old_union in before_unions:
+                union_id = str(old_union["id"])
+                live = conn.execute("SELECT * FROM unions WHERE id = ?;", (union_id,)).fetchone()
+                expected = after_by_id.get(union_id)
+                if (dict(live) if live is not None else None) != expected:
+                    raise ConflictError(
+                        "Egy érintett párkapcsolat időközben megváltozott; a visszaállítás nem írhatja felül.",
+                        code="RESTORE_UNION_CONFLICT",
+                    )
+
+            for row in payload.get("relations", []):
+                for endpoint in (str(row["child_id"]), str(row["parent_id"])):
+                    if endpoint != person_id and not conn.execute(
+                        "SELECT 1 FROM persons WHERE id = ?;", (endpoint,)
+                    ).fetchone():
+                        raise ConflictError(
+                            "Egy kapcsolódó személy már nem található; a teljes visszaállítás nem biztonságos.",
+                            code="RESTORE_DEPENDENCY_MISSING",
+                        )
+            for row in payload.get("person_sources", []):
+                if not conn.execute(
+                    "SELECT 1 FROM sources WHERE id = ?;", (row["source_id"],)
+                ).fetchone():
+                    raise ConflictError(
+                        "Egy hivatkozott forrás már nem található; előbb állítsd helyre a forrást.",
+                        code="RESTORE_SOURCE_MISSING",
+                    )
+
+            conn.execute(
+                """INSERT INTO persons
+                   (id, full_name, birth_name, gender, birth_date, death_date, is_living,
+                    avatar_path, notes, created_at, updated_at)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);""",
+                (person["id"], person["full_name"], person["birth_name"], person["gender"],
+                 person["birth_date"], person["death_date"], 1 if person["is_living"] else 0,
+                 person["avatar_path"], person["notes"], person["created_at"], person["updated_at"]),
+            )
+            for union in before_unions:
+                conn.execute(
+                    """INSERT INTO unions
+                       (id, partner1_id, partner2_id, status, start_date, end_date, notes, created_at, updated_at)
+                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                       ON CONFLICT(id) DO UPDATE SET
+                         partner1_id=excluded.partner1_id, partner2_id=excluded.partner2_id,
+                         status=excluded.status, start_date=excluded.start_date, end_date=excluded.end_date,
+                         notes=excluded.notes, created_at=excluded.created_at, updated_at=excluded.updated_at;""",
+                    (union["id"], union["partner1_id"], union["partner2_id"], union["status"],
+                     union["start_date"], union["end_date"], union["notes"], union["created_at"], union["updated_at"]),
+                )
+            for row in payload.get("relations", []):
+                conn.execute(
+                    """INSERT INTO parent_child (child_id, parent_id, union_id, relation_type, created_at)
+                       VALUES (?, ?, ?, ?, ?);""",
+                    (row["child_id"], row["parent_id"], row["union_id"], row["relation_type"], row["created_at"]),
+                )
+            for row in payload.get("unknown_parent_slots", []):
+                conn.execute(
+                    """INSERT INTO unknown_parent_slots (id, child_id, union_id, relation_type, created_at)
+                       VALUES (?, ?, ?, ?, ?);""",
+                    (row["id"], row["child_id"], row["union_id"], row["relation_type"], row["created_at"]),
+                )
+            for row in payload.get("person_sources", []):
+                conn.execute(
+                    """INSERT INTO person_sources (person_id, source_id, citation_note, created_at)
+                       VALUES (?, ?, ?, ?);""",
+                    (row["person_id"], row["source_id"], row["citation_note"], row["created_at"]),
+                )
+            for row in payload.get("gedcom_metadata", []):
+                conn.execute(
+                    """INSERT INTO gedcom_metadata (entity_type, entity_id, payload_json)
+                       VALUES (?, ?, ?) ON CONFLICT(entity_type, entity_id)
+                       DO UPDATE SET payload_json=excluded.payload_json;""",
+                    (row["entity_type"], row["entity_id"], row["payload_json"]),
+                )
+            conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
+        finally:
+            conn.close()
+
+        latest = self._trash_document()
+        latest_items = [
+            {**row, "status": "restored", "restored_at": utc_now_iso()}
+            if row["trash_item_id"] == trash_item_id else row
+            for row in latest["items"]
+        ]
+        self._write_trash_items(latest, latest_items)
+        return {"restored_person_id": person_id, "message": "A személy és a megőrzött kapcsolatai visszaálltak."}
 
     @_workspace_synchronized
     def upload_person_avatar(self, person_id: str, raw_bytes: bytes) -> dict[str, Any]:
