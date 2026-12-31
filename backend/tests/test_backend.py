@@ -326,6 +326,37 @@ class SchemaAndServiceTests(unittest.TestCase):
             "restored",
         )
 
+    def test_tombstone_restore_refuses_to_overwrite_changed_union(self) -> None:
+        person = self.service.create_person({"full_name": "Törölt partner"})
+        partner = self.service.create_person({"full_name": "Megmaradó partner"})
+        union = self.service.create_union({
+            "partner1_id": person["id"],
+            "partner2_id": partner["id"],
+            "status": "married",
+        })
+        deleted = self.service.delete_person(person["id"])
+        self.service.update_union(union["id"], {"status": "separated"})
+        with self.assertRaises(ConflictError) as ctx:
+            self.service.restore_person_from_trash(deleted["trash_item_id"])
+        self.assertEqual(ctx.exception.code, "RESTORE_UNION_CONFLICT")
+        self.assertNotIn(
+            person["id"],
+            {row["id"] for row in self.service.get_tree_snapshot()["persons"]},
+        )
+
+    def test_gedcom_import_preserves_existing_trash_sidecar(self) -> None:
+        person = self.service.create_person({"full_name": "GEDCOM előtt törölt személy"})
+        deleted = self.service.delete_person(person["id"])
+        raw = (
+            GEDCOM_HEADER
+            + "0 @I1@ INDI\\n1 NAME Importált /Személy/\\n"
+            + "0 TRLR\\n"
+        ).encode("utf-8")
+        self.service.import_gedcom(raw)
+        items = self.service.list_trash()
+        self.assertEqual([row["trash_item_id"] for row in items], [deleted["trash_item_id"]])
+        self.assertEqual(self.service.restore_person_from_trash(deleted["trash_item_id"])["restored_person_id"], person["id"])
+
     def test_foreign_keys_and_schema_version(self) -> None:
         conn = connect_sqlite(self.workspace / "family.db")
         try:
