@@ -103,6 +103,8 @@ class FamilyTreeService:
             self.db_path = initialize_workspace(self.workspace_dir)
         self.b2_storage = BackblazeB2Storage(self.workspace_dir)
         self._undo_stack: list[_UndoSnapshot] = []
+        with workspace_operation(self.workspace_dir):
+            self._recover_pending_tombstones()
 
     def _repo(self) -> tuple[Any, FamilyRepository]:
         conn = connect_sqlite(self.db_path)
@@ -357,19 +359,40 @@ class FamilyTreeService:
         conn, _repo = self._repo()
         try:
             for item in current["items"]:
-                if item.get("status") != "pending":
+                status = item.get("status")
+                if status not in {"pending", "deleted"}:
                     items.append(item)
                     continue
-                exists = conn.execute(
-                    "SELECT 1 FROM persons WHERE id = ?;", (item["person_id"],)
-                ).fetchone() is not None
-                if exists:
-                    # SQLite did not commit the delete; discard the prepared payload.
+                live = conn.execute(
+                    "SELECT * FROM persons WHERE id = ?;", (item["person_id"],)
+                ).fetchone()
+                if status == "pending":
+                    if live is not None:
+                        # SQLite did not commit the delete; discard the prepared payload.
+                        changed = True
+                        continue
+                    item = {
+                        **item,
+                        "status": "deleted",
+                        "deleted_at": item.get("prepared_at", utc_now_iso()),
+                    }
+                    items.append(item)
                     changed = True
                     continue
-                item = {**item, "status": "deleted", "deleted_at": item.get("prepared_at", utc_now_iso())}
+                # A restore can commit SQLite immediately before a process crash and
+                # before the sidecar status update. Reconcile only an exact payload match.
+                saved_person = item.get("payload", {}).get("person", {})
+                if live is not None and saved_person and all(
+                    live[key] == saved_person[key]
+                    for key in (
+                        "id", "full_name", "birth_name", "gender", "birth_date",
+                        "death_date", "is_living", "avatar_path", "notes",
+                        "created_at", "updated_at",
+                    )
+                ):
+                    item = {**item, "status": "restored", "restored_at": utc_now_iso()}
+                    changed = True
                 items.append(item)
-                changed = True
         finally:
             conn.close()
         if changed:
