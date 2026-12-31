@@ -171,8 +171,34 @@ class WorkspaceStateFileTests(unittest.TestCase):
             undo = read_state_file(root, "undo")
             undo["workspace_id"] = str(uuid.uuid4())
             (root / UNDO_FILE).write_text(json.dumps(undo), encoding="utf-8")
+            with self.assertRaisesRegex(WorkspaceRecoveryError, "másik workspace-hez tartozik"):
+                _verify_workspace(root, check_checksums=False)
+
+    def test_corrupt_backup_sidecar_is_rejected_before_live_workspace_changes(self) -> None:
+        from backend.workspace import _restore_old_workspace
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "workspace"
+            transaction = root / ".workspace-txn-00000000000000000000000000000000"
+            old_dir = transaction / "old"
+            initialize_workspace(root)
+            initialize_workspace(old_dir)
+            original_trash = (root / TRASH_FILE).read_bytes()
+            (old_dir / TRASH_FILE).write_text("{broken", encoding="utf-8")
+            journal = {
+                "transaction_id": "00000000000000000000000000000000",
+                "old_present": {
+                    "family.db": True,
+                    "meta.json": True,
+                    "media": True,
+                    TRASH_FILE: True,
+                    UNDO_FILE: True,
+                },
+            }
             with self.assertRaises(WorkspaceRecoveryError):
-                _verify_workspace(root, check_checksums=True)
+                _restore_old_workspace(root, transaction, journal)
+            self.assertEqual((root / TRASH_FILE).read_bytes(), original_trash)
+            self.assertTrue((root / "family.db").is_file())
 
     def test_revision_compare_and_swap_serializes_concurrent_writers(self) -> None:
         import threading
