@@ -280,6 +280,52 @@ class SchemaAndServiceTests(unittest.TestCase):
         finally:
             conn.close()
 
+    def test_person_delete_persists_tombstone_and_restores_relationships(self) -> None:
+        parent = self.service.create_person({"full_name": "Lomtárba kerülő szülő"})
+        partner = self.service.create_person({"full_name": "Megmaradó partner"})
+        child = self.service.create_person({"full_name": "Megmaradó gyermek"})
+        union = self.service.create_union({
+            "partner1_id": parent["id"],
+            "partner2_id": partner["id"],
+            "status": "married",
+        })
+        relation = self.service.add_parent_child({
+            "child_id": child["id"],
+            "parent_id": parent["id"],
+            "union_id": union["id"],
+            "relation_type": "biological",
+        })
+
+        deleted = self.service.delete_person(parent["id"])
+        self.assertEqual(deleted["deleted"]["id"], parent["id"])
+        self.assertNotIn(parent["id"], {row["id"] for row in self.service.get_tree_snapshot()["persons"]})
+        items = self.service.list_trash()
+        self.assertEqual(len(items), 1)
+        self.assertEqual(items[0]["person_id"], parent["id"])
+        self.assertEqual(items[0]["status"], "deleted")
+
+        # The sidecar, not the process-local undo stack, is the source of truth.
+        restarted = FamilyTreeService(self.workspace)
+        persisted = restarted.list_trash()
+        self.assertEqual(persisted[0]["trash_item_id"], items[0]["trash_item_id"])
+        restored = restarted.restore_person_from_trash(items[0]["trash_item_id"])
+        self.assertEqual(restored["restored_person_id"], parent["id"])
+
+        snapshot = restarted.get_tree_snapshot()
+        self.assertIn(parent["id"], {row["id"] for row in snapshot["persons"]})
+        restored_union = next(row for row in snapshot["unions"] if row["id"] == union["id"])
+        self.assertEqual(restored_union["partner1_id"], parent["id"])
+        self.assertEqual(restored_union["partner2_id"], partner["id"])
+        restored_relation = next(
+            row for row in snapshot["parent_child"]
+            if row["child_id"] == child["id"] and row["parent_id"] == parent["id"]
+        )
+        self.assertEqual(restored_relation["union_id"], relation["union_id"])
+        self.assertEqual(
+            next(row for row in restarted.list_trash() if row["trash_item_id"] == items[0]["trash_item_id"])["status"],
+            "restored",
+        )
+
     def test_foreign_keys_and_schema_version(self) -> None:
         conn = connect_sqlite(self.workspace / "family.db")
         try:
