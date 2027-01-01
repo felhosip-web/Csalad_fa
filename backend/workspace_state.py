@@ -217,6 +217,10 @@ def read_state_file(
                 "status": "quarantined",
                 "quarantine_reason": str(exc),
                 "quarantine_at": datetime.now(timezone.utc).isoformat(),
+                "quarantine_previous_status": (
+                    raw_mapping.get("status")
+                    if isinstance(raw_mapping.get("status"), str) else "invalid"
+                ),
                 "quarantine_original_entry": raw_item,
                 "_quarantine_pending": True,
             }

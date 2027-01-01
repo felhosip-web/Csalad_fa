@@ -1676,22 +1676,28 @@ class FamilyTreeService:
             str(row["person_id"]) for row in trash_items
             if row.get("status") != "permanently_deleted" and row.get("person_id")
         }
+        def retained_tombstone_payload(row: Any) -> dict[str, Any]:
+            if not isinstance(row, dict):
+                return {}
+            payload = row.get("payload")
+            if isinstance(payload, dict):
+                return payload
+            original = row.get("quarantine_original_entry")
+            original_payload = original.get("payload") if isinstance(original, dict) else None
+            return original_payload if isinstance(original_payload, dict) else {}
+
         reserved_union_ids = {
             str(union["id"])
             for row in trash_items if isinstance(row, dict)
-            and row.get("status") not in {"permanently_deleted", "quarantined"}
-            for union in (
-                row.get("payload") if isinstance(row.get("payload"), dict) else {}
-            ).get("unions_before", [])
+            and row.get("status") != "permanently_deleted"
+            for union in retained_tombstone_payload(row).get("unions_before", [])
             if isinstance(union, dict) and union.get("id")
         }
         reserved_source_ids = {
             str(link["source_id"])
             for row in trash_items if isinstance(row, dict)
-            and row.get("status") not in {"permanently_deleted", "quarantined"}
-            for link in (
-                row.get("payload") if isinstance(row.get("payload"), dict) else {}
-            ).get("person_sources", [])
+            and row.get("status") != "permanently_deleted"
+            for link in retained_tombstone_payload(row).get("person_sources", [])
             if isinstance(link, dict) and link.get("source_id")
         }
 
