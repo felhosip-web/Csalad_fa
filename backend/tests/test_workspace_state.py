@@ -134,6 +134,49 @@ class WorkspaceStateFileTests(unittest.TestCase):
             with self.assertRaises(WorkspaceRecoveryError):
                 write_state_file(root, "undo", duplicate, expected_revision=1)
 
+    def test_undo_generation_is_backward_compatible_and_cannot_decrease(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "workspace"
+            ensure_workspace_state_files(root)
+            undo_path = root / UNDO_FILE
+            legacy = read_state_file(root, "undo")
+            legacy.pop("undo_generation")
+            undo_path.write_text(json.dumps(legacy), encoding="utf-8")
+
+            # Existing v1 sidecars without the new field are interpreted as
+            # generation zero and are upgraded on their next atomic write.
+            current = read_state_file(root, "undo")
+            self.assertEqual(current["undo_generation"], 0)
+            advanced = {
+                **current,
+                "revision": current["revision"] + 1,
+                "undo_generation": 1,
+            }
+            write_state_file(root, "undo", advanced, expected_revision=current["revision"])
+            self.assertEqual(read_state_file(root, "undo")["undo_generation"], 1)
+
+            downgrade = {
+                **advanced,
+                "revision": advanced["revision"] + 1,
+                "undo_generation": 0,
+            }
+            with self.assertRaisesRegex(WorkspaceRecoveryError, "nem csökkenthető"):
+                write_state_file(root, "undo", downgrade, expected_revision=advanced["revision"])
+
+    def test_new_undo_snapshots_remain_usable_after_generation_advance(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "workspace"
+            service = FamilyTreeService(root)
+            self.assertEqual(service._advance_undo_generation(), 1)
+            person = service.create_person({"full_name": "Generáció után felvett személy"})
+            service.update_person(person["id"], {"full_name": "Módosított név"})
+
+            service.undo_last_action()
+
+            restored = service.get_person_bundle(person["id"])["person"]
+            self.assertEqual(restored["full_name"], "Generáció után felvett személy")
+            self.assertEqual(read_state_file(root, "undo")["undo_generation"], 1)
+
     def test_workspace_swap_preserves_and_restores_both_sidecars(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp) / "active"
