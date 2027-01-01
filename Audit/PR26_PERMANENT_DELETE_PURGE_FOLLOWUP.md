@@ -6,7 +6,7 @@
 **Vizsgált alap:** `main`, a PR #30 merge commitja: `16aaf8c942b1d1b0d2005ca9134a84a8b1fbced2`  
 **Korábbi specifikáció:** `Audit/TOMBSTONE_TRASH_UNDO_DESIGN_AUDIT.md`  
 **Hatókör:** egyetlen Lomtár-bejegyzés végleges törlése, teljes Lomtár ürítése, karantén elkülönítése, médiafelszabadítás, Undo-visszaállítási kockázat, crash recovery, API-szerződés  
-**Módosítás:** dokumentáció בלבד; alkalmazáskódot nem módosít, tesztet nem futtat.
+**Módosítás:** kizárólag dokumentációs módosítás; alkalmazáskódot nem módosít, tesztet nem futtat.
 
 ---
 
