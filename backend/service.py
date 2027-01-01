@@ -29,6 +29,7 @@ from .models import (
     Person,
     UnionRecord,
     ValidationError,
+    WorkspaceRecoveryError,
     WorkspaceSwapError,
 )
 from .package import (
@@ -1666,6 +1667,17 @@ class FamilyTreeService:
                     "citations": {
                         source_ids.get(source_id, source_id): citation
                         for source_id, citation in value.get("citations", {}).items()
+                    },
+                    # Preserve original family XREFs while remapping parser
+                    # person IDs to the newly allocated workspace identities.
+                    "relation_only_family_parents": {
+                        family_xref: [
+                            person_ids.get(parent_id, parent_id)
+                            for parent_id in parent_ids
+                        ]
+                        for family_xref, parent_ids in value.get(
+                            "relation_only_family_parents", {}
+                        ).items()
                     },
                 }
                 for key, value in parsed.metadata.get("person", {}).items()

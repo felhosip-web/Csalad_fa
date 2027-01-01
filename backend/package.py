@@ -354,6 +354,21 @@ def export_ftree_package(workspace_dir: Path, output_path: Path) -> Path:
             }
 
             media_root = (workspace_dir / "media").resolve()
+            # Tombstone portraits are mandatory backup content even when the
+            # entire media directory has disappeared. Validate them before
+            # touching/replacing the destination archive.
+            for rel in sorted(tombstone_media):
+                candidate = (workspace_dir / rel).resolve()
+                if (
+                    "\\" in rel
+                    or not rel.startswith("media/")
+                    or not candidate.is_relative_to(media_root)
+                    or not candidate.is_file()
+                ):
+                    raise PackageError(
+                        "A Lomtárban megőrzött portrékép hiányzik a munkaterületről.",
+                        code="MISSING_TOMBSTONE_MEDIA",
+                    )
             if media_root.is_dir():
                 for rel in sorted(referenced_media):
                     if "\\" in rel or not rel.startswith("media/"):
