@@ -852,7 +852,7 @@ class SchemaAndServiceTests(unittest.TestCase):
         raw = (
             GEDCOM_HEADER
             + "0 @I1@ INDI\n1 NAME Új /Személy/\n"
-            + "0 TRLR\\n"
+            + "0 TRLR\n"
         ).encode("utf-8")
         self.service.import_gedcom(raw)
         self.assertTrue((self.workspace / avatar_path).is_file())
