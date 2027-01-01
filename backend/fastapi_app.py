@@ -202,6 +202,21 @@ def delete_person(person_id: str) -> dict[str, Any]:
     return service.delete_person(person_id)
 
 
+@app.get("/api/trash")
+def list_trash() -> dict[str, Any]:
+    return {"items": service.list_trash()}
+
+
+@app.get("/api/trash/quarantine")
+def list_quarantined_trash() -> dict[str, Any]:
+    return {"items": service.list_quarantined_trash()}
+
+
+@app.post("/api/trash/{trash_item_id}/restore")
+def restore_person_from_trash(trash_item_id: str) -> dict[str, Any]:
+    return service.restore_person_from_trash(trash_item_id)
+
+
 @app.post("/api/persons/{person_id}/quick-parent", status_code=201)
 def quick_parent(person_id: str, payload: dict[str, Any] = Body(...)) -> dict[str, Any]:
     return service.quick_add_parent(person_id, payload)

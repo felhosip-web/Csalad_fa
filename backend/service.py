@@ -10,6 +10,7 @@ from pathlib import Path
 import sqlite3
 import shutil
 import tempfile
+import uuid
 from typing import Any
 
 from .cloud_storage import BackblazeB2Storage
@@ -28,6 +29,7 @@ from .models import (
     Person,
     UnionRecord,
     ValidationError,
+    WorkspaceRecoveryError,
     WorkspaceSwapError,
 )
 from .package import (
@@ -52,7 +54,7 @@ from .validators import (
     validate_union_status,
 )
 from .workspace import replace_workspace, workspace_operation
-from .workspace_state import TRASH_FILE, UNDO_FILE
+from .workspace_state import TRASH_FILE, UNDO_FILE, read_state_file, write_state_file
 
 
 @dataclass
@@ -88,6 +90,10 @@ def _workspace_synchronized(method):
     @wraps(method)
     def synchronized(self, *args, **kwargs):
         with workspace_operation(self.workspace_dir):
+            # Reconcile interrupted tombstone transitions before *any* service
+            # operation. This prevents a later mutation from changing the rows
+            # that recovery uses as the delete/restore commit marker.
+            self._recover_pending_tombstones()
             return method(self, *args, **kwargs)
 
     return synchronized
@@ -102,6 +108,8 @@ class FamilyTreeService:
             self.db_path = initialize_workspace(self.workspace_dir)
         self.b2_storage = BackblazeB2Storage(self.workspace_dir)
         self._undo_stack: list[_UndoSnapshot] = []
+        with workspace_operation(self.workspace_dir):
+            self._recover_pending_tombstones()
 
     def _repo(self) -> tuple[Any, FamilyRepository]:
         conn = connect_sqlite(self.db_path)
@@ -316,6 +324,7 @@ class FamilyTreeService:
     @_workspace_synchronized
     def update_person(self, person_id: str, payload: dict[str, Any]) -> dict[str, Any]:
         cleaned = self._validate_person_payload(payload, partial=True)
+        self._recover_pending_tombstones()
         conn, repo = self._repo()
         try:
             existing = repo.get_person(person_id)
@@ -339,24 +348,513 @@ class FamilyTreeService:
         finally:
             conn.close()
 
-    @_workspace_synchronized
-    def delete_person(self, person_id: str) -> dict[str, Any]:
-        conn, repo = self._repo()
+    def _trash_document(self) -> dict[str, Any]:
+        return read_state_file(
+            self.workspace_dir, "trash", quarantine_invalid_trash_items=True
+        )
+
+    def _write_trash_items(self, current: dict[str, Any], items: list[dict[str, Any]]) -> dict[str, Any]:
+        updated = {
+            key: value for key, value in current.items()
+            if key != "_quarantine_pending"
+        }
+        updated["revision"] = current["revision"] + 1
+        updated["items"] = [
+            {key: value for key, value in item.items() if key != "_quarantine_pending"}
+            for item in items
+        ]
+        return write_state_file(
+            self.workspace_dir, "trash", updated, expected_revision=current["revision"]
+        )
+
+    def _recover_pending_tombstones(self) -> None:
+        """Reconcile interrupted deletes and restores against the live SQLite rows."""
+        current = self._trash_document()
+        changed = bool(current.pop("_quarantine_pending", False))
+        items: list[dict[str, Any]] = []
+        conn, _repo = self._repo()
         try:
-            existing = repo.get_person(person_id)
-            self._push_undo(
-                f"Személy törlése: {existing.full_name}",
-                media_paths=[existing.avatar_path] if existing.avatar_path else None,
-            )
-            deleted = repo.delete_person(person_id)
+            for item in current["items"]:
+                status = item.get("status")
+                item.pop("_quarantine_pending", None)
+                if status == "quarantined":
+                    items.append(item)
+                    continue
+                if status not in {"pending", "deleted", "restoring"}:
+                    items.append(item)
+                    continue
+                live = conn.execute(
+                    "SELECT * FROM persons WHERE id = ?;", (item["person_id"],)
+                ).fetchone()
+                if status == "pending":
+                    if live is not None:
+                        # SQLite did not commit the delete; discard the prepared payload.
+                        changed = True
+                        continue
+                    payload = item.get("payload", {})
+                    unions_before = payload.get("unions_before", [])
+                    union_ids = [str(row["id"]) for row in unions_before]
+                    unions_after = conn.execute(
+                        f"SELECT * FROM unions WHERE id IN ({','.join('?' for _ in union_ids)}) ORDER BY id;"
+                        if union_ids else "SELECT * FROM unions WHERE 0;",
+                        union_ids,
+                    ).fetchall()
+                    relations_after = []
+                    for row in payload.get("relations", []):
+                        live_relation = conn.execute(
+                            "SELECT * FROM parent_child WHERE child_id = ? AND parent_id = ?;",
+                            (row["child_id"], row["parent_id"]),
+                        ).fetchone()
+                        if live_relation is not None:
+                            relations_after.append(dict(live_relation))
+                    slots_after = []
+                    for row in payload.get("unknown_parent_slots", []):
+                        live_slot = conn.execute(
+                            "SELECT * FROM unknown_parent_slots WHERE id = ?;", (row["id"],)
+                        ).fetchone()
+                        if live_slot is not None:
+                            slots_after.append(dict(live_slot))
+                    item = {
+                        **item,
+                        "status": "deleted",
+                        "deleted_at": item.get("prepared_at", utc_now_iso()),
+                        "unions_after": [dict(row) for row in unions_after],
+                        "relations_after": relations_after,
+                        "unknown_parent_slots_after": slots_after,
+                    }
+                    items.append(item)
+                    changed = True
+                    continue
+                # A restore is first marked "restoring" in the sidecar. Because
+                # every service operation runs recovery under the workspace lock,
+                # no later mutation can alter the restored row before this marker
+                # is finalized. Missing row means SQLite did not commit; an
+                # unexpected row means fail closed rather than losing the tombstone.
+                saved_person = item.get("payload", {}).get("person", {})
+                person_fields = (
+                    "id", "full_name", "birth_name", "gender", "birth_date",
+                    "death_date", "is_living", "avatar_path", "notes",
+                    "created_at", "updated_at",
+                )
+                exact_match = live is not None and isinstance(saved_person, dict) and all(
+                    key in saved_person and live[key] == saved_person[key]
+                    for key in person_fields
+                )
+                if status == "restoring":
+                    if live is None:
+                        item = {**item, "status": "deleted"}
+                    elif exact_match:
+                        item = {**item, "status": "restored", "restored_at": utc_now_iso()}
+                    else:
+                        item = {
+                            **item,
+                            "status": "quarantined",
+                            "quarantine_previous_status": "restoring",
+                            "quarantine_reason": (
+                                "A visszaállítás közben talált SQLite-személyrekord nem egyezik "
+                                "a tombstone-ban megőrzött adatokkal."
+                            ),
+                            "quarantine_at": utc_now_iso(),
+                        }
+                    changed = True
+                elif exact_match:
+                    # Compatibility recovery for a restore committed by an older
+                    # version before the explicit "restoring" state existed.
+                    item = {**item, "status": "restored", "restored_at": utc_now_iso()}
+                    changed = True
+                items.append(item)
         finally:
             conn.close()
-        if deleted.avatar_path:
-            delete_media_file(self.workspace_dir, deleted.avatar_path)
-        return {"deleted": deleted.to_dict()}
+        if changed:
+            self._write_trash_items(current, items)
+
+    @_workspace_synchronized
+    def list_trash(self) -> list[dict[str, Any]]:
+        self._recover_pending_tombstones()
+        return [
+            item for item in self._trash_document()["items"]
+            if item.get("status") == "deleted"
+        ]
+
+    @_workspace_synchronized
+    def list_quarantined_trash(self) -> list[dict[str, Any]]:
+        """Return quarantined tombstones for diagnostics without exposing them to restore."""
+        self._recover_pending_tombstones()
+        return [
+            {
+                "trash_item_id": item.get("trash_item_id"),
+                "person_id": item.get("person_id"),
+                "status": "quarantined",
+                "reason": item.get("quarantine_reason", "Ismeretlen adatintegritási hiba."),
+                "quarantined_at": item.get("quarantine_at"),
+                "previous_status": item.get("quarantine_previous_status"),
+            }
+            for item in self._trash_document()["items"]
+            if item.get("status") == "quarantined"
+        ]
+
+    @_workspace_synchronized
+    def delete_person(self, person_id: str) -> dict[str, Any]:
+        self._recover_pending_tombstones()
+        conn, repo = self._repo()
+        current = self._trash_document()
+        item_id = uuid.uuid4().hex
+        try:
+            existing = repo.get_person(person_id)
+            if any(
+                item.get("person_id") == person_id and item.get("status") == "deleted"
+                for item in current["items"]
+            ):
+                raise ConflictError(
+                    "Ehhez a személyazonosítóhoz már tartozik törlési előzmény.",
+                    code="PERSON_TOMBSTONE_EXISTS",
+                )
+
+            union_rows = conn.execute(
+                "SELECT * FROM unions WHERE partner1_id = ? OR partner2_id = ? ORDER BY id;",
+                (person_id, person_id),
+            ).fetchall()
+            union_ids = [str(row["id"]) for row in union_rows]
+            relation_rows = conn.execute(
+                """SELECT * FROM parent_child
+                   WHERE child_id = ? OR parent_id = ?
+                      OR union_id IN (SELECT id FROM unions WHERE partner1_id = ? OR partner2_id = ?)
+                   ORDER BY child_id, parent_id;""",
+                (person_id, person_id, person_id, person_id),
+            ).fetchall()
+            slot_rows = conn.execute(
+                """SELECT * FROM unknown_parent_slots
+                   WHERE child_id = ?
+                      OR union_id IN (SELECT id FROM unions WHERE partner1_id = ? OR partner2_id = ?)
+                   ORDER BY id;""",
+                (person_id, person_id, person_id),
+            ).fetchall()
+            source_rows = conn.execute(
+                "SELECT * FROM person_sources WHERE person_id = ? ORDER BY source_id;",
+                (person_id,),
+            ).fetchall()
+            metadata_rows = conn.execute(
+                """SELECT entity_type, entity_id, payload_json FROM gedcom_metadata
+                   WHERE (entity_type = 'person' AND entity_id = ?)
+                      OR (entity_type = 'union' AND entity_id IN
+                          (SELECT id FROM unions WHERE partner1_id = ? OR partner2_id = ?))
+                   ORDER BY entity_type, entity_id;""",
+                (person_id, person_id, person_id),
+            ).fetchall()
+
+            payload = {
+                "person": existing.to_dict(),
+                "unions_before": [dict(row) for row in union_rows],
+                "relations": [dict(row) for row in relation_rows],
+                "unknown_parent_slots": [dict(row) for row in slot_rows],
+                "person_sources": [dict(row) for row in source_rows],
+                "gedcom_metadata": [dict(row) for row in metadata_rows],
+            }
+            prepared_at = utc_now_iso()
+            item = {
+                "trash_item_id": item_id,
+                "person_id": person_id,
+                "status": "pending",
+                "prepared_at": prepared_at,
+                "payload": payload,
+            }
+            self._push_undo(
+                f"Személy Lomtárba helyezése: {existing.full_name}",
+                media_paths=[existing.avatar_path] if existing.avatar_path else None,
+            )
+            self._write_trash_items(current, [*current["items"], item])
+
+            try:
+                deleted = repo.delete_person(person_id)
+            except Exception:
+                # The pending entry is safe to remove if SQLite still contains the person.
+                latest = self._trash_document()
+                remaining = [row for row in latest["items"] if row["trash_item_id"] != item_id]
+                self._write_trash_items(latest, remaining)
+                raise
+
+            after_rows = conn.execute(
+                f"SELECT * FROM unions WHERE id IN ({','.join('?' for _ in union_ids)}) ORDER BY id;"
+                if union_ids else "SELECT * FROM unions WHERE 0;",
+                union_ids,
+            ).fetchall()
+            after_relations = []
+            for before_row in relation_rows:
+                after_row = conn.execute(
+                    "SELECT * FROM parent_child WHERE child_id = ? AND parent_id = ?;",
+                    (before_row["child_id"], before_row["parent_id"]),
+                ).fetchone()
+                if after_row is not None:
+                    after_relations.append(dict(after_row))
+            after_slots = []
+            for before_row in slot_rows:
+                after_row = conn.execute(
+                    "SELECT * FROM unknown_parent_slots WHERE id = ?;", (before_row["id"],)
+                ).fetchone()
+                if after_row is not None:
+                    after_slots.append(dict(after_row))
+            item["status"] = "deleted"
+            item["deleted_at"] = utc_now_iso()
+            item["unions_after"] = [dict(row) for row in after_rows]
+            item["relations_after"] = [dict(row) for row in after_relations]
+            item["unknown_parent_slots_after"] = [dict(row) for row in after_slots]
+            latest = self._trash_document()
+            latest_items = [
+                item if row["trash_item_id"] == item_id else row
+                for row in latest["items"]
+            ]
+            self._write_trash_items(latest, latest_items)
+            return {"deleted": deleted.to_dict(), "trash_item_id": item_id}
+        finally:
+            conn.close()
+
+    @_workspace_synchronized
+    def restore_person_from_trash(self, trash_item_id: str) -> dict[str, Any]:
+        self._recover_pending_tombstones()
+        current = self._trash_document()
+        item = next(
+            (row for row in current["items"]
+             if row["trash_item_id"] == trash_item_id and row.get("status") == "deleted"),
+            None,
+        )
+        if item is None:
+            raise NotFoundError("A kiválasztott Lomtár-bejegyzés nem található.")
+        payload = item.get("payload")
+        if not isinstance(payload, dict) or not isinstance(payload.get("person"), dict):
+            raise ValidationError("A Lomtár-bejegyzés adatszerkezete sérült.", code="INVALID_TRASH_PAYLOAD")
+
+        person = payload["person"]
+        person_id = str(person["id"])
+        avatar_path = str(person.get("avatar_path") or "")
+        if avatar_path:
+            avatar_file = resolve_media_path(self.workspace_dir, avatar_path)
+            if not avatar_file.is_file():
+                raise ConflictError(
+                    "A visszaállítandó személy portréképe hiányzik a munkaterületről.",
+                    code="RESTORE_MEDIA_MISSING",
+                )
+        preflight_conn, _preflight_repo = self._repo()
+        try:
+            if preflight_conn.execute(
+                "SELECT 1 FROM persons WHERE id = ?;", (person_id,)
+            ).fetchone():
+                raise ConflictError(
+                    "A személy azonosítója már használatban van.",
+                    code="RESTORE_PERSON_ID_CONFLICT",
+                )
+        finally:
+            preflight_conn.close()
+        undo_snapshot = self._prepare_undo(
+            f"Személy visszaállítása: {person.get('full_name', person_id)}",
+            media_paths=[avatar_path] if avatar_path else None,
+        )
+        # Persist the in-flight transition before touching SQLite. Startup or the
+        # next request can now distinguish an interrupted restore from a deleted
+        # tombstone and safely reconcile it before any subsequent mutation.
+        restoring_items = [
+            {**row, "status": "restoring", "restore_started_at": utc_now_iso()}
+            if row["trash_item_id"] == trash_item_id else row
+            for row in current["items"]
+        ]
+        current = self._write_trash_items(current, restoring_items)
+
+        conn, _repo = self._repo()
+        try:
+            conn.execute("BEGIN IMMEDIATE;")
+            if conn.execute("SELECT 1 FROM persons WHERE id = ?;", (person_id,)).fetchone():
+                raise ConflictError("A személy azonosítója már használatban van.", code="RESTORE_PERSON_ID_CONFLICT")
+
+            before_unions = payload.get("unions_before", [])
+            after_unions = item.get("unions_after", [])
+            after_by_id = {str(row["id"]): row for row in after_unions}
+            for old_union in before_unions:
+                union_id = str(old_union["id"])
+                live = conn.execute("SELECT * FROM unions WHERE id = ?;", (union_id,)).fetchone()
+                expected = after_by_id.get(union_id)
+                if (dict(live) if live is not None else None) != expected:
+                    raise ConflictError(
+                        "Egy érintett párkapcsolat időközben megváltozott; a visszaállítás nem írhatja felül.",
+                        code="RESTORE_UNION_CONFLICT",
+                    )
+
+            for row in payload.get("relations", []):
+                for endpoint in (str(row["child_id"]), str(row["parent_id"])):
+                    if endpoint != person_id and not conn.execute(
+                        "SELECT 1 FROM persons WHERE id = ?;", (endpoint,)
+                    ).fetchone():
+                        raise ConflictError(
+                            "Egy kapcsolódó személy már nem található; a teljes visszaállítás nem biztonságos.",
+                            code="RESTORE_DEPENDENCY_MISSING",
+                        )
+            for row in payload.get("person_sources", []):
+                if not conn.execute(
+                    "SELECT 1 FROM sources WHERE id = ?;", (row["source_id"],)
+                ).fetchone():
+                    raise ConflictError(
+                        "Egy hivatkozott forrás már nem található; előbb állítsd helyre a forrást.",
+                        code="RESTORE_SOURCE_MISSING",
+                    )
+            restored_union_ids = {str(row["id"]) for row in before_unions}
+            for row in payload.get("unknown_parent_slots", []):
+                if str(row["child_id"]) != person_id and not conn.execute(
+                    "SELECT 1 FROM persons WHERE id = ?;", (row["child_id"],)
+                ).fetchone():
+                    raise ConflictError(
+                        "Egy ismeretlen szülői helyhez tartozó gyermek már nem található.",
+                        code="RESTORE_DEPENDENCY_MISSING",
+                    )
+                union_id = row.get("union_id")
+                if union_id and str(union_id) not in restored_union_ids and not conn.execute(
+                    "SELECT 1 FROM unions WHERE id = ?;", (union_id,)
+                ).fetchone():
+                    raise ConflictError(
+                        "Egy ismeretlen szülői hely párkapcsolata már nem található.",
+                        code="RESTORE_DEPENDENCY_MISSING",
+                    )
+
+            conn.execute(
+                """INSERT INTO persons
+                   (id, full_name, birth_name, gender, birth_date, death_date, is_living,
+                    avatar_path, notes, created_at, updated_at)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);""",
+                (person["id"], person["full_name"], person["birth_name"], person["gender"],
+                 person["birth_date"], person["death_date"], 1 if person["is_living"] else 0,
+                 person["avatar_path"], person["notes"], person["created_at"], person["updated_at"]),
+            )
+            for union in before_unions:
+                conn.execute(
+                    """INSERT INTO unions
+                       (id, partner1_id, partner2_id, status, start_date, end_date, notes, created_at, updated_at)
+                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                       ON CONFLICT(id) DO UPDATE SET
+                         partner1_id=excluded.partner1_id, partner2_id=excluded.partner2_id,
+                         status=excluded.status, start_date=excluded.start_date, end_date=excluded.end_date,
+                         notes=excluded.notes, created_at=excluded.created_at, updated_at=excluded.updated_at;""",
+                    (union["id"], union["partner1_id"], union["partner2_id"], union["status"],
+                     union["start_date"], union["end_date"], union["notes"], union["created_at"], union["updated_at"]),
+                )
+            relations_after = {
+                (str(row["child_id"]), str(row["parent_id"])): row
+                for row in item.get("relations_after", [])
+            }
+            for row in payload.get("relations", []):
+                key = (str(row["child_id"]), str(row["parent_id"]))
+                live = conn.execute(
+                    "SELECT * FROM parent_child WHERE child_id = ? AND parent_id = ?;", key
+                ).fetchone()
+                expected = relations_after.get(key)
+                if (dict(live) if live is not None else None) != expected:
+                    raise ConflictError(
+                        "Egy szülő–gyermek kapcsolat időközben megváltozott; a visszaállítás nem írhatja felül.",
+                        code="RESTORE_RELATION_CONFLICT",
+                    )
+                relation_union_id = row.get("union_id")
+                if relation_union_id is not None:
+                    relation_union = conn.execute(
+                        "SELECT partner1_id, partner2_id FROM unions WHERE id = ?;",
+                        (relation_union_id,),
+                    ).fetchone()
+                    if relation_union is None:
+                        raise ConflictError(
+                            "Egy visszaállítandó szülő–gyermek kapcsolat párkapcsolata már nem található.",
+                            code="RESTORE_RELATION_UNION_MISSING",
+                        )
+                    if str(row["parent_id"]) not in (
+                        str(relation_union["partner1_id"]),
+                        str(relation_union["partner2_id"]) if relation_union["partner2_id"] is not None else "",
+                    ):
+                        raise ConflictError(
+                            "A visszaállítandó szülő nem tagja a hivatkozott párkapcsolatnak.",
+                            code="RESTORE_RELATION_UNION_MISMATCH",
+                        )
+                if live is None:
+                    conn.execute(
+                        """INSERT INTO parent_child (child_id, parent_id, union_id, relation_type, created_at)
+                           VALUES (?, ?, ?, ?, ?);""",
+                        (row["child_id"], row["parent_id"], relation_union_id, row["relation_type"], row["created_at"]),
+                    )
+                else:
+                    conn.execute(
+                        """UPDATE parent_child SET union_id = ?, relation_type = ?, created_at = ?
+                           WHERE child_id = ? AND parent_id = ?;""",
+                        (relation_union_id, row["relation_type"], row["created_at"], row["child_id"], row["parent_id"]),
+                    )
+            # Validate the complete resulting graph, not only each restored edge
+            # in isolation: intervening relations may have formed a cycle.
+            FamilyRepository(conn).ensure_parent_child_graph_acyclic()
+            slots_after = {str(row["id"]): row for row in item.get("unknown_parent_slots_after", [])}
+            for row in payload.get("unknown_parent_slots", []):
+                live = conn.execute(
+                    "SELECT * FROM unknown_parent_slots WHERE id = ?;", (row["id"],)
+                ).fetchone()
+                expected = slots_after.get(str(row["id"]))
+                if (dict(live) if live is not None else None) != expected:
+                    raise ConflictError(
+                        "Egy ismeretlen szülői hely időközben megváltozott; a visszaállítás nem írhatja felül.",
+                        code="RESTORE_UNKNOWN_SLOT_CONFLICT",
+                    )
+                if live is None:
+                    conn.execute(
+                        """INSERT INTO unknown_parent_slots (id, child_id, union_id, relation_type, created_at)
+                           VALUES (?, ?, ?, ?, ?);""",
+                        (row["id"], row["child_id"], row["union_id"], row["relation_type"], row["created_at"]),
+                    )
+                else:
+                    conn.execute(
+                        """UPDATE unknown_parent_slots SET child_id = ?, union_id = ?, relation_type = ?, created_at = ?
+                           WHERE id = ?;""",
+                        (row["child_id"], row["union_id"], row["relation_type"], row["created_at"], row["id"]),
+                    )
+            for row in payload.get("person_sources", []):
+                conn.execute(
+                    """INSERT INTO person_sources (person_id, source_id, citation_note, created_at)
+                       VALUES (?, ?, ?, ?);""",
+                    (row["person_id"], row["source_id"], row["citation_note"], row["created_at"]),
+                )
+            for row in payload.get("gedcom_metadata", []):
+                conn.execute(
+                    """INSERT INTO gedcom_metadata (entity_type, entity_id, payload_json)
+                       VALUES (?, ?, ?) ON CONFLICT(entity_type, entity_id)
+                       DO UPDATE SET payload_json=excluded.payload_json;""",
+                    (row["entity_type"], row["entity_id"], row["payload_json"]),
+                )
+            conn.commit()
+            # The snapshot predates both the restoring marker and DB mutation.
+            # Publishing it after the DB commit makes Undo restore the exact
+            # pre-restore database and sidecar state without creating phantom
+            # undo entries for failed restores.
+            self._commit_undo(undo_snapshot)
+        except Exception:
+            conn.rollback()
+            try:
+                latest = self._trash_document()
+                reverted = [
+                    {key: value for key, value in row.items() if key != "restore_started_at"} | {"status": "deleted"}
+                    if row["trash_item_id"] == trash_item_id and row.get("status") == "restoring" else row
+                    for row in latest["items"]
+                ]
+                if reverted != latest["items"]:
+                    self._write_trash_items(latest, reverted)
+            except Exception:
+                # Leave the durable restoring marker in place; the next request
+                # will reconcile it before allowing any further mutation.
+                pass
+            raise
+        finally:
+            conn.close()
+
+        latest = self._trash_document()
+        latest_items = [
+            {**row, "status": "restored", "restored_at": utc_now_iso()}
+            if row["trash_item_id"] == trash_item_id and row.get("status") == "restoring" else row
+            for row in latest["items"]
+        ]
+        self._write_trash_items(latest, latest_items)
+        return {"restored_person_id": person_id, "message": "A személy és a megőrzött kapcsolatai visszaálltak."}
 
     @_workspace_synchronized
     def upload_person_avatar(self, person_id: str, raw_bytes: bytes) -> dict[str, Any]:
+        self._recover_pending_tombstones()
         conn, repo = self._repo()
         saved_path = ""
         try:
@@ -378,13 +876,18 @@ class FamilyTreeService:
         finally:
             conn.close()
 
-        if existing.avatar_path and existing.avatar_path != updated.avatar_path:
+        if (
+            existing.avatar_path
+            and existing.avatar_path != updated.avatar_path
+            and not self._avatar_is_referenced(existing.avatar_path)
+        ):
             delete_media_file(self.workspace_dir, existing.avatar_path)
 
         return {"person": updated.to_dict(), "media": media_info}
 
     @_workspace_synchronized
     def remove_person_avatar(self, person_id: str) -> dict[str, Any]:
+        self._recover_pending_tombstones()
         conn, repo = self._repo()
         try:
             existing = repo.get_person(person_id)
@@ -397,8 +900,53 @@ class FamilyTreeService:
             updated = repo.update_person(person_id, {"avatar_path": ""})
         finally:
             conn.close()
-        delete_media_file(self.workspace_dir, existing.avatar_path)
+        if not self._avatar_is_referenced(existing.avatar_path):
+            delete_media_file(self.workspace_dir, existing.avatar_path)
         return updated.to_dict()
+
+    def _avatar_is_referenced(self, avatar_path: str) -> bool:
+        """Check live-person and recoverable-tombstone references before unlinking media."""
+        if not avatar_path:
+            return False
+        normalized_path = avatar_path.lstrip("/")
+        conn, _repo = self._repo()
+        try:
+            live_paths = conn.execute(
+                "SELECT avatar_path FROM persons WHERE avatar_path != '';"
+            ).fetchall()
+            if any(
+                isinstance(row["avatar_path"], str)
+                and row["avatar_path"].lstrip("/") == normalized_path
+                for row in live_paths
+            ):
+                return True
+        finally:
+            conn.close()
+        for item in self._trash_document()["items"]:
+            if item.get("status") not in {
+                "pending", "deleted", "restoring", "quarantined"
+            }:
+                continue
+            payload = item.get("payload")
+            person = payload.get("person") if isinstance(payload, dict) else None
+            if (
+                isinstance(person, dict)
+                and isinstance(person.get("avatar_path"), str)
+                and person["avatar_path"].lstrip("/") == normalized_path
+            ):
+                return True
+            original = item.get("quarantine_original_entry")
+            original_payload = original.get("payload") if isinstance(original, dict) else None
+            original_person = (
+                original_payload.get("person") if isinstance(original_payload, dict) else None
+            )
+            if (
+                isinstance(original_person, dict)
+                and isinstance(original_person.get("avatar_path"), str)
+                and original_person["avatar_path"].lstrip("/") == normalized_path
+            ):
+                return True
+        return False
 
     @_workspace_synchronized
     def get_person_bundle(self, person_id: str) -> dict[str, Any]:
@@ -1143,13 +1691,116 @@ class FamilyTreeService:
         parsed = parse_gedcom_bytes(raw_bytes, override_tree_name=tree_name)
         _validate_json_nesting_depth(parsed.metadata)
 
+        # GEDCOM parser IDs are positional (ged_ind_1, ged_fam_1, ...). They
+        # must never reuse IDs retained by durable tombstones or source links.
+        trash_items = self._trash_document()["items"]
+        reserved_person_ids = {
+            str(row["person_id"]) for row in trash_items
+            if row.get("status") != "permanently_deleted" and row.get("person_id")
+        }
+        def retained_tombstone_payload(row: Any) -> dict[str, Any]:
+            if not isinstance(row, dict):
+                return {}
+            payload = row.get("payload")
+            if isinstance(payload, dict):
+                return payload
+            original = row.get("quarantine_original_entry")
+            original_payload = original.get("payload") if isinstance(original, dict) else None
+            return original_payload if isinstance(original_payload, dict) else {}
+
+        def retained_rows(row: Any, key: str) -> list[Any]:
+            value = retained_tombstone_payload(row).get(key)
+            return value if isinstance(value, list) else []
+
+        reserved_union_ids = {
+            str(union["id"])
+            for row in trash_items if isinstance(row, dict)
+            and row.get("status") != "permanently_deleted"
+            for union in retained_rows(row, "unions_before")
+            if isinstance(union, dict) and union.get("id")
+        }
+        reserved_source_ids = {
+            str(link["source_id"])
+            for row in trash_items if isinstance(row, dict)
+            and row.get("status") != "permanently_deleted"
+            for link in retained_rows(row, "person_sources")
+            if isinstance(link, dict) and link.get("source_id")
+        }
+
+        def allocate_import_id(reserved: set[str]) -> str:
+            candidate = uuid.uuid4().hex
+            while candidate in reserved:
+                candidate = uuid.uuid4().hex
+            reserved.add(candidate)
+            return candidate
+
+        person_ids = {row["id"]: allocate_import_id(reserved_person_ids) for row in parsed.persons}
+        union_ids = {row["id"]: allocate_import_id(reserved_union_ids) for row in parsed.unions}
+        source_ids = {row["id"]: allocate_import_id(reserved_source_ids) for row in parsed.sources}
+        persons = [{**row, "id": person_ids[row["id"]]} for row in parsed.persons]
+        unions = [{
+            **row,
+            "id": union_ids[row["id"]],
+            "partner1_id": person_ids[row["partner1_id"]],
+            "partner2_id": person_ids[row["partner2_id"]] if row.get("partner2_id") else None,
+        } for row in parsed.unions]
+        relations = [{
+            **row,
+            "child_id": person_ids[row["child_id"]],
+            "parent_id": person_ids[row["parent_id"]],
+            "union_id": union_ids[row["union_id"]] if row.get("union_id") else None,
+        } for row in parsed.relations]
+        unknown_parent_slots = [{
+            **row,
+            "child_id": person_ids[row["child_id"]],
+            "union_id": union_ids[row["union_id"]] if row.get("union_id") else None,
+        } for row in parsed.unknown_parent_slots]
+        sources = [{**row, "id": source_ids[row["id"]]} for row in parsed.sources]
+        person_sources = [{
+            **row,
+            "person_id": person_ids[row["person_id"]],
+            "source_id": source_ids[row["source_id"]],
+        } for row in parsed.person_sources]
+        metadata = {
+            **parsed.metadata,
+            "person": {
+                person_ids[key]: {
+                    **value,
+                    "citations": {
+                        source_ids.get(source_id, source_id): citation
+                        for source_id, citation in value.get("citations", {}).items()
+                    },
+                    # Preserve original family XREFs while remapping parser
+                    # person IDs to the newly allocated workspace identities.
+                    "relation_only_family_parents": {
+                        family_xref: [
+                            person_ids.get(parent_id, parent_id)
+                            for parent_id in parent_ids
+                        ]
+                        for family_xref, parent_ids in value.get(
+                            "relation_only_family_parents", {}
+                        ).items()
+                    },
+                }
+                for key, value in parsed.metadata.get("person", {}).items()
+            },
+            "union": {
+                union_ids.get(key, key): value
+                for key, value in parsed.metadata.get("union", {}).items()
+            },
+            "source": {
+                source_ids.get(key, key): value
+                for key, value in parsed.metadata.get("source", {}).items()
+            },
+        }
+
         with tempfile.TemporaryDirectory(prefix="ftree_ged_") as tmp_dir:
             tmp_ws = Path(tmp_dir) / "ws"
             tmp_db = initialize_workspace(tmp_ws, tree_name=parsed.tree_name)
             tmp_conn = connect_sqlite(tmp_db)
             try:
                 tmp_repo = FamilyRepository(tmp_conn)
-                for p in parsed.persons:
+                for p in persons:
                     tmp_repo.create_person(
                         person_id=p["id"],
                         full_name=p["full_name"],
@@ -1160,7 +1811,7 @@ class FamilyTreeService:
                         is_living=bool(p["is_living"]),
                         notes=p["notes"],
                     )
-                for s in parsed.sources:
+                for s in sources:
                     tmp_repo.create_source(
                         source_id=s["id"],
                         source_type=s["source_type"],
@@ -1168,7 +1819,7 @@ class FamilyTreeService:
                         reference=s["reference"],
                         notes=s["notes"],
                     )
-                for u in parsed.unions:
+                for u in unions:
                     tmp_repo.create_union(
                         union_id=u["id"],
                         partner1_id=u["partner1_id"],
@@ -1178,7 +1829,7 @@ class FamilyTreeService:
                         end_date=u["end_date"],
                         notes=u["notes"],
                     )
-                for r in parsed.relations:
+                for r in relations:
                     try:
                         tmp_repo.ensure_parent_child_cycle_free(
                             parent_id=r["parent_id"], child_id=r["child_id"]
@@ -1195,19 +1846,19 @@ class FamilyTreeService:
                         union_id=r["union_id"],
                         relation_type=r["relation_type"],
                     )
-                for slot in parsed.unknown_parent_slots:
+                for slot in unknown_parent_slots:
                     tmp_repo.create_unknown_parent_slot(
                         child_id=slot["child_id"],
                         union_id=slot["union_id"],
                         relation_type=slot["relation_type"],
                     )
-                for ps in parsed.person_sources:
+                for ps in person_sources:
                     tmp_repo.link_person_source(
                         person_id=ps["person_id"],
                         source_id=ps["source_id"],
                         citation_note=ps["citation_note"],
                     )
-                for entity_type, entities in parsed.metadata.items():
+                for entity_type, entities in metadata.items():
                     for entity_id, payload in entities.items():
                         if entity_type == "dataset" and entity_id == "root" and not payload.get("extra_records"):
                             continue
@@ -1215,14 +1866,54 @@ class FamilyTreeService:
             finally:
                 tmp_conn.close()
 
-            finalize_workspace(tmp_ws)
+            # GEDCOM replaces the live genealogy but remains in the same workspace:
+            # keep the persistent trash/undo identity and history across the import.
+            self._recover_pending_tombstones()
+            for state_name in (TRASH_FILE, UNDO_FILE):
+                source_state = self.workspace_dir / state_name
+                if source_state.is_file() and not source_state.is_symlink():
+                    shutil.copy2(source_state, tmp_ws / state_name)
+
             conn, repo = self._repo()
             try:
                 existing_media = [p.avatar_path for p in repo.list_persons() if p.avatar_path]
             finally:
                 conn.close()
+            def retained_avatar_path(row: dict[str, Any]) -> str:
+                payload = retained_tombstone_payload(row)
+                person = payload.get("person")
+                avatar_path = person.get("avatar_path") if isinstance(person, dict) else None
+                if not isinstance(avatar_path, str) or not avatar_path:
+                    original = row.get("quarantine_original_entry")
+                    original_payload = (
+                        original.get("payload") if isinstance(original, dict) else None
+                    )
+                    original_person = (
+                        original_payload.get("person")
+                        if isinstance(original_payload, dict) else None
+                    )
+                    avatar_path = (
+                        original_person.get("avatar_path")
+                        if isinstance(original_person, dict) else None
+                    )
+                return avatar_path if isinstance(avatar_path, str) else ""
+
+            tombstone_media = [
+                retained_avatar_path(row)
+                for row in self._trash_document()["items"]
+                if isinstance(row, dict)
+                and row.get("status") in {"pending", "deleted", "restoring", "quarantined"}
+            ]
+            preserved_media = sorted({path for path in [*existing_media, *tombstone_media] if path})
+            for relative in preserved_media:
+                source = resolve_media_path(self.workspace_dir, relative)
+                if source.is_file():
+                    target = resolve_media_path(tmp_ws, relative)
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copy2(source, target)
+            finalize_workspace(tmp_ws)
             undo_snapshot = self._make_undo_snapshot(
-                "GEDCOM importálás", media_paths=existing_media
+                "GEDCOM importálás", media_paths=preserved_media
             )
             try:
                 replace_workspace(self.workspace_dir, tmp_ws)

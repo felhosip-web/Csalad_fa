@@ -24,7 +24,9 @@ A GEDCOM, `.ftree`, üresfa- és mintaadat-csere teljes DB/metaadat/média-gener
 - `POST /api/persons` — Új személy létrehozása (`full_name` kötelező; részleges dátumok pl. `"1954"`, `"1954-06"`, `"kb. 1920"` elfogadottak).
 - `GET /api/persons/{id}` — Személy részletes csomagja: `person`, `parents`, `unions` (partnerrel és közös gyerekekkel), `children`, `siblings` (`full` / `half`).
 - `PATCH /api/persons/{id}` — Részleges adatmódosítás.
-- `DELETE /api/persons/{id}` — Személy és kapcsolódó relációk törlése.
+- `DELETE /api/persons/{id}` — Személy és kapcsolódó relációk Lomtárba helyezése tartós tombstone-bejegyzéssel; a személy és kapcsolatai később visszaállíthatók.
+- `GET /api/trash` — A visszaállítható Lomtár-bejegyzések listája.
+- `POST /api/trash/{trash_item_id}/restore` — A kiválasztott személy és a megőrzött kapcsolatai visszaállítása; ütközés vagy megváltozott függőség esetén HTTP 409.
 - `POST /api/persons/{id}/avatar` — Portrékép feltöltése és optimalizálása.
 - `DELETE /api/persons/{id}/avatar` — Portrékép eltávolítása.
 
@@ -44,3 +46,11 @@ A GEDCOM, `.ftree`, üresfa- és mintaadat-csere teljes DB/metaadat/média-gener
 - \`POST /api/unknown-parent-slots\` — \`{ "child_id", "union_id": null, "relation_type": "biological" }\` — Explicit ismeretlen szülői hely rögzítése, fiktív személy létrehozása nélkül.
 - `DELETE /api/unknown-parent-slots/{slot_id}` — Ismeretlen szülői hely törlése; JSON-törzsben kötelező az `expected_workspace_revision`.
 - `POST /api/unknown-parent-slots/{slot_id}/resolve` — `{ "parent_id", "union_id": null, "expected_workspace_revision": "..." }` — Revízióval védett feloldás; az ellenőrzés és a tranzakció ugyanazon workspace lock alatt fut.
+
+
+### Tombstone quarantine diagnostics
+
+- `GET /api/trash` returns only restorable deleted entries. Quarantined entries are never included in the normal restore list.
+- `GET /api/trash/quarantine` returns diagnostic summaries with the tombstone ID, person ID when available, quarantine reason, timestamp, and previous state.
+- Quarantined tombstones remain persisted with their original entry payload. They are excluded from automatic recovery and require a future explicit repair workflow.
+- Item-level tombstone validation failures are quarantined independently. Workspace envelope corruption and SQLite, filesystem, or sidecar I/O failures remain fail-closed.

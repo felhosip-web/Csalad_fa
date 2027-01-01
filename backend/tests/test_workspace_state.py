@@ -56,6 +56,61 @@ class WorkspaceStateFileTests(unittest.TestCase):
             with self.assertRaises(WorkspaceRecoveryError):
                 ensure_workspace_state_files(root)
 
+    def test_trash_rejects_missing_or_mismatched_person_payload(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "workspace"
+            ensure_workspace_state_files(root)
+            current = read_state_file(root, "trash")
+            invalid = {
+                **current,
+                "revision": 1,
+                "items": [{
+                    "trash_item_id": "trash-1",
+                    "person_id": "person-1",
+                    "status": "deleted",
+                }],
+            }
+            with self.assertRaises(WorkspaceRecoveryError):
+                write_state_file(root, "trash", invalid, expected_revision=0)
+
+            invalid["items"][0]["payload"] = {"person": {"id": "different-person"}}
+            with self.assertRaises(WorkspaceRecoveryError):
+                write_state_file(root, "trash", invalid, expected_revision=0)
+
+            invalid["items"][0]["payload"]["person"]["id"] = "person-1"
+            with self.assertRaises(WorkspaceRecoveryError):
+                write_state_file(root, "trash", invalid, expected_revision=0)
+
+    def test_trash_rejects_malformed_nested_rows_on_read_and_write(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "workspace"
+            service = FamilyTreeService(root)
+            person = service.create_person({"full_name": "Teszt személy"})
+            service.delete_person(person["id"])
+            current = read_state_file(root, "trash")
+            for location, key, value in (
+                ("payload", "unions_before", {}),
+                ("payload", "relations", [None]),
+                ("payload", "unknown_parent_slots", [{"id": "slot-1"}]),
+                ("payload", "person_sources", [{"source_id": "source-1"}]),
+                ("payload", "gedcom_metadata", [{"entity_id": "person-1"}]),
+                ("item", "unions_after", [{}]),
+                ("item", "relations_after", [{"child_id": "child-1"}]),
+                ("item", "unknown_parent_slots_after", [1]),
+            ):
+                with self.subTest(key=key):
+                    invalid = json.loads(json.dumps(current))
+                    invalid["revision"] += 1
+                    item = invalid["items"][0]
+                    target = item["payload"] if location == "payload" else item
+                    target[key] = value
+                    with self.assertRaises(WorkspaceRecoveryError):
+                        write_state_file(root, "trash", invalid, expected_revision=current["revision"])
+                    (root / TRASH_FILE).write_text(json.dumps(invalid), encoding="utf-8")
+                    with self.assertRaises(WorkspaceRecoveryError):
+                        read_state_file(root, "trash")
+                    (root / TRASH_FILE).write_text(json.dumps(current), encoding="utf-8")
+
     def test_revision_compare_and_swap_and_unique_ids(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp) / "workspace"
@@ -267,6 +322,36 @@ class WorkspaceStateFileTests(unittest.TestCase):
                 import_ftree_package_checked(rewritten, restored)
             self.assertEqual(raised.exception.code, "CHECKSUM_MISMATCH")
 
+
+    def test_invalid_tombstone_is_quarantined_without_blocking_other_entries(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "workspace"
+            service = FamilyTreeService(root)
+            first = service.create_person({"full_name": "Első személy"})
+            second = service.create_person({"full_name": "Második személy"})
+            service.delete_person(first["id"])
+            service.delete_person(second["id"])
+
+            document = read_state_file(root, "trash")
+            target = next(item for item in document["items"] if item["person_id"] == first["id"])
+            target["payload"]["person"]["full_name"] = 42
+            (root / TRASH_FILE).write_text(
+                json.dumps(document, ensure_ascii=False), encoding="utf-8"
+            )
+
+            visible = service.list_trash()
+            quarantined = service.list_quarantined_trash()
+
+            self.assertEqual([item["person_id"] for item in visible], [second["id"]])
+            self.assertEqual(len(quarantined), 1)
+            self.assertEqual(quarantined[0]["person_id"], first["id"])
+            self.assertIn("full_name", quarantined[0]["reason"])
+            persisted = read_state_file(root, "trash")
+            quarantined_entry = next(
+                item for item in persisted["items"] if item["person_id"] == first["id"]
+            )
+            self.assertEqual(quarantined_entry["status"], "quarantined")
+            self.assertEqual(quarantined_entry["quarantine_original_entry"]["payload"]["person"]["full_name"], 42)
 
 if __name__ == "__main__":
     unittest.main()

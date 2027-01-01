@@ -8,6 +8,7 @@ import io
 import json
 import os
 import re
+import shutil
 import sqlite3
 import subprocess
 import sys
@@ -279,6 +280,159 @@ class SchemaAndServiceTests(unittest.TestCase):
             return {(str(row["child_id"]), str(row["parent_id"])) for row in rows}
         finally:
             conn.close()
+
+    def test_person_delete_persists_tombstone_and_restores_relationships(self) -> None:
+        parent = self.service.create_person({"full_name": "Lomtárba kerülő szülő"})
+        partner = self.service.create_person({"full_name": "Megmaradó partner"})
+        child = self.service.create_person({"full_name": "Megmaradó gyermek"})
+        union = self.service.create_union({
+            "partner1_id": parent["id"],
+            "partner2_id": partner["id"],
+            "status": "married",
+        })
+        relation = self.service.add_parent_child({
+            "child_id": child["id"],
+            "parent_id": parent["id"],
+            "union_id": union["id"],
+            "relation_type": "biological",
+        })
+
+        deleted = self.service.delete_person(parent["id"])
+        self.assertEqual(deleted["deleted"]["id"], parent["id"])
+        self.assertNotIn(parent["id"], {row["id"] for row in self.service.get_tree_snapshot()["persons"]})
+        items = self.service.list_trash()
+        self.assertEqual(len(items), 1)
+        self.assertEqual(items[0]["person_id"], parent["id"])
+        self.assertEqual(items[0]["status"], "deleted")
+
+        # The sidecar, not the process-local undo stack, is the source of truth.
+        restarted = FamilyTreeService(self.workspace)
+        persisted = restarted.list_trash()
+        self.assertEqual(persisted[0]["trash_item_id"], items[0]["trash_item_id"])
+        restored = restarted.restore_person_from_trash(items[0]["trash_item_id"])
+        self.assertEqual(restored["restored_person_id"], parent["id"])
+
+        snapshot = restarted.get_tree_snapshot()
+        self.assertIn(parent["id"], {row["id"] for row in snapshot["persons"]})
+        restored_union = next(row for row in snapshot["unions"] if row["id"] == union["id"])
+        self.assertEqual(restored_union["partner1_id"], parent["id"])
+        self.assertEqual(restored_union["partner2_id"], partner["id"])
+        restored_relation = next(
+            row for row in snapshot["parent_child"]
+            if row["child_id"] == child["id"] and row["parent_id"] == parent["id"]
+        )
+        self.assertEqual(restored_relation["union_id"], relation["union_id"])
+        self.assertEqual(restarted.list_trash(), [])
+
+    def test_interrupted_tombstone_finalize_recovers_restore_payload(self) -> None:
+        person = self.service.create_person({"full_name": "Megszakított törlés"})
+        partner = self.service.create_person({"full_name": "Túlélő partner"})
+        union = self.service.create_union({
+            "partner1_id": person["id"],
+            "partner2_id": partner["id"],
+            "status": "married",
+        })
+        original_write = self.service._write_trash_items
+        calls = 0
+
+        def fail_after_database_delete(current, items):
+            nonlocal calls
+            calls += 1
+            if calls == 2:
+                raise OSError("simulated sidecar finalize failure")
+            return original_write(current, items)
+
+        with mock.patch.object(self.service, "_write_trash_items", side_effect=fail_after_database_delete):
+            with self.assertRaises(OSError):
+                self.service.delete_person(person["id"])
+
+        restarted = FamilyTreeService(self.workspace)
+        items = restarted.list_trash()
+        self.assertEqual(len(items), 1)
+        self.assertEqual(items[0]["status"], "deleted")
+        restored = restarted.restore_person_from_trash(items[0]["trash_item_id"])
+        self.assertEqual(restored["restored_person_id"], person["id"])
+        restored_union = next(row for row in restarted.get_tree_snapshot()["unions"] if row["id"] == union["id"])
+        self.assertEqual(restored_union["partner1_id"], person["id"])
+
+    def test_interrupted_restore_is_reconciled_before_person_edit(self) -> None:
+        person = self.service.create_person({"full_name": "Visszaállított személy"})
+        deleted = self.service.delete_person(person["id"])
+        original_write = self.service._write_trash_items
+
+        def fail_only_restore_finalization(current, items):
+            target = next(
+                row for row in items
+                if row["trash_item_id"] == deleted["trash_item_id"]
+            )
+            if target.get("status") == "restored":
+                raise OSError("simulated restore finalize failure")
+            return original_write(current, items)
+
+        with mock.patch.object(
+            self.service,
+            "_write_trash_items",
+            side_effect=fail_only_restore_finalization,
+        ):
+            with self.assertRaises(OSError):
+                self.service.restore_person_from_trash(deleted["trash_item_id"])
+
+            trash_document = json.loads((self.workspace / "trash.json").read_text(encoding="utf-8"))
+            tombstone = next(
+                row for row in trash_document["items"]
+                if row["trash_item_id"] == deleted["trash_item_id"]
+            )
+            self.assertEqual(tombstone["status"], "restoring")
+
+            # list_persons triggers recovery, so inspect the committed SQLite
+            # row directly while the sidecar-finalization failure is injected.
+            conn = connect_sqlite(self.service.db_path)
+            try:
+                restored_row = conn.execute(
+                    "SELECT id, full_name FROM persons WHERE id = ?;",
+                    (person["id"],),
+                ).fetchone()
+            finally:
+                conn.close()
+            self.assertIsNotNone(restored_row)
+            self.assertEqual(restored_row["full_name"], person["full_name"])
+
+        # The next normal service operation must reconcile the durable marker.
+        updated = self.service.update_person(person["id"], {"full_name": "Új név"})
+        restarted = FamilyTreeService(self.workspace)
+        self.assertEqual(restarted.list_trash(), [])
+        self.assertEqual(restarted.delete_person(person["id"])["deleted"], updated)
+
+    def test_tombstone_restore_refuses_to_overwrite_changed_union(self) -> None:
+        person = self.service.create_person({"full_name": "Törölt partner"})
+        partner = self.service.create_person({"full_name": "Megmaradó partner"})
+        union = self.service.create_union({
+            "partner1_id": person["id"],
+            "partner2_id": partner["id"],
+            "status": "married",
+        })
+        deleted = self.service.delete_person(person["id"])
+        self.service.update_union(union["id"], {"status": "separated"})
+        with self.assertRaises(ConflictError) as ctx:
+            self.service.restore_person_from_trash(deleted["trash_item_id"])
+        self.assertEqual(ctx.exception.code, "RESTORE_UNION_CONFLICT")
+        self.assertNotIn(
+            person["id"],
+            {row["id"] for row in self.service.get_tree_snapshot()["persons"]},
+        )
+
+    def test_gedcom_import_preserves_existing_trash_sidecar(self) -> None:
+        person = self.service.create_person({"full_name": "GEDCOM előtt törölt személy"})
+        deleted = self.service.delete_person(person["id"])
+        raw = (
+            GEDCOM_HEADER
+            + "0 @I1@ INDI\n1 NAME Importált /Személy/\n"
+            + "0 TRLR\n"
+        ).encode("utf-8")
+        self.service.import_gedcom(raw)
+        items = self.service.list_trash()
+        self.assertEqual([row["trash_item_id"] for row in items], [deleted["trash_item_id"]])
+        self.assertEqual(self.service.restore_person_from_trash(deleted["trash_item_id"])["restored_person_id"], person["id"])
 
     def test_foreign_keys_and_schema_version(self) -> None:
         conn = connect_sqlite(self.workspace / "family.db")
@@ -655,6 +809,69 @@ class SchemaAndServiceTests(unittest.TestCase):
         # Removing avatar deletes file
         self.service.remove_person_avatar(p["id"])
         self.assertFalse((self.workspace / path1).exists())
+
+    def test_shared_avatar_paths_are_normalized_before_unlink(self) -> None:
+        first = self.service.create_person({"full_name": "Első portré"})
+        second = self.service.create_person({"full_name": "Második portré"})
+        uploaded = self.service.upload_person_avatar(first["id"], TINY_PNG)
+        avatar_path = uploaded["person"]["avatar_path"]
+
+        conn = connect_sqlite(self.workspace / "family.db")
+        try:
+            conn.execute(
+                "UPDATE persons SET avatar_path = ? WHERE id = ?;",
+                ("/" + avatar_path, second["id"]),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+        self.service.remove_person_avatar(first["id"])
+        self.assertTrue((self.workspace / avatar_path).is_file())
+
+    def test_gedcom_import_preserves_quarantined_portrait_and_malformed_id_lists(self) -> None:
+        person = self.service.create_person({"full_name": "Karantén portré"})
+        uploaded = self.service.upload_person_avatar(person["id"], TINY_PNG)
+        avatar_path = uploaded["person"]["avatar_path"]
+        self.service.delete_person(person["id"])
+
+        trash_path = self.workspace / "trash.json"
+        document = json.loads(trash_path.read_text(encoding="utf-8"))
+        item = next(row for row in document["items"] if row["person_id"] == person["id"])
+        original = json.loads(json.dumps(item))
+        item["status"] = "quarantined"
+        item["quarantine_previous_status"] = "deleted"
+        item["quarantine_reason"] = "test malformed retained fields"
+        item["quarantine_at"] = "2027-01-01T00:00:00Z"
+        item["quarantine_original_entry"] = original
+        item["payload"]["person"]["avatar_path"] = None
+        item["payload"]["unions_before"] = None
+        item["payload"]["person_sources"] = None
+        trash_path.write_text(json.dumps(document, ensure_ascii=False), encoding="utf-8")
+
+        raw = (
+            GEDCOM_HEADER
+            + "0 @I1@ INDI\n1 NAME Új /Személy/\n"
+            + "0 TRLR\n"
+        ).encode("utf-8")
+        self.service.import_gedcom(raw)
+        self.assertTrue((self.workspace / avatar_path).is_file())
+
+    def test_export_rejects_unsafe_quarantined_portrait_reference(self) -> None:
+        person = self.service.create_person({"full_name": "Hibás portréútvonal"})
+        self.service.delete_person(person["id"])
+        trash_path = self.workspace / "trash.json"
+        document = json.loads(trash_path.read_text(encoding="utf-8"))
+        item = next(row for row in document["items"] if row["person_id"] == person["id"])
+        item["status"] = "quarantined"
+        item["quarantine_reason"] = "unsafe media path"
+        item["quarantine_at"] = "2027-01-01T00:00:00Z"
+        item["payload"]["person"]["avatar_path"] = "media/../outside.png"
+        trash_path.write_text(json.dumps(document, ensure_ascii=False), encoding="utf-8")
+
+        with self.assertRaises(PackageError) as raised:
+            export_ftree_package(self.workspace, Path(self.tmp.name) / "unsafe.ftree")
+        self.assertEqual(raised.exception.code, "MISSING_TOMBSTONE_MEDIA")
 
     def test_package_export_excludes_orphans_and_overwrites_atomically(self) -> None:
         p = self.service.create_person({"full_name": "Teszt Elek", "birth_date": "1980"})
@@ -2032,6 +2249,19 @@ class WorkspaceAtomicityTests(unittest.TestCase):
 
     def tearDown(self) -> None:
         self.tmp.cleanup()
+
+    def test_package_export_rejects_tombstone_media_when_media_directory_is_missing(self) -> None:
+        self.service.delete_person(self.person["id"])
+        shutil.rmtree(self.root / "media")
+        output = Path(self.tmp.name) / "existing-backup.ftree"
+        sentinel = b"previous valid backup"
+        output.write_bytes(sentinel)
+
+        with self.assertRaises(PackageError) as ctx:
+            export_ftree_package(self.root, output)
+
+        self.assertEqual(ctx.exception.code, "MISSING_TOMBSTONE_MEDIA")
+        self.assertEqual(output.read_bytes(), sentinel)
 
     def _workspace_state(self, service: FamilyTreeService | None = None) -> tuple:
         current = service or self.service

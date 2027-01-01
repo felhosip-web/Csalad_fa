@@ -255,6 +255,14 @@ class FamilyTreeRequestHandler(BaseHTTPRequestHandler):
             self._send_json(200, {"persons": self.service.list_persons(search=search)})
             return
 
+        if path == "/api/trash":
+            self._send_json(200, {"items": self.service.list_trash()})
+            return
+
+        if path == "/api/trash/quarantine":
+            self._send_json(200, {"items": self.service.list_quarantined_trash()})
+            return
+
         if len(parts) == 3 and parts[0] == "api" and parts[1] == "persons":
             person_id = unquote(parts[2])
             self._send_json(200, self.service.get_person_bundle(person_id))
@@ -372,6 +380,11 @@ class FamilyTreeRequestHandler(BaseHTTPRequestHandler):
         if path == "/api/persons":
             created = self.service.create_person(self._read_json())
             self._send_json(201, {"person": created})
+            return
+
+        if len(parts) == 4 and parts[:2] == ["api", "trash"] and parts[3] == "restore":
+            trash_item_id = unquote(parts[2])
+            self._send_json(200, self.service.restore_person_from_trash(trash_item_id))
             return
 
         if len(parts) == 4 and parts[:2] == ["api", "persons"]:
