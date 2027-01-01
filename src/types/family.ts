@@ -225,9 +225,9 @@ export interface TrashItem {
 
 export interface QuarantinedTrashItem {
   trash_item_id: string;
-  person_id: string;
+  person_id: unknown;
   status: 'quarantined';
-  reason: string;
+  reason: unknown;
   quarantined_at?: string;
-  previous_status?: string;
+  previous_status?: unknown;
 }
