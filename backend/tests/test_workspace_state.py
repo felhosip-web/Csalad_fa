@@ -323,5 +323,35 @@ class WorkspaceStateFileTests(unittest.TestCase):
             self.assertEqual(raised.exception.code, "CHECKSUM_MISMATCH")
 
 
+    def test_invalid_tombstone_is_quarantined_without_blocking_other_entries(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "workspace"
+            service = FamilyTreeService(root)
+            first = service.create_person({"full_name": "Első személy"})
+            second = service.create_person({"full_name": "Második személy"})
+            service.delete_person(first["id"])
+            service.delete_person(second["id"])
+
+            document = read_state_file(root, "trash")
+            target = next(item for item in document["items"] if item["person_id"] == first["id"])
+            target["payload"]["person"]["full_name"] = 42
+            (root / TRASH_FILE).write_text(
+                json.dumps(document, ensure_ascii=False), encoding="utf-8"
+            )
+
+            visible = service.list_trash()
+            quarantined = service.list_quarantined_trash()
+
+            self.assertEqual([item["person_id"] for item in visible], [second["id"]])
+            self.assertEqual(len(quarantined), 1)
+            self.assertEqual(quarantined[0]["person_id"], first["id"])
+            self.assertIn("full_name", quarantined[0]["reason"])
+            persisted = read_state_file(root, "trash")
+            quarantined_entry = next(
+                item for item in persisted["items"] if item["person_id"] == first["id"]
+            )
+            self.assertEqual(quarantined_entry["status"], "quarantined")
+            self.assertEqual(quarantined_entry["quarantine_original_entry"]["payload"]["person"]["full_name"], 42)
+
 if __name__ == "__main__":
     unittest.main()

@@ -46,3 +46,11 @@ A GEDCOM, `.ftree`, üresfa- és mintaadat-csere teljes DB/metaadat/média-gener
 - \`POST /api/unknown-parent-slots\` — \`{ "child_id", "union_id": null, "relation_type": "biological" }\` — Explicit ismeretlen szülői hely rögzítése, fiktív személy létrehozása nélkül.
 - `DELETE /api/unknown-parent-slots/{slot_id}` — Ismeretlen szülői hely törlése; JSON-törzsben kötelező az `expected_workspace_revision`.
 - `POST /api/unknown-parent-slots/{slot_id}/resolve` — `{ "parent_id", "union_id": null, "expected_workspace_revision": "..." }` — Revízióval védett feloldás; az ellenőrzés és a tranzakció ugyanazon workspace lock alatt fut.
+
+
+### Tombstone quarantine diagnostics
+
+- `GET /api/trash` returns only restorable deleted entries. Quarantined entries are never included in the normal restore list.
+- `GET /api/trash/quarantine` returns diagnostic summaries with the tombstone ID, person ID when available, quarantine reason, timestamp, and previous state.
+- Quarantined tombstones remain persisted with their original entry payload. They are excluded from automatic recovery and require a future explicit repair workflow.
+- Item-level tombstone validation failures are quarantined independently. Workspace envelope corruption and SQLite, filesystem, or sidecar I/O failures remain fail-closed.

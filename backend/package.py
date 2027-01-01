@@ -38,11 +38,18 @@ def _trash_referenced_media(workspace_dir: Path) -> set[str]:
     document = read_state_file(workspace_dir, "trash")
     referenced: set[str] = set()
     for item in document["items"]:
-        if item.get("status") not in {"pending", "deleted", "restoring"}:
+        if item.get("status") not in {"pending", "deleted", "restoring", "quarantined"}:
             continue
         payload = item.get("payload")
         person = payload.get("person") if isinstance(payload, dict) else None
         relative = person.get("avatar_path") if isinstance(person, dict) else None
+        if not isinstance(relative, str):
+            original = item.get("quarantine_original_entry")
+            original_payload = original.get("payload") if isinstance(original, dict) else None
+            original_person = (
+                original_payload.get("person") if isinstance(original_payload, dict) else None
+            )
+            relative = original_person.get("avatar_path") if isinstance(original_person, dict) else None
         if isinstance(relative, str) and "\\" not in relative:
             normalized = relative.lstrip("/")
             parts = PurePosixPath(normalized).parts

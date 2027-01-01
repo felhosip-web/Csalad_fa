@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+from datetime import datetime, timezone
 from pathlib import Path
 import tempfile
 import uuid
@@ -215,9 +216,7 @@ def read_state_file(
                 "trash_item_id": item_id,
                 "status": "quarantined",
                 "quarantine_reason": str(exc),
-                "quarantine_at": __import__("datetime").datetime.now(
-                    __import__("datetime").timezone.utc
-                ).isoformat(),
+                "quarantine_at": datetime.now(timezone.utc).isoformat(),
                 "quarantine_original_entry": raw_item,
                 "_quarantine_pending": True,
             }
@@ -288,13 +287,13 @@ def ensure_workspace_state_files(workspace_dir: str | Path) -> None:
         root, "trash", quarantine_invalid_trash_items=True
     ) if trash_path.exists() else None
     undo = read_state_file(root, "undo") if undo_path.exists() else None
+    if trash and undo and trash["workspace_id"] != undo["workspace_id"]:
+        raise WorkspaceRecoveryError("A Lomtár és az Undo másik workspace-hez tartozik.")
     if trash and trash.pop("_quarantine_pending", False):
         trash["revision"] += 1
         for item in trash["items"]:
             item.pop("_quarantine_pending", None)
         _atomic_write(trash_path, trash)
-    if trash and undo and trash["workspace_id"] != undo["workspace_id"]:
-        raise WorkspaceRecoveryError("A Lomtár és az Undo másik workspace-hez tartozik.")
     workspace_id = (
         trash["workspace_id"] if trash else
         undo["workspace_id"] if undo else
