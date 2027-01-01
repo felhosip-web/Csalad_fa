@@ -67,6 +67,7 @@ export function TrashPanel({ workspaceRevision, onRestored, onError }: TrashPane
     if (confirmId !== item.trash_item_id || restoringId) return;
     setRestoringId(item.trash_item_id);
     ++loadRequestSeqRef.current;
+    setRefreshing(false);
     try {
       const result = await familyApi.restoreTrashItem(item.trash_item_id);
       ++loadRequestSeqRef.current;
