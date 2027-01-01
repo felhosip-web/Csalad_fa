@@ -1,8 +1,8 @@
 import { useCallback, useEffect, useState } from 'react';
 import { AlertTriangle, Archive, RefreshCw, RotateCcw } from 'lucide-react';
 import { familyApi } from '../api/client';
-import type { QuarantinedTrashItem, TrashItem } from '../types/family';
-import { formatCardYears, formatTimestampHu, getInitials, GENDER_LABELS } from '../utils/hungarian';
+import { GENDER_LABELS, type QuarantinedTrashItem, type TrashItem } from '../types/family';
+import { formatCardYears, formatTimestampHu, getInitials } from '../utils/hungarian';
 
 interface TrashPanelProps {
   onRestored: (personId: string, message: string) => Promise<void>;
