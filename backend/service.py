@@ -354,7 +354,15 @@ class FamilyTreeService:
         )
 
     def _write_trash_items(self, current: dict[str, Any], items: list[dict[str, Any]]) -> dict[str, Any]:
-        updated = {**current, "revision": current["revision"] + 1, "items": items}
+        updated = {
+            key: value for key, value in current.items()
+            if key != "_quarantine_pending"
+        }
+        updated["revision"] = current["revision"] + 1
+        updated["items"] = [
+            {key: value for key, value in item.items() if key != "_quarantine_pending"}
+            for item in items
+        ]
         return write_state_file(
             self.workspace_dir, "trash", updated, expected_revision=current["revision"]
         )

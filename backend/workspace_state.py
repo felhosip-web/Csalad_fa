@@ -266,7 +266,11 @@ def write_state_file(
     with workspace_operation(workspace_dir):
         path = Path(workspace_dir) / (TRASH_FILE if kind == "trash" else UNDO_FILE)
         validated = _validate_document(document, kind=kind)
-        current = read_state_file(workspace_dir, kind)
+        current = read_state_file(
+            workspace_dir,
+            kind,
+            quarantine_invalid_trash_items=(kind == "trash"),
+        )
         if validated["workspace_id"] != current["workspace_id"]:
             raise WorkspaceRecoveryError(f"A {path.name} workspace-azonosítója nem változtatható meg.")
         if expected_revision is not None and current["revision"] != expected_revision:
