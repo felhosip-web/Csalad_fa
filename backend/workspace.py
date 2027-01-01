@@ -17,7 +17,7 @@ from typing import BinaryIO, Iterator
 
 from .db import assert_no_open_sqlite_connections
 from .models import WorkspaceRecoveryError, WorkspaceSwapError
-from .workspace_state import TRASH_FILE, UNDO_FILE, read_state_file
+from .workspace_state import TRASH_FILE, UNDO_FILE, read_state_file, write_state_file
 
 _JOURNAL_NAME = ".workspace-journal.json"
 _TRANSACTION_JOURNAL_NAME = "journal.json"
@@ -644,6 +644,31 @@ def replace_workspace(workspace_dir: str | Path, prepared_workspace: str | Path)
     prepared = Path(prepared_workspace).resolve()
     with workspace_operation(root):
         _verify_workspace(prepared, check_checksums=True)
+
+        # A workspace replacement is itself a destructive boundary for
+        # process-local Undo snapshots. Advance the staged generation beyond
+        # both the live and imported values before installing any files. This
+        # keeps stale snapshots in other service instances unusable even when
+        # the imported workspace carries an older undo.json.
+        live_undo = read_state_file(root, "undo")
+        staged_undo = read_state_file(prepared, "undo")
+        live_generation = live_undo.get("undo_generation", 0)
+        staged_generation = staged_undo.get("undo_generation", 0)
+        target_generation = max(live_generation, staged_generation) + 1
+        while staged_generation < target_generation:
+            staged_undo = {
+                **staged_undo,
+                "revision": staged_undo["revision"] + 1,
+                "undo_generation": staged_generation + 1,
+            }
+            staged_undo = write_state_file(
+                prepared,
+                "undo",
+                staged_undo,
+                expected_revision=staged_undo["revision"] - 1,
+            )
+            staged_generation = staged_undo["undo_generation"]
+
         try:
             assert_no_open_sqlite_connections(root / "family.db")
             _assert_windows_sqlite_files_unlocked(root)
