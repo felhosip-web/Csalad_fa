@@ -399,5 +399,41 @@ class WorkspaceStateFileTests(unittest.TestCase):
             self.assertEqual(quarantined_entry["status"], "quarantined")
             self.assertEqual(quarantined_entry["quarantine_original_entry"]["payload"]["person"]["full_name"], 42)
 
+    def test_workspace_replacement_advances_generation_and_invalidates_other_service_undo(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "workspace"
+            first_service = FamilyTreeService(root)
+            second_service = FamilyTreeService(root)
+
+            person = first_service.create_person({"full_name": "Régi személy"})
+            generation_before = read_state_file(root, "undo")["undo_generation"]
+
+            second_service.create_new_tree("Új családfa")
+
+            generation_after = read_state_file(root, "undo")["undo_generation"]
+            self.assertGreater(generation_after, generation_before)
+            self.assertEqual(second_service.list_persons(), [])
+            with self.assertRaisesRegex(Exception, "érvényét vesztette"):
+                first_service.undo_last_action()
+            self.assertEqual(first_service.list_persons(), [])
+
+    def test_commit_undo_does_not_read_sidecar_after_mutation_commit(self) -> None:
+        from unittest.mock import patch
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "workspace"
+            service = FamilyTreeService(root)
+            snapshot = service._make_undo_snapshot("post-commit publication")
+
+            with patch(
+                "backend.service.read_state_file",
+                side_effect=OSError("transient sidecar read failure"),
+            ):
+                service._commit_undo(snapshot)
+
+            self.assertEqual(len(service._undo_stack), 1)
+            self.assertEqual(service._undo_stack[-1].label, "post-commit publication")
+
+
 if __name__ == "__main__":
     unittest.main()
