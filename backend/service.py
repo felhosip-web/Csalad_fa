@@ -60,6 +60,7 @@ from .workspace_state import TRASH_FILE, UNDO_FILE, read_state_file, write_state
 @dataclass
 class _UndoSnapshot:
     label: str
+    undo_generation: int
     db_bytes: bytes
     meta_bytes: bytes
     trash_bytes: bytes
@@ -159,8 +160,10 @@ class FamilyTreeService:
             except ValidationError:
                 pass
 
+        undo_document = read_state_file(self.workspace_dir, "undo")
         return _UndoSnapshot(
             label=label,
+            undo_generation=undo_document.get("undo_generation", 0),
             db_bytes=db_bytes,
             meta_bytes=(self.workspace_dir / "meta.json").read_bytes(),
             trash_bytes=(self.workspace_dir / TRASH_FILE).read_bytes(),
@@ -169,18 +172,53 @@ class FamilyTreeService:
         )
 
     @_workspace_synchronized
+    def _advance_undo_generation(self) -> int:
+        """Durably invalidate all snapshots created before a destructive boundary."""
+        current = read_state_file(self.workspace_dir, "undo")
+        updated = {
+            **current,
+            "revision": current["revision"] + 1,
+            "undo_generation": current.get("undo_generation", 0) + 1,
+            "operations": [],
+        }
+        write_state_file(
+            self.workspace_dir,
+            "undo",
+            updated,
+            expected_revision=current["revision"],
+        )
+        self._undo_stack.clear()
+        return updated["undo_generation"]
+
+    @_workspace_synchronized
     def undo_last_action(self) -> dict[str, Any]:
         """Restore the workspace to the state prior to the latest mutation."""
         if not self._undo_stack:
             raise ValidationError("Nincs visszavonható művelet.")
         snap = self._undo_stack[-1]
+        current_undo = read_state_file(self.workspace_dir, "undo")
+        current_generation = current_undo.get("undo_generation", 0)
+        if snap.undo_generation != current_generation:
+            # This also protects service instances that retained an old
+            # process-local stack when another instance invalidated Undo.
+            self._undo_stack.clear()
+            raise ValidationError(
+                "A korábbi Undo-előzmény érvényét vesztette egy végleges adatkezelési művelet miatt."
+            )
         with tempfile.TemporaryDirectory(prefix="ftree_undo_") as tmp_dir:
             staged = Path(tmp_dir) / "workspace"
             staged.mkdir()
             (staged / "family.db").write_bytes(snap.db_bytes)
             (staged / "meta.json").write_bytes(snap.meta_bytes)
             (staged / TRASH_FILE).write_bytes(snap.trash_bytes)
-            (staged / UNDO_FILE).write_bytes(snap.undo_bytes)
+            # Snapshot restoration must never roll back the durable generation
+            # barrier. Preserve the current value in the staged sidecar.
+            snapshot_undo = json.loads(snap.undo_bytes.decode("utf-8"))
+            snapshot_undo["undo_generation"] = current_generation
+            (staged / UNDO_FILE).write_text(
+                json.dumps(snapshot_undo, ensure_ascii=False, sort_keys=True, indent=2) + "\\n",
+                encoding="utf-8",
+            )
             current_media = self.workspace_dir / "media"
             if current_media.is_dir():
                 shutil.copytree(current_media, staged / "media")
