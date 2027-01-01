@@ -50,15 +50,12 @@ def _trash_referenced_media(workspace_dir: Path) -> set[str]:
                 original_payload.get("person") if isinstance(original_payload, dict) else None
             )
             relative = original_person.get("avatar_path") if isinstance(original_person, dict) else None
-        if isinstance(relative, str) and "\\" not in relative:
+        if isinstance(relative, str) and relative:
             normalized = relative.lstrip("/")
-            parts = PurePosixPath(normalized).parts
-            if (
-                normalized.startswith("media/")
-                and parts
-                and all(part not in {"", ".", ".."} for part in parts)
-            ):
-                referenced.add(normalized)
+            parts = normalized.split("/")
+            # Keep malformed non-empty references so export/finalization can
+            # reject them before any filesystem access instead of omitting them.
+            referenced.add(normalized)
     return referenced
 
 def compute_sha256(file_path: Path) -> str:

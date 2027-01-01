@@ -908,11 +908,17 @@ class FamilyTreeService:
         """Check live-person and recoverable-tombstone references before unlinking media."""
         if not avatar_path:
             return False
+        normalized_path = avatar_path.lstrip("/")
         conn, _repo = self._repo()
         try:
-            if conn.execute(
-                "SELECT 1 FROM persons WHERE avatar_path = ? LIMIT 1;", (avatar_path,)
-            ).fetchone():
+            live_paths = conn.execute(
+                "SELECT avatar_path FROM persons WHERE avatar_path != '';"
+            ).fetchall()
+            if any(
+                isinstance(row["avatar_path"], str)
+                and row["avatar_path"].lstrip("/") == normalized_path
+                for row in live_paths
+            ):
                 return True
         finally:
             conn.close()
@@ -923,14 +929,22 @@ class FamilyTreeService:
                 continue
             payload = item.get("payload")
             person = payload.get("person") if isinstance(payload, dict) else None
-            if isinstance(person, dict) and person.get("avatar_path") == avatar_path:
+            if (
+                isinstance(person, dict)
+                and isinstance(person.get("avatar_path"), str)
+                and person["avatar_path"].lstrip("/") == normalized_path
+            ):
                 return True
             original = item.get("quarantine_original_entry")
             original_payload = original.get("payload") if isinstance(original, dict) else None
             original_person = (
                 original_payload.get("person") if isinstance(original_payload, dict) else None
             )
-            if isinstance(original_person, dict) and original_person.get("avatar_path") == avatar_path:
+            if (
+                isinstance(original_person, dict)
+                and isinstance(original_person.get("avatar_path"), str)
+                and original_person["avatar_path"].lstrip("/") == normalized_path
+            ):
                 return True
         return False
 
@@ -1694,18 +1708,22 @@ class FamilyTreeService:
             original_payload = original.get("payload") if isinstance(original, dict) else None
             return original_payload if isinstance(original_payload, dict) else {}
 
+        def retained_rows(row: Any, key: str) -> list[Any]:
+            value = retained_tombstone_payload(row).get(key)
+            return value if isinstance(value, list) else []
+
         reserved_union_ids = {
             str(union["id"])
             for row in trash_items if isinstance(row, dict)
             and row.get("status") != "permanently_deleted"
-            for union in retained_tombstone_payload(row).get("unions_before", [])
+            for union in retained_rows(row, "unions_before")
             if isinstance(union, dict) and union.get("id")
         }
         reserved_source_ids = {
             str(link["source_id"])
             for row in trash_items if isinstance(row, dict)
             and row.get("status") != "permanently_deleted"
-            for link in retained_tombstone_payload(row).get("person_sources", [])
+            for link in retained_rows(row, "person_sources")
             if isinstance(link, dict) and link.get("source_id")
         }
 
@@ -1861,10 +1879,30 @@ class FamilyTreeService:
                 existing_media = [p.avatar_path for p in repo.list_persons() if p.avatar_path]
             finally:
                 conn.close()
+            def retained_avatar_path(row: dict[str, Any]) -> str:
+                payload = retained_tombstone_payload(row)
+                person = payload.get("person")
+                avatar_path = person.get("avatar_path") if isinstance(person, dict) else None
+                if not isinstance(avatar_path, str) or not avatar_path:
+                    original = row.get("quarantine_original_entry")
+                    original_payload = (
+                        original.get("payload") if isinstance(original, dict) else None
+                    )
+                    original_person = (
+                        original_payload.get("person")
+                        if isinstance(original_payload, dict) else None
+                    )
+                    avatar_path = (
+                        original_person.get("avatar_path")
+                        if isinstance(original_person, dict) else None
+                    )
+                return avatar_path if isinstance(avatar_path, str) else ""
+
             tombstone_media = [
-                str(row.get("payload", {}).get("person", {}).get("avatar_path") or "")
+                retained_avatar_path(row)
                 for row in self._trash_document()["items"]
-                if row.get("status") in {"pending", "deleted", "restoring"}
+                if isinstance(row, dict)
+                and row.get("status") in {"pending", "deleted", "restoring", "quarantined"}
             ]
             preserved_media = sorted({path for path in [*existing_media, *tombstone_media] if path})
             for relative in preserved_media:
