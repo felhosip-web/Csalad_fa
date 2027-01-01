@@ -53,6 +53,10 @@ def _validate_document(value: Any, *, kind: str) -> dict[str, Any]:
     revision = value.get("revision")
     if type(revision) is not int or revision < 0:
         raise WorkspaceRecoveryError(f"A {filename} revíziószáma érvénytelen.")
+    if kind == "undo":
+        generation = value.get("undo_generation", 0)
+        if type(generation) is not int or generation < 0:
+            raise WorkspaceRecoveryError("Az undo.json generációszáma érvénytelen.")
     entries = value.get(collection_key)
     if not isinstance(entries, list):
         raise WorkspaceRecoveryError(f"A {filename} {collection_key} mezője nem lista.")
@@ -168,6 +172,7 @@ def empty_state_document(kind: str, workspace_id: str) -> dict[str, Any]:
         "format_version": STATE_FORMAT_VERSION,
         "workspace_id": workspace_id,
         "revision": 0,
+        **({"undo_generation": 0} if kind == "undo" else {}),
         "items" if kind == "trash" else "operations": [],
     }
 
@@ -187,6 +192,11 @@ def read_state_file(
         value = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
         raise WorkspaceRecoveryError(f"A {path.name} hiányzik vagy sérült.") from exc
+
+    # Backward compatibility: pre-generation v1 undo.json files start at
+    # generation zero. The normalized value is persisted on the next write.
+    if kind == "undo" and isinstance(value, dict):
+        value.setdefault("undo_generation", 0)
 
     if not quarantine_invalid_trash_items or kind != "trash":
         return _validate_document(value, kind=kind)
@@ -277,6 +287,13 @@ def write_state_file(
             raise WorkspaceRecoveryError(f"A {path.name} revíziója időközben megváltozott.")
         if validated["revision"] != current["revision"] + 1:
             raise WorkspaceRecoveryError(f"A {path.name} új revíziójának pontosan eggyel kell nőnie.")
+        if kind == "undo":
+            current_generation = current.get("undo_generation", 0)
+            next_generation = validated.get("undo_generation", 0)
+            if next_generation not in {current_generation, current_generation + 1}:
+                raise WorkspaceRecoveryError(
+                    "Az Undo generációja nem csökkenthető, és egyszerre csak eggyel növelhető."
+                )
         _atomic_write(path, validated)
         return validated
 
