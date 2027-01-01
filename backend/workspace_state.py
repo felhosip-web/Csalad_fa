@@ -17,47 +17,6 @@ TRASH_FORMAT = "csaladfa-trash"
 UNDO_FORMAT = "csaladfa-undo"
 STATE_FORMAT_VERSION = 1
 
-_PERSON_TEXT_FIELDS = (
-    "id", "full_name", "birth_name", "gender", "birth_date", "death_date",
-    "avatar_path", "notes", "created_at", "updated_at",
-)
-_UNION_ROW = (
-    ("id", "partner1_id", "status", "start_date", "end_date", "notes", "created_at", "updated_at"),
-    ("partner2_id",),
-)
-_RELATION_ROW = (("child_id", "parent_id", "relation_type", "created_at"), ("union_id",))
-_SLOT_ROW = (("id", "child_id", "relation_type", "created_at"), ("union_id",))
-_PAYLOAD_ROWS = {
-    "unions_before": _UNION_ROW,
-    "relations": _RELATION_ROW,
-    "unknown_parent_slots": _SLOT_ROW,
-    "person_sources": (("person_id", "source_id", "citation_note", "created_at"), ()),
-    "gedcom_metadata": (("entity_type", "entity_id", "payload_json"), ()),
-}
-_AFTER_ROWS = {
-    "unions_after": _UNION_ROW,
-    "relations_after": _RELATION_ROW,
-    "unknown_parent_slots_after": _SLOT_ROW,
-}
-
-
-def _has_text_fields(row: Any, required: tuple[str, ...], nullable: tuple[str, ...] = ()) -> bool:
-    return (
-        isinstance(row, dict)
-        and all(isinstance(row.get(key), str) for key in required)
-        and all(key in row and isinstance(row[key], (str, type(None))) for key in nullable)
-    )
-
-
-def _validate_tombstone_rows(
-    container: dict[str, Any], schemas: dict[str, tuple[tuple[str, ...], tuple[str, ...]]]
-) -> None:
-    for key, (required, nullable) in schemas.items():
-        rows = container.get(key, [])
-        if not isinstance(rows, list) or any(
-            not _has_text_fields(row, required, nullable) for row in rows
-        ):
-            raise WorkspaceRecoveryError(f"A {TRASH_FILE} egyik {key} mezője érvénytelen.")
 
 
 def _fsync_directory(path: Path) -> None:
@@ -97,32 +56,103 @@ def _validate_document(value: Any, *, kind: str) -> dict[str, Any]:
     if not isinstance(entries, list):
         raise WorkspaceRecoveryError(f"A {filename} {collection_key} mezője nem lista.")
     seen: set[str] = set()
+
+    def require_row(row: Any, required: dict[str, type | tuple[type, ...]], label: str) -> None:
+        if not isinstance(row, dict):
+            raise WorkspaceRecoveryError(f"A {filename} {label} mezője nem objektum.")
+        for field, expected_type in required.items():
+            if field not in row or not isinstance(row[field], expected_type):
+                raise WorkspaceRecoveryError(
+                    f"A {filename} {label}.{field} mezője hiányzik vagy érvénytelen."
+                )
+
+    person_schema = {
+        "id": str, "full_name": str, "birth_name": str, "gender": str,
+        "birth_date": str, "death_date": str, "avatar_path": str, "notes": str,
+        "created_at": str, "updated_at": str,
+    }
+    union_schema = {
+        "id": str, "partner1_id": str, "partner2_id": (str, type(None)),
+        "status": str, "start_date": str, "end_date": str, "notes": str,
+        "created_at": str, "updated_at": str,
+    }
+    relation_schema = {
+        "child_id": str, "parent_id": str, "union_id": (str, type(None)),
+        "relation_type": str, "created_at": str,
+    }
+    slot_schema = {
+        "id": str, "child_id": str, "union_id": (str, type(None)),
+        "relation_type": str, "created_at": str,
+    }
+    person_source_schema = {
+        "person_id": str, "source_id": str, "citation_note": str, "created_at": str,
+    }
+    metadata_schema = {"entity_type": str, "entity_id": str, "payload_json": str}
+
     for entry in entries:
-        if not isinstance(entry, dict):
-            raise WorkspaceRecoveryError(f"A {filename} egyik bejegyzése nem objektum.")
-        entry_id = entry.get(id_key)
-        if not isinstance(entry_id, str) or not entry_id or entry_id in seen:
+        require_row(entry, {id_key: str}, "bejegyzés")
+        entry_id = entry[id_key]
+        if not entry_id or entry_id in seen:
             raise WorkspaceRecoveryError(f"A {filename} bejegyzésazonosítója hiányzik vagy ismétlődik.")
         seen.add(entry_id)
-        if kind == "trash" and "status" in entry:
-            status = entry.get("status")
-            if not isinstance(status, str) or status not in {"pending", "deleted", "restored", "permanently_deleted"}:
-                raise WorkspaceRecoveryError(f"A {filename} egyik bejegyzésének állapota érvénytelen.")
-            person_id = entry.get("person_id")
-            if not isinstance(person_id, str) or not person_id:
-                raise WorkspaceRecoveryError(f"A {filename} egyik bejegyzéséből hiányzik a személyazonosító.")
-            if status in {"pending", "deleted", "restored"}:
-                payload = entry.get("payload")
-                person = payload.get("person") if isinstance(payload, dict) else None
-                if (
-                    not _has_text_fields(person, _PERSON_TEXT_FIELDS)
-                    or person["id"] != person_id
-                    or type(person.get("is_living")) not in (bool, int)
-                    or person["is_living"] not in (0, 1)
-                ):
-                    raise WorkspaceRecoveryError(f"A {filename} egyik személy-adatcsomagja hiányzik vagy érvénytelen.")
-                _validate_tombstone_rows(payload, _PAYLOAD_ROWS)
-                _validate_tombstone_rows(entry, _AFTER_ROWS)
+        if kind != "trash" or "status" not in entry:
+            continue
+
+        status = entry.get("status")
+        if not isinstance(status, str) or status not in {
+            "pending", "deleted", "restoring", "restored", "permanently_deleted"
+        }:
+            raise WorkspaceRecoveryError(f"A {filename} egyik bejegyzésének állapota érvénytelen.")
+        require_row(entry, {"person_id": str}, "bejegyzés")
+        if not entry["person_id"]:
+            raise WorkspaceRecoveryError(f"A {filename} egyik bejegyzéséből hiányzik a személyazonosító.")
+        if status == "permanently_deleted":
+            continue
+
+        payload = entry.get("payload")
+        require_row(payload, {"person": dict}, "payload")
+        person = payload["person"]
+        require_row(person, person_schema, "payload.person")
+        if (
+            not person["id"]
+            or person["id"] != entry["person_id"]
+            or type(person.get("is_living")) not in (bool, int)
+            or person["is_living"] not in (0, 1)
+        ):
+            raise WorkspaceRecoveryError(
+                f"A {filename} személyazonosítója vagy életbenléti jelzője érvénytelen."
+            )
+
+        payload_fields = {
+            "unions_before": union_schema,
+            "relations": relation_schema,
+            "unknown_parent_slots": slot_schema,
+            "person_sources": person_source_schema,
+            "gedcom_metadata": metadata_schema,
+        }
+        for field, schema in payload_fields.items():
+            rows = payload.get(field)
+            if not isinstance(rows, list):
+                raise WorkspaceRecoveryError(
+                    f"A {filename} payload.{field} mezője hiányzik vagy nem lista."
+                )
+            for index, row in enumerate(rows):
+                require_row(row, schema, f"payload.{field}[{index}]")
+
+        if status in {"deleted", "restoring", "restored"}:
+            after_fields = {
+                "unions_after": union_schema,
+                "relations_after": relation_schema,
+                "unknown_parent_slots_after": slot_schema,
+            }
+            for field, schema in after_fields.items():
+                rows = entry.get(field)
+                if not isinstance(rows, list):
+                    raise WorkspaceRecoveryError(
+                        f"A {filename} {field} mezője hiányzik vagy nem lista."
+                    )
+                for index, row in enumerate(rows):
+                    require_row(row, schema, f"{field}[{index}]")
     return value
 
 

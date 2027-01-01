@@ -8,6 +8,7 @@ import io
 import json
 import os
 import re
+import shutil
 import sqlite3
 import subprocess
 import sys
@@ -357,14 +358,46 @@ class SchemaAndServiceTests(unittest.TestCase):
     def test_interrupted_restore_is_reconciled_before_person_edit(self) -> None:
         person = self.service.create_person({"full_name": "Visszaállított személy"})
         deleted = self.service.delete_person(person["id"])
+        original_write = self.service._write_trash_items
 
-        with mock.patch.object(self.service, "_write_trash_items", side_effect=OSError("simulated write failure")):
+        def fail_only_restore_finalization(current, items):
+            target = next(
+                row for row in items
+                if row["trash_item_id"] == deleted["trash_item_id"]
+            )
+            if target.get("status") == "restored":
+                raise OSError("simulated restore finalize failure")
+            return original_write(current, items)
+
+        with mock.patch.object(
+            self.service,
+            "_write_trash_items",
+            side_effect=fail_only_restore_finalization,
+        ):
             with self.assertRaises(OSError):
                 self.service.restore_person_from_trash(deleted["trash_item_id"])
-            with self.assertRaises(OSError):
-                self.service.update_person(person["id"], {"full_name": "Új név"})
-            self.assertEqual(self.service.list_persons(), [person])
 
+            trash_document = json.loads((self.workspace / "trash.json").read_text(encoding="utf-8"))
+            tombstone = next(
+                row for row in trash_document["items"]
+                if row["trash_item_id"] == deleted["trash_item_id"]
+            )
+            self.assertEqual(tombstone["status"], "restoring")
+
+            # list_persons triggers recovery, so inspect the committed SQLite
+            # row directly while the sidecar-finalization failure is injected.
+            conn = connect_sqlite(self.service.db_path)
+            try:
+                restored_row = conn.execute(
+                    "SELECT id, full_name FROM persons WHERE id = ?;",
+                    (person["id"],),
+                ).fetchone()
+            finally:
+                conn.close()
+            self.assertIsNotNone(restored_row)
+            self.assertEqual(restored_row["full_name"], person["full_name"])
+
+        # The next normal service operation must reconcile the durable marker.
         updated = self.service.update_person(person["id"], {"full_name": "Új név"})
         restarted = FamilyTreeService(self.workspace)
         self.assertEqual(restarted.list_trash(), [])
@@ -2153,6 +2186,19 @@ class WorkspaceAtomicityTests(unittest.TestCase):
 
     def tearDown(self) -> None:
         self.tmp.cleanup()
+
+    def test_package_export_rejects_tombstone_media_when_media_directory_is_missing(self) -> None:
+        self.service.delete_person(self.person["id"])
+        shutil.rmtree(self.root / "media")
+        output = Path(self.tmp.name) / "existing-backup.ftree"
+        sentinel = b"previous valid backup"
+        output.write_bytes(sentinel)
+
+        with self.assertRaises(PackageError) as ctx:
+            export_ftree_package(self.root, output)
+
+        self.assertEqual(ctx.exception.code, "MISSING_TOMBSTONE_MEDIA")
+        self.assertEqual(output.read_bytes(), sentinel)
 
     def _workspace_state(self, service: FamilyTreeService | None = None) -> tuple:
         current = service or self.service

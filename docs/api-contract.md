@@ -24,7 +24,9 @@ A GEDCOM, `.ftree`, üresfa- és mintaadat-csere teljes DB/metaadat/média-gener
 - `POST /api/persons` — Új személy létrehozása (`full_name` kötelező; részleges dátumok pl. `"1954"`, `"1954-06"`, `"kb. 1920"` elfogadottak).
 - `GET /api/persons/{id}` — Személy részletes csomagja: `person`, `parents`, `unions` (partnerrel és közös gyerekekkel), `children`, `siblings` (`full` / `half`).
 - `PATCH /api/persons/{id}` — Részleges adatmódosítás.
-- `DELETE /api/persons/{id}` — Személy és kapcsolódó relációk törlése.
+- `DELETE /api/persons/{id}` — Személy és kapcsolódó relációk Lomtárba helyezése tartós tombstone-bejegyzéssel; a személy és kapcsolatai később visszaállíthatók.
+- `GET /api/trash` — A visszaállítható Lomtár-bejegyzések listája.
+- `POST /api/trash/{trash_item_id}/restore` — A kiválasztott személy és a megőrzött kapcsolatai visszaállítása; ütközés vagy megváltozott függőség esetén HTTP 409.
 - `POST /api/persons/{id}/avatar` — Portrékép feltöltése és optimalizálása.
 - `DELETE /api/persons/{id}/avatar` — Portrékép eltávolítása.
 

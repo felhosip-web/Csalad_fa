@@ -18,7 +18,7 @@ from . import __version__
 from .db import CURRENT_SCHEMA_VERSION, connect_sqlite, ensure_schema
 from .models import ConflictError, PackageError, TreeMeta, WorkspaceRecoveryError
 from .repository import FamilyRepository
-from .workspace_state import ensure_workspace_state_files
+from .workspace_state import ensure_workspace_state_files, read_state_file
 from .validators import utc_now_iso
 from .workspace import replace_workspace
 
@@ -31,6 +31,21 @@ MAX_ARCHIVE_ENTRIES = 5000
 MAX_ARCHIVE_UNCOMPRESSED_BYTES = 250 * 1024 * 1024  # 250 MB
 _SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$", re.IGNORECASE)
 
+
+
+def _trash_referenced_media(workspace_dir: Path) -> set[str]:
+    """Return avatar files retained by recoverable tombstones in this workspace."""
+    document = read_state_file(workspace_dir, "trash")
+    referenced: set[str] = set()
+    for item in document["items"]:
+        if item.get("status") not in {"pending", "deleted", "restoring"}:
+            continue
+        payload = item.get("payload")
+        person = payload.get("person") if isinstance(payload, dict) else None
+        relative = person.get("avatar_path") if isinstance(person, dict) else None
+        if isinstance(relative, str) and relative.startswith("media/") and "\\" not in relative:
+            referenced.add(relative)
+    return referenced
 
 def compute_sha256(file_path: Path) -> str:
     """Compute lowercase hexadecimal SHA-256 digest for a file."""
@@ -214,6 +229,8 @@ def finalize_workspace(workspace_dir: Path) -> TreeMeta:
             referenced_media = {str(row["avatar_path"]).lstrip("/") for row in avatar_rows}
         finally:
             conn.close()
+        ensure_workspace_state_files(workspace_dir)
+        referenced_media.update(_trash_referenced_media(workspace_dir))
         _snapshot_sqlite(db_path, workspace_dir / ".family-clean.db")
         clean_db = workspace_dir / ".family-clean.db"
         integrity_conn = sqlite3.connect(f"{clean_db.resolve().as_uri()}?mode=ro", uri=True)
@@ -327,6 +344,8 @@ def export_ftree_package(workspace_dir: Path, output_path: Path) -> Path:
                 conn.close()
 
             ensure_workspace_state_files(workspace_dir)
+            tombstone_media = _trash_referenced_media(workspace_dir)
+            referenced_media.update(tombstone_media)
             sidecar_files: list[tuple[str, Path]] = [(name, workspace_dir / name) for name in ("trash.json", "undo.json")]
             media_files: list[tuple[str, Path]] = []
             checksums: dict[str, str] = {
@@ -335,6 +354,21 @@ def export_ftree_package(workspace_dir: Path, output_path: Path) -> Path:
             }
 
             media_root = (workspace_dir / "media").resolve()
+            # Tombstone portraits are mandatory backup content even when the
+            # entire media directory has disappeared. Validate them before
+            # touching/replacing the destination archive.
+            for rel in sorted(tombstone_media):
+                candidate = (workspace_dir / rel).resolve()
+                if (
+                    "\\" in rel
+                    or not rel.startswith("media/")
+                    or not candidate.is_relative_to(media_root)
+                    or not candidate.is_file()
+                ):
+                    raise PackageError(
+                        "A Lomtárban megőrzött portrékép hiányzik a munkaterületről.",
+                        code="MISSING_TOMBSTONE_MEDIA",
+                    )
             if media_root.is_dir():
                 for rel in sorted(referenced_media):
                     if "\\" in rel or not rel.startswith("media/"):
@@ -343,6 +377,11 @@ def export_ftree_package(workspace_dir: Path, output_path: Path) -> Path:
                     if candidate.is_file() and candidate.is_relative_to(media_root):
                         checksums[rel] = compute_sha256(candidate)
                         media_files.append((rel, candidate))
+                    elif rel in tombstone_media:
+                        raise PackageError(
+                            "A Lomtárban megőrzött portrékép hiányzik a munkaterületről.",
+                            code="MISSING_TOMBSTONE_MEDIA",
+                        )
 
             prev_meta = read_workspace_meta(workspace_dir)
             now = utc_now_iso()
@@ -662,6 +701,11 @@ def import_ftree_package_checked(
                 code="INVALID_DATABASE",
                 hint="Ellenőrizd, hogy ép .ftree fájlt választottál-e ki.",
             ) from exc
+
+        # Older archives may not contain sidecars. Create compatible empty ones
+        # before collecting tombstone media references and pruning the staging tree.
+        ensure_workspace_state_files(staging)
+        referenced_media.update(_trash_referenced_media(staging))
 
         # If checksums were enforced, verify no tampered/unlisted media file exists for referenced avatars
         if checksums_enforced and raw_meta is not None:
