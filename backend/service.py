@@ -247,7 +247,9 @@ class FamilyTreeService:
                 target.write_bytes(data)
             finalize_workspace(staged)
             try:
-                replace_workspace(self.workspace_dir, staged)
+                replace_workspace(
+                    self.workspace_dir, staged, preserve_undo_generation=True
+                )
             except WorkspaceSwapError as exc:
                 if exc.committed:
                     self._undo_stack.pop()
@@ -1972,7 +1974,9 @@ class FamilyTreeService:
                 "GEDCOM importálás", media_paths=preserved_media
             )
             try:
-                replace_workspace(self.workspace_dir, tmp_ws)
+                replace_workspace(
+                    self.workspace_dir, tmp_ws, preserve_undo_generation=True
+                )
             except WorkspaceSwapError as exc:
                 if exc.committed:
                     self._undo_stack.append(undo_snapshot)
