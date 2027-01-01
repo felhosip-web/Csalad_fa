@@ -844,6 +844,7 @@ class SchemaAndServiceTests(unittest.TestCase):
         item["quarantine_reason"] = "test malformed retained fields"
         item["quarantine_at"] = "2027-01-01T00:00:00Z"
         item["quarantine_original_entry"] = original
+        item["payload"]["person"]["avatar_path"] = None
         item["payload"]["unions_before"] = None
         item["payload"]["person_sources"] = None
         trash_path.write_text(json.dumps(document, ensure_ascii=False), encoding="utf-8")
