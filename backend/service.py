@@ -216,7 +216,7 @@ class FamilyTreeService:
             snapshot_undo = json.loads(snap.undo_bytes.decode("utf-8"))
             snapshot_undo["undo_generation"] = current_generation
             (staged / UNDO_FILE).write_text(
-                json.dumps(snapshot_undo, ensure_ascii=False, sort_keys=True, indent=2) + "\\n",
+                json.dumps(snapshot_undo, ensure_ascii=False, sort_keys=True, indent=2) + "\n",
                 encoding="utf-8",
             )
             current_media = self.workspace_dir / "media"
