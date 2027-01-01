@@ -638,8 +638,13 @@ def _install_path(source: Path, destination: Path, previous: Path) -> None:
     _fsync_directory(destination.parent)
 
 
-def replace_workspace(workspace_dir: str | Path, prepared_workspace: str | Path) -> None:
-    """Install a fully validated DB/meta/media generation with durable rollback."""
+def replace_workspace(
+    workspace_dir: str | Path,
+    prepared_workspace: str | Path,
+    *,
+    preserve_undo_generation: bool = False,
+) -> None:
+    """Install a validated workspace, invalidating stale Undo unless explicitly preserved."""
     root = Path(workspace_dir).resolve()
     prepared = Path(prepared_workspace).resolve()
     with workspace_operation(root):
@@ -650,24 +655,31 @@ def replace_workspace(workspace_dir: str | Path, prepared_workspace: str | Path)
         # both the live and imported values before installing any files. This
         # keeps stale snapshots in other service instances unusable even when
         # the imported workspace carries an older undo.json.
-        live_undo = read_state_file(root, "undo")
         staged_undo = read_state_file(prepared, "undo")
-        live_generation = live_undo.get("undo_generation", 0)
+        live_undo_path = root / UNDO_FILE
+        live_generation = (
+            read_state_file(root, "undo").get("undo_generation", 0)
+            if live_undo_path.is_file() and not live_undo_path.is_symlink()
+            else 0
+        )
         staged_generation = staged_undo.get("undo_generation", 0)
-        target_generation = max(live_generation, staged_generation) + 1
-        while staged_generation < target_generation:
+        target_generation = (
+            staged_generation
+            if preserve_undo_generation
+            else max(live_generation, staged_generation) + 1
+        )
+        if target_generation != staged_generation:
             staged_undo = {
                 **staged_undo,
                 "revision": staged_undo["revision"] + 1,
-                "undo_generation": staged_generation + 1,
+                "undo_generation": target_generation,
             }
-            staged_undo = write_state_file(
+            write_state_file(
                 prepared,
                 "undo",
                 staged_undo,
                 expected_revision=staged_undo["revision"] - 1,
             )
-            staged_generation = staged_undo["undo_generation"]
 
         # The staged sidecar is covered by meta.json checksums. Refresh that
         # entry after advancing its generation so the normal verified swap
