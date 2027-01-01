@@ -587,6 +587,7 @@ export default function App() {
           </div>
         ) : tab === 'trash' && snapshot ? (
           <TrashPanel
+            workspaceRevision={snapshot.workspace_revision}
             onRestored={async (personId, message) => {
               await loadSnapshot(personId, message);
             }}
