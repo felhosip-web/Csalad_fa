@@ -403,6 +403,32 @@ class SchemaAndServiceTests(unittest.TestCase):
         self.assertEqual(restarted.list_trash(), [])
         self.assertEqual(restarted.delete_person(person["id"])["deleted"], updated)
 
+    def test_undo_generation_barrier_invalidates_stale_snapshots_across_service_instances(self) -> None:
+        person = self.service.create_person({"full_name": "Végleges törlés előtti személy"})
+        stale_snapshot = self.service._make_undo_snapshot("pre-purge snapshot")
+        self.service._commit_undo(stale_snapshot)
+        deleted = self.service.delete_person(person["id"])
+
+        # A separate service instance advances the durable generation. The
+        # original instance deliberately retains its stale in-memory stack.
+        other_instance = FamilyTreeService(self.workspace)
+        self.assertEqual(other_instance._advance_undo_generation(), 1)
+        self.assertEqual(other_instance._undo_stack, [])
+
+        with self.assertRaisesRegex(ValidationError, "érvényét vesztette"):
+            self.service.undo_last_action()
+        self.assertEqual(self.service._undo_stack, [])
+        self.assertNotIn(
+            person["id"],
+            {row["id"] for row in self.service.get_tree_snapshot()["persons"]},
+        )
+        self.assertEqual(
+            [item["trash_item_id"] for item in self.service.list_trash()],
+            [deleted["trash_item_id"]],
+        )
+        from backend.workspace_state import read_state_file
+        self.assertEqual(read_state_file(self.workspace, "undo")["undo_generation"], 1)
+
     def test_tombstone_restore_refuses_to_overwrite_changed_union(self) -> None:
         person = self.service.create_person({"full_name": "Törölt partner"})
         partner = self.service.create_person({"full_name": "Megmaradó partner"})
