@@ -290,9 +290,9 @@ def write_state_file(
         if kind == "undo":
             current_generation = current.get("undo_generation", 0)
             next_generation = validated.get("undo_generation", 0)
-            if next_generation not in {current_generation, current_generation + 1}:
+            if next_generation < current_generation:
                 raise WorkspaceRecoveryError(
-                    "Az Undo generációja nem csökkenthető, és egyszerre csak eggyel növelhető."
+                    "Az Undo generációja nem csökkenthető."
                 )
         _atomic_write(path, validated)
         return validated
