@@ -349,7 +349,9 @@ class FamilyTreeService:
             conn.close()
 
     def _trash_document(self) -> dict[str, Any]:
-        return read_state_file(self.workspace_dir, "trash")
+        return read_state_file(
+            self.workspace_dir, "trash", quarantine_invalid_trash_items=True
+        )
 
     def _write_trash_items(self, current: dict[str, Any], items: list[dict[str, Any]]) -> dict[str, Any]:
         updated = {**current, "revision": current["revision"] + 1, "items": items}
@@ -360,12 +362,16 @@ class FamilyTreeService:
     def _recover_pending_tombstones(self) -> None:
         """Reconcile interrupted deletes and restores against the live SQLite rows."""
         current = self._trash_document()
-        changed = False
+        changed = bool(current.pop("_quarantine_pending", False))
         items: list[dict[str, Any]] = []
         conn, _repo = self._repo()
         try:
             for item in current["items"]:
                 status = item.get("status")
+                item.pop("_quarantine_pending", None)
+                if status == "quarantined":
+                    items.append(item)
+                    continue
                 if status not in {"pending", "deleted", "restoring"}:
                     items.append(item)
                     continue
@@ -432,10 +438,16 @@ class FamilyTreeService:
                     elif exact_match:
                         item = {**item, "status": "restored", "restored_at": utc_now_iso()}
                     else:
-                        raise WorkspaceRecoveryError(
-                            "A Lomtár visszaállítása félbeszakadt, és a személy adatai eltérnek; "
-                            "a munkaterület módosítását a biztonságos helyreállításig blokkoltam."
-                        )
+                        item = {
+                            **item,
+                            "status": "quarantined",
+                            "quarantine_previous_status": "restoring",
+                            "quarantine_reason": (
+                                "A visszaállítás közben talált SQLite-személyrekord nem egyezik "
+                                "a tombstone-ban megőrzött adatokkal."
+                            ),
+                            "quarantine_at": utc_now_iso(),
+                        }
                     changed = True
                 elif exact_match:
                     # Compatibility recovery for a restore committed by an older
@@ -454,6 +466,23 @@ class FamilyTreeService:
         return [
             item for item in self._trash_document()["items"]
             if item.get("status") == "deleted"
+        ]
+
+    @_workspace_synchronized
+    def list_quarantined_trash(self) -> list[dict[str, Any]]:
+        """Return quarantined tombstones for diagnostics without exposing them to restore."""
+        self._recover_pending_tombstones()
+        return [
+            {
+                "trash_item_id": item.get("trash_item_id"),
+                "person_id": item.get("person_id"),
+                "status": "quarantined",
+                "reason": item.get("quarantine_reason", "Ismeretlen adatintegritási hiba."),
+                "quarantined_at": item.get("quarantine_at"),
+                "previous_status": item.get("quarantine_previous_status"),
+            }
+            for item in self._trash_document()["items"]
+            if item.get("status") == "quarantined"
         ]
 
     @_workspace_synchronized
@@ -839,7 +868,11 @@ class FamilyTreeService:
         finally:
             conn.close()
 
-        if existing.avatar_path and existing.avatar_path != updated.avatar_path:
+        if (
+            existing.avatar_path
+            and existing.avatar_path != updated.avatar_path
+            and not self._avatar_is_referenced(existing.avatar_path)
+        ):
             delete_media_file(self.workspace_dir, existing.avatar_path)
 
         return {"person": updated.to_dict(), "media": media_info}
@@ -859,8 +892,39 @@ class FamilyTreeService:
             updated = repo.update_person(person_id, {"avatar_path": ""})
         finally:
             conn.close()
-        delete_media_file(self.workspace_dir, existing.avatar_path)
+        if not self._avatar_is_referenced(existing.avatar_path):
+            delete_media_file(self.workspace_dir, existing.avatar_path)
         return updated.to_dict()
+
+    def _avatar_is_referenced(self, avatar_path: str) -> bool:
+        """Check live-person and recoverable-tombstone references before unlinking media."""
+        if not avatar_path:
+            return False
+        conn, _repo = self._repo()
+        try:
+            if conn.execute(
+                "SELECT 1 FROM persons WHERE avatar_path = ? LIMIT 1;", (avatar_path,)
+            ).fetchone():
+                return True
+        finally:
+            conn.close()
+        for item in self._trash_document()["items"]:
+            if item.get("status") not in {
+                "pending", "deleted", "restoring", "quarantined"
+            }:
+                continue
+            payload = item.get("payload")
+            person = payload.get("person") if isinstance(payload, dict) else None
+            if isinstance(person, dict) and person.get("avatar_path") == avatar_path:
+                return True
+            original = item.get("quarantine_original_entry")
+            original_payload = original.get("payload") if isinstance(original, dict) else None
+            original_person = (
+                original_payload.get("person") if isinstance(original_payload, dict) else None
+            )
+            if isinstance(original_person, dict) and original_person.get("avatar_path") == avatar_path:
+                return True
+        return False
 
     @_workspace_synchronized
     def get_person_bundle(self, person_id: str) -> dict[str, Any]:
@@ -1614,14 +1678,20 @@ class FamilyTreeService:
         }
         reserved_union_ids = {
             str(union["id"])
-            for row in trash_items if row.get("status") != "permanently_deleted"
-            for union in row.get("payload", {}).get("unions_before", [])
+            for row in trash_items if isinstance(row, dict)
+            and row.get("status") not in {"permanently_deleted", "quarantined"}
+            for union in (
+                row.get("payload") if isinstance(row.get("payload"), dict) else {}
+            ).get("unions_before", [])
             if isinstance(union, dict) and union.get("id")
         }
         reserved_source_ids = {
             str(link["source_id"])
-            for row in trash_items if row.get("status") != "permanently_deleted"
-            for link in row.get("payload", {}).get("person_sources", [])
+            for row in trash_items if isinstance(row, dict)
+            and row.get("status") not in {"permanently_deleted", "quarantined"}
+            for link in (
+                row.get("payload") if isinstance(row.get("payload"), dict) else {}
+            ).get("person_sources", [])
             if isinstance(link, dict) and link.get("source_id")
         }
 

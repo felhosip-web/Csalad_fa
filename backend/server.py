@@ -259,6 +259,10 @@ class FamilyTreeRequestHandler(BaseHTTPRequestHandler):
             self._send_json(200, {"items": self.service.list_trash()})
             return
 
+        if path == "/api/trash/quarantine":
+            self._send_json(200, {"items": self.service.list_quarantined_trash()})
+            return
+
         if len(parts) == 3 and parts[0] == "api" and parts[1] == "persons":
             person_id = unquote(parts[2])
             self._send_json(200, self.service.get_person_bundle(person_id))

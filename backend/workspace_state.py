@@ -100,9 +100,12 @@ def _validate_document(value: Any, *, kind: str) -> dict[str, Any]:
 
         status = entry.get("status")
         if not isinstance(status, str) or status not in {
-            "pending", "deleted", "restoring", "restored", "permanently_deleted"
+            "pending", "deleted", "restoring", "restored", "permanently_deleted", "quarantined"
         }:
             raise WorkspaceRecoveryError(f"A {filename} egyik bejegyzésének állapota érvénytelen.")
+        if status == "quarantined":
+            require_row(entry, {"quarantine_reason": str, "quarantine_at": str}, "karantén")
+            continue
         require_row(entry, {"person_id": str}, "bejegyzés")
         if not entry["person_id"]:
             raise WorkspaceRecoveryError(f"A {filename} egyik bejegyzéséből hiányzik a személyazonosító.")
@@ -168,7 +171,12 @@ def empty_state_document(kind: str, workspace_id: str) -> dict[str, Any]:
     }
 
 
-def read_state_file(workspace_dir: str | Path, kind: str) -> dict[str, Any]:
+def read_state_file(
+    workspace_dir: str | Path,
+    kind: str,
+    *,
+    quarantine_invalid_trash_items: bool = False,
+) -> dict[str, Any]:
     if kind not in {"trash", "undo"}:
         raise ValueError("Unknown workspace state kind")
     path = Path(workspace_dir) / (TRASH_FILE if kind == "trash" else UNDO_FILE)
@@ -178,7 +186,49 @@ def read_state_file(workspace_dir: str | Path, kind: str) -> dict[str, Any]:
         value = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
         raise WorkspaceRecoveryError(f"A {path.name} hiányzik vagy sérült.") from exc
-    return _validate_document(value, kind=kind)
+
+    if not quarantine_invalid_trash_items or kind != "trash":
+        return _validate_document(value, kind=kind)
+
+    if not isinstance(value, dict) or not isinstance(value.get("items"), list):
+        return _validate_document(value, kind=kind)
+    # Validate the document envelope separately. Envelope/I/O failures remain
+    # fatal; only an individually malformed tombstone is eligible for quarantine.
+    _validate_document({**value, "items": []}, kind=kind)
+    normalized: list[dict[str, Any]] = []
+    quarantined_any = False
+    seen: set[str] = set()
+    for raw_item in value["items"]:
+        try:
+            _validate_document({**value, "items": [raw_item]}, kind=kind)
+            item = raw_item
+            item_id = item.get("trash_item_id") if isinstance(item, dict) else None
+            if isinstance(item_id, str) and item_id in seen:
+                raise WorkspaceRecoveryError("Ismétlődő tombstone-azonosító.")
+        except WorkspaceRecoveryError as exc:
+            raw_mapping = raw_item if isinstance(raw_item, dict) else {}
+            item_id = raw_mapping.get("trash_item_id")
+            if not isinstance(item_id, str) or not item_id or item_id in seen:
+                item_id = uuid.uuid4().hex
+            item = {
+                **raw_mapping,
+                "trash_item_id": item_id,
+                "status": "quarantined",
+                "quarantine_reason": str(exc),
+                "quarantine_at": __import__("datetime").datetime.now(
+                    __import__("datetime").timezone.utc
+                ).isoformat(),
+                "quarantine_original_entry": raw_item,
+                "_quarantine_pending": True,
+            }
+            quarantined_any = True
+        if isinstance(item_id, str):
+            seen.add(item_id)
+        normalized.append(item)
+    result = _validate_document({**value, "items": normalized}, kind=kind)
+    if quarantined_any:
+        result["_quarantine_pending"] = True
+    return result
 
 
 def _atomic_write(path: Path, document: dict[str, Any]) -> None:
@@ -234,8 +284,15 @@ def ensure_workspace_state_files(workspace_dir: str | Path) -> None:
     # though it were a missing sidecar.
     if trash_path.is_symlink() or undo_path.is_symlink():
         raise WorkspaceRecoveryError("A Lomtár vagy Undo oldalfájl szimbolikus hivatkozás.")
-    trash = read_state_file(root, "trash") if trash_path.exists() else None
+    trash = read_state_file(
+        root, "trash", quarantine_invalid_trash_items=True
+    ) if trash_path.exists() else None
     undo = read_state_file(root, "undo") if undo_path.exists() else None
+    if trash and trash.pop("_quarantine_pending", False):
+        trash["revision"] += 1
+        for item in trash["items"]:
+            item.pop("_quarantine_pending", None)
+        _atomic_write(trash_path, trash)
     if trash and undo and trash["workspace_id"] != undo["workspace_id"]:
         raise WorkspaceRecoveryError("A Lomtár és az Undo másik workspace-hez tartozik.")
     workspace_id = (

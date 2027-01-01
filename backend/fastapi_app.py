@@ -207,6 +207,11 @@ def list_trash() -> dict[str, Any]:
     return {"items": service.list_trash()}
 
 
+@app.get("/api/trash/quarantine")
+def list_quarantined_trash() -> dict[str, Any]:
+    return {"items": service.list_quarantined_trash()}
+
+
 @app.post("/api/trash/{trash_item_id}/restore")
 def restore_person_from_trash(trash_item_id: str) -> dict[str, Any]:
     return service.restore_person_from_trash(trash_item_id)

@@ -43,8 +43,15 @@ def _trash_referenced_media(workspace_dir: Path) -> set[str]:
         payload = item.get("payload")
         person = payload.get("person") if isinstance(payload, dict) else None
         relative = person.get("avatar_path") if isinstance(person, dict) else None
-        if isinstance(relative, str) and relative.startswith("media/") and "\\" not in relative:
-            referenced.add(relative)
+        if isinstance(relative, str) and "\\" not in relative:
+            normalized = relative.lstrip("/")
+            parts = PurePosixPath(normalized).parts
+            if (
+                normalized.startswith("media/")
+                and parts
+                and all(part not in {"", ".", ".."} for part in parts)
+            ):
+                referenced.add(normalized)
     return referenced
 
 def compute_sha256(file_path: Path) -> str:
@@ -706,6 +713,40 @@ def import_ftree_package_checked(
         # before collecting tombstone media references and pruning the staging tree.
         ensure_workspace_state_files(staging)
         referenced_media.update(_trash_referenced_media(staging))
+        # A restoring marker is a transaction record: if SQLite contains the
+        # restored person, it must be exactly the saved person, including name.
+        trash_state = read_state_file(staging, "trash")
+        if trash_state["items"]:
+            conn = connect_sqlite(staged_db)
+            try:
+                person_fields = (
+                    "id", "full_name", "birth_name", "gender", "birth_date",
+                    "death_date", "is_living", "avatar_path", "notes",
+                    "created_at", "updated_at",
+                )
+                for item in trash_state["items"]:
+                    if item.get("status") != "restoring":
+                        continue
+                    payload = item.get("payload")
+                    saved_person = payload.get("person") if isinstance(payload, dict) else None
+                    if not isinstance(saved_person, dict):
+                        raise PackageError(
+                            "A visszaállítás alatt álló Lomtár-bejegyzés személyadatai érvénytelenek.",
+                            code="INVALID_RESTORING_TOMBSTONE",
+                        )
+                    live = conn.execute(
+                        "SELECT * FROM persons WHERE id = ?;", (item["person_id"],)
+                    ).fetchone()
+                    if live is not None and not all(
+                        field in saved_person and live[field] == saved_person[field]
+                        for field in person_fields
+                    ):
+                        raise PackageError(
+                            "A csomag visszaállítás alatt álló Lomtár-bejegyzése nem egyezik az adatbázis személyrekordjával.",
+                            code="RESTORING_TOMBSTONE_MISMATCH",
+                        )
+            finally:
+                conn.close()
 
         # If checksums were enforced, verify no tampered/unlisted media file exists for referenced avatars
         if checksums_enforced and raw_meta is not None:
