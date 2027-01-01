@@ -127,7 +127,8 @@ class FamilyTreeService:
         generation = read_state_file(self.workspace_dir, "undo").get("undo_generation", 0)
         self._undo_stack[:] = [
             snapshot for snapshot in self._undo_stack
-            if snapshot.undo_generation == generation
+            if not isinstance(snapshot, _UndoSnapshot)
+            or snapshot.undo_generation == generation
         ]
 
     def _commit_undo(self, snapshot: _UndoSnapshot) -> None:
