@@ -15,7 +15,7 @@ from backend.workspace_state import (
     read_state_file,
     write_state_file,
 )
-from backend.models import PackageError, WorkspaceRecoveryError
+from backend.models import PackageError, ValidationError, WorkspaceRecoveryError
 from backend.service import FamilyTreeService
 import uuid
 
@@ -413,7 +413,7 @@ class WorkspaceStateFileTests(unittest.TestCase):
             generation_after = read_state_file(root, "undo")["undo_generation"]
             self.assertGreater(generation_after, generation_before)
             self.assertEqual(second_service.list_persons(), [])
-            with self.assertRaisesRegex(Exception, "érvényét vesztette"):
+            with self.assertRaisesRegex(ValidationError, "érvényét vesztette"):
                 first_service.undo_last_action()
             self.assertEqual(first_service.list_persons(), [])
 
