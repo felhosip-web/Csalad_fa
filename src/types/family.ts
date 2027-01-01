@@ -206,3 +206,28 @@ export const SOURCE_TYPE_TOOLTIPS: Record<SourceType, string> = {
   document: 'Személyi irat, bizonyítvány, katonakönyv, levél, birtoklevél vagy újságcikk',
   other: 'Minden más olyan forrás, amely alátámasztja a személy adatait',
 };
+
+export interface TrashItem {
+  trash_item_id: string;
+  person_id: string;
+  status: 'deleted';
+  prepared_at?: string;
+  deleted_at?: string;
+  payload: {
+    person: Person;
+    unions_before: Array<Record<string, unknown>>;
+    relations: Array<Record<string, unknown>>;
+    unknown_parent_slots: Array<Record<string, unknown>>;
+    person_sources: Array<Record<string, unknown>>;
+    gedcom_metadata: Array<Record<string, unknown>>;
+  };
+}
+
+export interface QuarantinedTrashItem {
+  trash_item_id: string;
+  person_id: unknown;
+  status: 'quarantined';
+  reason: unknown;
+  quarantined_at?: string;
+  previous_status?: unknown;
+}

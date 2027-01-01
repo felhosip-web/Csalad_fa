@@ -9,13 +9,14 @@ import { Footer, type BackendVersionState } from './components/Footer';
 import { PackagePanel } from './components/PackagePanel';
 import { PersonEditorDrawer } from './components/PersonEditorDrawer';
 import { QuickAddModal, type QuickAddMode } from './components/QuickAddModal';
+import { TrashPanel } from './components/TrashPanel';
 import { GenerationSettingsDialog } from './components/GenerationSettingsDialog';
 import type { AppErrorInfo, PersonBundle, TreeSnapshot } from './types/family';
 import { GENDER_LABELS } from './types/family';
 import { formatCardYears, getInitials, toAppErrorInfo } from './utils/hungarian';
 import { computeRelativeGenerations } from './utils/generations';
 
-type TabView = 'tree' | 'list' | 'package';
+type TabView = 'tree' | 'list' | 'trash' | 'package';
 
 type PendingNavigation =
   | { kind: 'tab'; tab: TabView }
@@ -494,6 +495,18 @@ export default function App() {
             </button>
             <button
               type="button"
+              title="Törölt személyek megtekintése és visszaállítása"
+              onClick={() => requestSwitchTab('trash')}
+              className={`whitespace-nowrap shrink-0 border-b-2 py-1 transition-colors ${
+                tab === 'trash'
+                  ? 'border-emerald-700 text-slate-900'
+                  : 'border-transparent text-slate-600 hover:text-slate-900'
+              }`}
+            >
+              Lomtár
+            </button>
+            <button
+              type="button"
               title="Családfa mentése .ftree fájlba, vagy korábbi fájl betöltése"
               onClick={() => requestSwitchTab('package')}
               className={`whitespace-nowrap shrink-0 border-b-2 py-1 transition-colors ${
@@ -572,6 +585,14 @@ export default function App() {
               onError={showError}
             />
           </div>
+        ) : tab === 'trash' && snapshot ? (
+          <TrashPanel
+            workspaceRevision={snapshot.workspace_revision}
+            onRestored={async (personId, message) => {
+              await loadSnapshot(personId, message);
+            }}
+            onError={showError}
+          />
         ) : tab === 'tree' && snapshot ? (
           <div className="relative flex gap-4">
             <div className="min-w-0 flex-1">

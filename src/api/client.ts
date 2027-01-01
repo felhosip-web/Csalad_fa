@@ -12,6 +12,8 @@ import type {
   SourceType,
   TreeMeta,
   TreeSnapshot,
+  TrashItem,
+  QuarantinedTrashItem,
   UnionRecord,
   UnionStatus,
   VersionResponse,
@@ -473,6 +475,21 @@ export const familyApi = {
     return request<{ removed: { person_id: string; source_id: string }; sources: PersonSourceItem[] }>(
       `/api/persons/${encodeURIComponent(personId)}/sources/${encodeURIComponent(sourceId)}`,
       { method: 'DELETE' },
+    );
+  },
+
+  listTrash(): Promise<{ items: TrashItem[] }> {
+    return request<{ items: TrashItem[] }>('/api/trash');
+  },
+
+  listQuarantinedTrash(): Promise<{ items: QuarantinedTrashItem[] }> {
+    return request<{ items: QuarantinedTrashItem[] }>('/api/trash/quarantine');
+  },
+
+  restoreTrashItem(trashItemId: string): Promise<{ restored_person_id: string; message: string }> {
+    return request<{ restored_person_id: string; message: string }>(
+      `/api/trash/${encodeURIComponent(trashItemId)}/restore`,
+      { method: 'POST' },
     );
   },
 
