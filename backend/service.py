@@ -122,8 +122,17 @@ class FamilyTreeService:
         """Prepare a rollback snapshot without changing the visible undo history."""
         return self._make_undo_snapshot(label, media_paths=media_paths)
 
+    def _discard_stale_undo_snapshots(self) -> None:
+        """Drop process-local snapshots invalidated by another service instance."""
+        generation = read_state_file(self.workspace_dir, "undo").get("undo_generation", 0)
+        self._undo_stack[:] = [
+            snapshot for snapshot in self._undo_stack
+            if snapshot.undo_generation == generation
+        ]
+
     def _commit_undo(self, snapshot: _UndoSnapshot) -> None:
         """Publish an undo snapshot only after the corresponding write commits."""
+        self._discard_stale_undo_snapshots()
         self._undo_stack.append(snapshot)
         if len(self._undo_stack) > MAX_UNDO_STEPS:
             self._undo_stack.pop(0)
@@ -247,6 +256,7 @@ class FamilyTreeService:
     # --- Tree & Metadata ---
     @_workspace_synchronized
     def get_tree_snapshot(self, search: str = "") -> dict[str, Any]:
+        self._discard_stale_undo_snapshots()
         conn, repo = self._repo()
         try:
             all_persons = repo.list_persons()
