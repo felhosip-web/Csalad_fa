@@ -657,11 +657,20 @@ def replace_workspace(
         # the imported workspace carries an older undo.json.
         staged_undo = read_state_file(prepared, "undo")
         live_undo_path = root / UNDO_FILE
-        live_generation = (
-            read_state_file(root, "undo").get("undo_generation", 0)
-            if live_undo_path.is_file() and not live_undo_path.is_symlink()
-            else 0
-        )
+        if live_undo_path.is_symlink():
+            # Preserve the existing fail-closed behavior for unsafe sidecars.
+            read_state_file(root, "undo")
+        if live_undo_path.is_file():
+            live_generation = read_state_file(root, "undo").get("undo_generation", 0)
+        elif any(
+            (root / name).exists()
+            for name in ("family.db", "meta.json", TRASH_FILE, "media")
+        ):
+            # A non-empty workspace with a missing sidecar is corrupt, not fresh.
+            read_state_file(root, "undo")
+            raise WorkspaceRecoveryError("A workspace Undo oldalfájlja hiányzik.")
+        else:
+            live_generation = 0
         staged_generation = staged_undo.get("undo_generation", 0)
         target_generation = (
             max(live_generation, staged_generation)
