@@ -1,15 +1,29 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { AlertTriangle, Archive, RefreshCw, RotateCcw } from 'lucide-react';
 import { familyApi } from '../api/client';
 import { GENDER_LABELS, type QuarantinedTrashItem, type TrashItem } from '../types/family';
 import { formatCardYears, formatTimestampHu, getInitials } from '../utils/hungarian';
 
+function formatDiagnosticValue(value: unknown): string {
+  if (typeof value === 'string') return value || '—';
+  if (typeof value === 'number' || typeof value === 'boolean') return String(value);
+  if (value === null || value === undefined) return 'Ismeretlen';
+  try {
+    const serialized = JSON.stringify(value);
+    const text = serialized ?? '[nem megjeleníthető érték]';
+    return text.length > 500 ? `${text.slice(0, 497)}…` : text;
+  } catch {
+    return '[nem megjeleníthető érték]';
+  }
+}
+
 interface TrashPanelProps {
+  workspaceRevision: string;
   onRestored: (personId: string, message: string) => Promise<void>;
   onError: (err: unknown, options?: { title?: string; fallbackMessage?: string }) => void;
 }
 
-export function TrashPanel({ onRestored, onError }: TrashPanelProps) {
+export function TrashPanel({ workspaceRevision, onRestored, onError }: TrashPanelProps) {
   const [items, setItems] = useState<TrashItem[]>([]);
   const [quarantined, setQuarantined] = useState<QuarantinedTrashItem[]>([]);
   const [loading, setLoading] = useState(true);
@@ -18,8 +32,10 @@ export function TrashPanel({ onRestored, onError }: TrashPanelProps) {
   const [expandedId, setExpandedId] = useState<string | null>(null);
   const [confirmId, setConfirmId] = useState<string | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
+  const loadRequestSeqRef = useRef(0);
 
   const loadTrash = useCallback(async (quiet = false) => {
+    const requestId = ++loadRequestSeqRef.current;
     if (quiet) setRefreshing(true);
     else setLoading(true);
     setLoadError(null);
@@ -28,29 +44,35 @@ export function TrashPanel({ onRestored, onError }: TrashPanelProps) {
         familyApi.listTrash(),
         familyApi.listQuarantinedTrash(),
       ]);
+      if (requestId !== loadRequestSeqRef.current) return;
       setItems(trashResponse.items);
       setQuarantined(quarantineResponse.items);
     } catch (err) {
+      if (requestId !== loadRequestSeqRef.current) return;
       setLoadError(err instanceof Error ? err.message : 'A Lomtár betöltése nem sikerült.');
       onError(err, { title: 'Lomtár betöltési hiba', fallbackMessage: 'Nem sikerült betölteni a Lomtár tartalmát.' });
     } finally {
-      setLoading(false);
-      setRefreshing(false);
+      if (requestId === loadRequestSeqRef.current) {
+        setLoading(false);
+        setRefreshing(false);
+      }
     }
   }, [onError]);
 
   useEffect(() => {
     void loadTrash();
-  }, [loadTrash]);
+  }, [loadTrash, workspaceRevision]);
 
   async function handleRestore(item: TrashItem) {
     if (confirmId !== item.trash_item_id || restoringId) return;
     setRestoringId(item.trash_item_id);
-    setConfirmId(null);
+    ++loadRequestSeqRef.current;
     try {
       const result = await familyApi.restoreTrashItem(item.trash_item_id);
+      ++loadRequestSeqRef.current;
       setItems((current) => current.filter((entry) => entry.trash_item_id !== item.trash_item_id));
       setExpandedId(null);
+      setConfirmId(null);
       await onRestored(result.restored_person_id, `Visszaállítva a Lomtárból: ${item.payload.person.full_name}`);
     } catch (err) {
       onError(err, { title: 'Visszaállítási hiba', fallbackMessage: 'A személy visszaállítása nem sikerült. A Lomtár-bejegyzés megmaradt.' });
@@ -75,7 +97,7 @@ export function TrashPanel({ onRestored, onError }: TrashPanelProps) {
         <button
           type="button"
           onClick={() => void loadTrash(true)}
-          disabled={refreshing || loading}
+          disabled={refreshing || loading || Boolean(restoringId)}
           className="inline-flex items-center gap-2 rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50"
         >
           <RefreshCw className={`h-4 w-4 ${refreshing ? 'animate-spin' : ''}`} />
@@ -232,8 +254,8 @@ export function TrashPanel({ onRestored, onError }: TrashPanelProps) {
           <ul className="mt-3 divide-y divide-amber-200">
             {quarantined.map((item) => (
               <li key={item.trash_item_id} className="py-2 text-sm">
-                <p className="font-medium text-amber-950">Személyazonosító: {item.person_id}</p>
-                <p className="mt-0.5 text-xs text-amber-800">{item.reason}</p>
+                <p className="font-medium text-amber-950">Személyazonosító: {formatDiagnosticValue(item.person_id)}</p>
+                <p className="mt-0.5 text-xs text-amber-800">{formatDiagnosticValue(item.reason)}</p>
                 <p className="mt-0.5 text-xs text-amber-700">
                   Karanténba helyezve: {formatTimestampHu(item.quarantined_at || '')}
                 </p>
