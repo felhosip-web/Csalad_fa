@@ -669,6 +669,16 @@ def replace_workspace(workspace_dir: str | Path, prepared_workspace: str | Path)
             )
             staged_generation = staged_undo["undo_generation"]
 
+        # The staged sidecar is covered by meta.json checksums. Refresh that
+        # entry after advancing its generation so the normal verified swap
+        # remains strict rather than bypassing checksum validation.
+        metadata = json.loads((prepared / "meta.json").read_text(encoding="utf-8"))
+        checksums = metadata.get("checksums")
+        if not isinstance(checksums, dict):
+            raise WorkspaceRecoveryError("A workspace checksum-listája érvénytelen.")
+        checksums[UNDO_FILE] = _file_sha256(prepared / UNDO_FILE)
+        _write_json_durable(prepared / "meta.json", metadata)
+
         try:
             assert_no_open_sqlite_connections(root / "family.db")
             _assert_windows_sqlite_files_unlocked(root)
