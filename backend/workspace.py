@@ -664,7 +664,7 @@ def replace_workspace(
         )
         staged_generation = staged_undo.get("undo_generation", 0)
         target_generation = (
-            staged_generation
+            max(live_generation, staged_generation)
             if preserve_undo_generation
             else max(live_generation, staged_generation) + 1
         )
