@@ -938,6 +938,10 @@ class SchemaAndServiceTests(unittest.TestCase):
         self.assertEqual(meta.person_count, 1)
         self.assertEqual(meta.checksum_algorithm, "sha256")
         self.assertIn("family.db", meta.checksums)
+        self.assertEqual(
+            meta.checksums["undo.json"],
+            hashlib.sha256((ws2 / "undo.json").read_bytes()).hexdigest(),
+        )
         self.assertTrue((ws2 / avatar_rel).is_file())
 
         # Zip Slip attack archive must be rejected
