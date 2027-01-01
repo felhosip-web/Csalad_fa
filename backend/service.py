@@ -132,8 +132,15 @@ class FamilyTreeService:
         ]
 
     def _commit_undo(self, snapshot: _UndoSnapshot) -> None:
-        """Publish an undo snapshot only after the corresponding write commits."""
-        self._discard_stale_undo_snapshots()
+        """Publish an undo snapshot without fallible I/O after the data commit."""
+        # The snapshot already captured the generation while the workspace lock
+        # was held. Prune against that value; never read the sidecar here because
+        # callers may publish only after their SQLite transaction has committed.
+        self._undo_stack[:] = [
+            existing for existing in self._undo_stack
+            if not isinstance(existing, _UndoSnapshot)
+            or existing.undo_generation == snapshot.undo_generation
+        ]
         self._undo_stack.append(snapshot)
         if len(self._undo_stack) > MAX_UNDO_STEPS:
             self._undo_stack.pop(0)
