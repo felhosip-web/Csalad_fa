@@ -173,7 +173,10 @@ class WorkspaceStateFileTests(unittest.TestCase):
 
             service.undo_last_action()
 
-            restored = service.get_person_bundle(person["id"])["person"]
+            restored = next(
+                row for row in service.get_tree_snapshot()["persons"]
+                if row["id"] == person["id"]
+            )
             self.assertEqual(restored["full_name"], "Generáció után felvett személy")
             self.assertEqual(read_state_file(root, "undo")["undo_generation"], 1)
 
