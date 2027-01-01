@@ -810,6 +810,68 @@ class SchemaAndServiceTests(unittest.TestCase):
         self.service.remove_person_avatar(p["id"])
         self.assertFalse((self.workspace / path1).exists())
 
+    def test_shared_avatar_paths_are_normalized_before_unlink(self) -> None:
+        first = self.service.create_person({"full_name": "Első portré"})
+        second = self.service.create_person({"full_name": "Második portré"})
+        uploaded = self.service.upload_person_avatar(first["id"], TINY_PNG)
+        avatar_path = uploaded["person"]["avatar_path"]
+
+        conn = connect_sqlite(self.workspace / "family.db")
+        try:
+            conn.execute(
+                "UPDATE persons SET avatar_path = ? WHERE id = ?;",
+                ("/" + avatar_path, second["id"]),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+        self.service.remove_person_avatar(first["id"])
+        self.assertTrue((self.workspace / avatar_path).is_file())
+
+    def test_gedcom_import_preserves_quarantined_portrait_and_malformed_id_lists(self) -> None:
+        person = self.service.create_person({"full_name": "Karantén portré"})
+        uploaded = self.service.upload_person_avatar(person["id"], TINY_PNG)
+        avatar_path = uploaded["person"]["avatar_path"]
+        self.service.delete_person(person["id"])
+
+        trash_path = self.workspace / "trash.json"
+        document = json.loads(trash_path.read_text(encoding="utf-8"))
+        item = next(row for row in document["items"] if row["person_id"] == person["id"])
+        original = json.loads(json.dumps(item))
+        item["status"] = "quarantined"
+        item["quarantine_previous_status"] = "deleted"
+        item["quarantine_reason"] = "test malformed retained fields"
+        item["quarantine_at"] = "2027-01-01T00:00:00Z"
+        item["quarantine_original_entry"] = original
+        item["payload"]["unions_before"] = None
+        item["payload"]["person_sources"] = None
+        trash_path.write_text(json.dumps(document, ensure_ascii=False), encoding="utf-8")
+
+        raw = (
+            GEDCOM_HEADER
+            + "0 @I1@ INDI\\n1 NAME Új /Személy/\\n"
+            + "0 TRLR\\n"
+        ).encode("utf-8")
+        self.service.import_gedcom(raw)
+        self.assertTrue((self.workspace / avatar_path).is_file())
+
+    def test_export_rejects_unsafe_quarantined_portrait_reference(self) -> None:
+        person = self.service.create_person({"full_name": "Hibás portréútvonal"})
+        self.service.delete_person(person["id"])
+        trash_path = self.workspace / "trash.json"
+        document = json.loads(trash_path.read_text(encoding="utf-8"))
+        item = next(row for row in document["items"] if row["person_id"] == person["id"])
+        item["status"] = "quarantined"
+        item["quarantine_reason"] = "unsafe media path"
+        item["quarantine_at"] = "2027-01-01T00:00:00Z"
+        item["payload"]["person"]["avatar_path"] = "media/../outside.png"
+        trash_path.write_text(json.dumps(document, ensure_ascii=False), encoding="utf-8")
+
+        with self.assertRaises(PackageError) as raised:
+            export_ftree_package(self.workspace, Path(self.tmp.name) / "unsafe.ftree")
+        self.assertEqual(raised.exception.code, "MISSING_TOMBSTONE_MEDIA")
+
     def test_package_export_excludes_orphans_and_overwrites_atomically(self) -> None:
         p = self.service.create_person({"full_name": "Teszt Elek", "birth_date": "1980"})
         upload_res = self.service.upload_person_avatar(p["id"], TINY_PNG)

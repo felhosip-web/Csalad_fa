@@ -12,7 +12,7 @@ import shutil
 import sqlite3
 import tempfile
 import zipfile
-from pathlib import Path, PurePosixPath
+from pathlib import Path
 
 from . import __version__
 from .db import CURRENT_SCHEMA_VERSION, connect_sqlite, ensure_schema
