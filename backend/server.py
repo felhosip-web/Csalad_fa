@@ -387,6 +387,16 @@ class FamilyTreeRequestHandler(BaseHTTPRequestHandler):
             self._send_json(200, self.service.restore_person_from_trash(trash_item_id))
             return
 
+        if len(parts) == 4 and parts[:2] == ["api", "trash"] and parts[3] == "purge":
+            data = self._read_json()
+            self._send_json(200, self.service.permanently_delete_trash_item(unquote(parts[2]), data.get("expected_revision")))
+            return
+
+        if path == "/api/trash/purge":
+            data = self._read_json()
+            self._send_json(200, self.service.permanently_delete_all_trash(data.get("expected_revision")))
+            return
+
         if len(parts) == 4 and parts[:2] == ["api", "persons"]:
             person_id = unquote(parts[2])
             action = parts[3]
