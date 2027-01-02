@@ -105,7 +105,7 @@ def _validate_document(value: Any, *, kind: str) -> dict[str, Any]:
 
         status = entry.get("status")
         if not isinstance(status, str) or status not in {
-            "pending", "deleted", "restoring", "restored", "permanently_deleted", "quarantined"
+            "pending", "deleted", "restoring", "restored", "purging", "permanently_deleted", "quarantined"
         }:
             raise WorkspaceRecoveryError(f"A {filename} egyik bejegyzésének állapota érvénytelen.")
         if status == "quarantined":
