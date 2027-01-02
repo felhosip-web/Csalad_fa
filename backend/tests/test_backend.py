@@ -324,6 +324,31 @@ class SchemaAndServiceTests(unittest.TestCase):
         self.assertEqual(restored_relation["union_id"], relation["union_id"])
         self.assertEqual(restarted.list_trash(), [])
 
+    def test_permanent_tombstone_purge_invalidates_undo_and_scrubs_payload(self) -> None:
+        person = self.service.create_person({"full_name": "Véglegesen törlendő személy"})
+        deleted = self.service.delete_person(person["id"])
+        snapshot = self.service.get_trash_snapshot()
+        before_generation = self.service._trash_document()["revision"]
+        result = self.service.permanently_delete_trash_item(deleted["trash_item_id"], snapshot["revision"])
+        self.assertEqual(result["purged"], [deleted["trash_item_id"]])
+        marker = next(row for row in self.service._trash_document()["items"] if row["trash_item_id"] == deleted["trash_item_id"])
+        self.assertEqual(marker["status"], "permanently_deleted")
+        self.assertNotIn("payload", marker)
+        self.assertGreater(self.service._trash_document()["revision"], before_generation)
+        self.assertEqual(self.service.list_trash(), [])
+
+    def test_interrupted_purge_is_completed_on_service_restart(self) -> None:
+        person = self.service.create_person({"full_name": "Megszakított végleges törlés"})
+        deleted = self.service.delete_person(person["id"])
+        current = self.service._trash_document()
+        generation = self.service._advance_undo_generation()
+        marked = [{**row, "status": "purging", "purge_started_at": "2027-01-02T00:00:00Z", "purge_generation": generation} if row["trash_item_id"] == deleted["trash_item_id"] else row for row in current["items"]]
+        self.service._write_trash_items(current, marked)
+        restarted = FamilyTreeService(self.workspace)
+        marker = next(row for row in restarted._trash_document()["items"] if row["trash_item_id"] == deleted["trash_item_id"])
+        self.assertEqual(marker["status"], "permanently_deleted")
+        self.assertNotIn("payload", marker)
+
     def test_interrupted_tombstone_finalize_recovers_restore_payload(self) -> None:
         person = self.service.create_person({"full_name": "Megszakított törlés"})
         partner = self.service.create_person({"full_name": "Túlélő partner"})
