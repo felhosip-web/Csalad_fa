@@ -17,7 +17,7 @@ from typing import BinaryIO, Iterator
 
 from .db import assert_no_open_sqlite_connections
 from .models import WorkspaceRecoveryError, WorkspaceSwapError
-from .workspace_state import TRASH_FILE, UNDO_FILE, read_state_file
+from .workspace_state import TRASH_FILE, UNDO_FILE, read_state_file, write_state_file
 
 _JOURNAL_NAME = ".workspace-journal.json"
 _TRANSACTION_JOURNAL_NAME = "journal.json"
@@ -638,12 +638,68 @@ def _install_path(source: Path, destination: Path, previous: Path) -> None:
     _fsync_directory(destination.parent)
 
 
-def replace_workspace(workspace_dir: str | Path, prepared_workspace: str | Path) -> None:
-    """Install a fully validated DB/meta/media generation with durable rollback."""
+def replace_workspace(
+    workspace_dir: str | Path,
+    prepared_workspace: str | Path,
+    *,
+    preserve_undo_generation: bool = False,
+) -> dict[str, object]:
+    """Install a validated workspace and return its installed metadata under lock."""
     root = Path(workspace_dir).resolve()
     prepared = Path(prepared_workspace).resolve()
     with workspace_operation(root):
         _verify_workspace(prepared, check_checksums=True)
+
+        # A workspace replacement is itself a destructive boundary for
+        # process-local Undo snapshots. Advance the staged generation beyond
+        # both the live and imported values before installing any files. This
+        # keeps stale snapshots in other service instances unusable even when
+        # the imported workspace carries an older undo.json.
+        staged_undo = read_state_file(prepared, "undo")
+        live_undo_path = root / UNDO_FILE
+        if live_undo_path.is_symlink():
+            # Preserve the existing fail-closed behavior for unsafe sidecars.
+            read_state_file(root, "undo")
+        if live_undo_path.is_file():
+            live_generation = read_state_file(root, "undo").get("undo_generation", 0)
+        elif any(
+            (root / name).exists()
+            for name in ("family.db", "meta.json", TRASH_FILE, "media")
+        ):
+            # A non-empty workspace with a missing sidecar is corrupt, not fresh.
+            read_state_file(root, "undo")
+            raise WorkspaceRecoveryError("A workspace Undo oldalfájlja hiányzik.")
+        else:
+            live_generation = 0
+        staged_generation = staged_undo.get("undo_generation", 0)
+        target_generation = (
+            max(live_generation, staged_generation)
+            if preserve_undo_generation
+            else max(live_generation, staged_generation) + 1
+        )
+        if target_generation != staged_generation:
+            staged_undo = {
+                **staged_undo,
+                "revision": staged_undo["revision"] + 1,
+                "undo_generation": target_generation,
+            }
+            write_state_file(
+                prepared,
+                "undo",
+                staged_undo,
+                expected_revision=staged_undo["revision"] - 1,
+            )
+
+        # The staged sidecar is covered by meta.json checksums. Refresh that
+        # entry after advancing its generation so the normal verified swap
+        # remains strict rather than bypassing checksum validation.
+        metadata = json.loads((prepared / "meta.json").read_text(encoding="utf-8"))
+        checksums = metadata.get("checksums")
+        if not isinstance(checksums, dict):
+            raise WorkspaceRecoveryError("A workspace checksum-listája érvénytelen.")
+        checksums[UNDO_FILE] = _file_sha256(prepared / UNDO_FILE)
+        _write_json_durable(prepared / "meta.json", metadata)
+
         try:
             assert_no_open_sqlite_connections(root / "family.db")
             _assert_windows_sqlite_files_unlocked(root)
@@ -754,3 +810,7 @@ def replace_workspace(workspace_dir: str | Path, prepared_workspace: str | Path)
             ):
                 shutil.rmtree(transaction)
             raise
+
+        # This is the exact metadata written into the staged workspace and
+        # verified again after installation; return it without post-swap I/O.
+        return metadata

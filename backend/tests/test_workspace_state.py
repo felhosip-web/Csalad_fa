@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import json
 from pathlib import Path
 import tempfile
@@ -15,7 +16,7 @@ from backend.workspace_state import (
     read_state_file,
     write_state_file,
 )
-from backend.models import PackageError, WorkspaceRecoveryError
+from backend.models import PackageError, ValidationError, WorkspaceRecoveryError
 from backend.service import FamilyTreeService
 import uuid
 
@@ -133,6 +134,52 @@ class WorkspaceStateFileTests(unittest.TestCase):
             ]
             with self.assertRaises(WorkspaceRecoveryError):
                 write_state_file(root, "undo", duplicate, expected_revision=1)
+
+    def test_undo_generation_is_backward_compatible_and_cannot_decrease(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "workspace"
+            ensure_workspace_state_files(root)
+            undo_path = root / UNDO_FILE
+            legacy = read_state_file(root, "undo")
+            legacy.pop("undo_generation")
+            undo_path.write_text(json.dumps(legacy), encoding="utf-8")
+
+            # Existing v1 sidecars without the new field are interpreted as
+            # generation zero and are upgraded on their next atomic write.
+            current = read_state_file(root, "undo")
+            self.assertEqual(current["undo_generation"], 0)
+            advanced = {
+                **current,
+                "revision": current["revision"] + 1,
+                "undo_generation": 1,
+            }
+            write_state_file(root, "undo", advanced, expected_revision=current["revision"])
+            self.assertEqual(read_state_file(root, "undo")["undo_generation"], 1)
+
+            downgrade = {
+                **advanced,
+                "revision": advanced["revision"] + 1,
+                "undo_generation": 0,
+            }
+            with self.assertRaisesRegex(WorkspaceRecoveryError, "nem csökkenthető"):
+                write_state_file(root, "undo", downgrade, expected_revision=advanced["revision"])
+
+    def test_new_undo_snapshots_remain_usable_after_generation_advance(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "workspace"
+            service = FamilyTreeService(root)
+            self.assertEqual(service._advance_undo_generation(), 1)
+            person = service.create_person({"full_name": "Generáció után felvett személy"})
+            service.update_person(person["id"], {"full_name": "Módosított név"})
+
+            service.undo_last_action()
+
+            restored = next(
+                row for row in service.get_tree_snapshot()["persons"]
+                if row["id"] == person["id"]
+            )
+            self.assertEqual(restored["full_name"], "Generáció után felvett személy")
+            self.assertEqual(read_state_file(root, "undo")["undo_generation"], 1)
 
     def test_workspace_swap_preserves_and_restores_both_sidecars(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -352,6 +399,100 @@ class WorkspaceStateFileTests(unittest.TestCase):
             )
             self.assertEqual(quarantined_entry["status"], "quarantined")
             self.assertEqual(quarantined_entry["quarantine_original_entry"]["payload"]["person"]["full_name"], 42)
+
+    def test_workspace_replacement_advances_generation_and_invalidates_other_service_undo(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "workspace"
+            first_service = FamilyTreeService(root)
+            second_service = FamilyTreeService(root)
+
+            person = first_service.create_person({"full_name": "Régi személy"})
+            generation_before = read_state_file(root, "undo")["undo_generation"]
+
+            second_service.create_new_tree("Új családfa")
+
+            generation_after = read_state_file(root, "undo")["undo_generation"]
+            self.assertGreater(generation_after, generation_before)
+            self.assertEqual(second_service.list_persons(), [])
+            with self.assertRaisesRegex(ValidationError, "érvényét vesztette"):
+                first_service.undo_last_action()
+            self.assertEqual(first_service.list_persons(), [])
+
+    def test_commit_undo_does_not_read_sidecar_after_mutation_commit(self) -> None:
+        from unittest.mock import patch
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "workspace"
+            service = FamilyTreeService(root)
+            snapshot = service._make_undo_snapshot("post-commit publication")
+
+            with patch(
+                "backend.service.read_state_file",
+                side_effect=OSError("transient sidecar read failure"),
+            ):
+                service._commit_undo(snapshot)
+
+            self.assertEqual(len(service._undo_stack), 1)
+            self.assertEqual(service._undo_stack[-1].label, "post-commit publication")
+
+
+
+    def test_write_state_file_accepts_large_monotonic_generation_in_one_write(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "workspace"
+            ensure_workspace_state_files(root)
+            current = read_state_file(root, "undo")
+            updated = {
+                **current,
+                "revision": current["revision"] + 1,
+                "undo_generation": 10**12,
+            }
+            write_state_file(root, "undo", updated, expected_revision=current["revision"])
+            self.assertEqual(read_state_file(root, "undo")["undo_generation"], 10**12)
+
+    def test_workspace_swap_into_fresh_destination_succeeds(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            destination = Path(tmp) / "fresh"
+            staged = Path(tmp) / "staged"
+            initialize_workspace(staged)
+            finalize_workspace(staged)
+
+            installed_metadata = replace_workspace(destination, staged)
+
+            self.assertTrue((destination / "family.db").is_file())
+            self.assertEqual(read_state_file(destination, "undo")["undo_generation"], 1)
+            self.assertEqual(
+                installed_metadata["checksums"][UNDO_FILE],
+                hashlib.sha256((destination / UNDO_FILE).read_bytes()).hexdigest(),
+            )
+
+    def test_ordinary_undo_preserves_remaining_history(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            service = FamilyTreeService(Path(tmp) / "workspace")
+            person = service.create_person({"full_name": "Első állapot"})
+            service.update_person(person["id"], {"full_name": "Második állapot"})
+
+            service.undo_last_action()
+
+            snapshot = service.get_tree_snapshot()
+            self.assertEqual(snapshot["undo"]["steps_available"], 1)
+            self.assertEqual(snapshot["persons"][0]["full_name"], "Első állapot")
+
+            service.undo_last_action()
+            self.assertEqual(service.get_tree_snapshot()["persons"], [])
+
+    def test_workspace_replacement_preserving_generation_never_lowers_barrier(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "active"
+            staged = Path(tmp) / "staged"
+            service = FamilyTreeService(root)
+            service._advance_undo_generation()
+            initialize_workspace(staged)
+            finalize_workspace(staged)
+
+            replace_workspace(root, staged, preserve_undo_generation=True)
+
+            self.assertEqual(read_state_file(root, "undo")["undo_generation"], 1)
 
 if __name__ == "__main__":
     unittest.main()

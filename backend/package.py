@@ -795,7 +795,10 @@ def import_ftree_package_checked(
         )
         write_workspace_meta(staging, final_meta)
         final_meta = finalize_workspace(staging)
-        replace_workspace(workspace_dir, staging)
+        # Capture the metadata from this replacement transaction while its
+        # workspace lock is still held; do not reread a potentially newer workspace.
+        installed_metadata = replace_workspace(workspace_dir, staging)
+        final_meta = TreeMeta(**installed_metadata)
 
     return final_meta, legacy_warning
 
