@@ -31,6 +31,10 @@ export function TrashPanel({ workspaceRevision, onRestored, onError }: TrashPane
   const [restoringId, setRestoringId] = useState<string | null>(null);
   const [expandedId, setExpandedId] = useState<string | null>(null);
   const [confirmId, setConfirmId] = useState<string | null>(null);
+  const [purgeConfirmId, setPurgeConfirmId] = useState<string | null>(null);
+  const [confirmPurgeAll, setConfirmPurgeAll] = useState(false);
+  const [purging, setPurging] = useState(false);
+  const [trashRevision, setTrashRevision] = useState<number | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
   const loadRequestSeqRef = useRef(0);
 
@@ -46,6 +50,7 @@ export function TrashPanel({ workspaceRevision, onRestored, onError }: TrashPane
       ]);
       if (requestId !== loadRequestSeqRef.current) return;
       setItems(trashResponse.items);
+      setTrashRevision(trashResponse.revision);
       setQuarantined(quarantineResponse.items);
     } catch (err) {
       if (requestId !== loadRequestSeqRef.current) return;
@@ -83,6 +88,34 @@ export function TrashPanel({ workspaceRevision, onRestored, onError }: TrashPane
     }
   }
 
+  async function handlePurge(item: TrashItem) {
+    if (purgeConfirmId !== item.trash_item_id || trashRevision === null || purging) return;
+    setPurging(true);
+    ++loadRequestSeqRef.current;
+    try {
+      await familyApi.permanentlyDeleteTrashItem(item.trash_item_id, trashRevision);
+      setPurgeConfirmId(null);
+      await loadTrash(true);
+    } catch (err) {
+      onError(err, { title: 'Végleges törlési hiba', fallbackMessage: 'A törlés nem sikerült. Frissítsd a Lomtárat, és ellenőrizd az állapotot.' });
+      await loadTrash(true);
+    } finally { setPurging(false); }
+  }
+
+  async function handlePurgeAll() {
+    if (!confirmPurgeAll || trashRevision === null || purging) return;
+    setPurging(true);
+    ++loadRequestSeqRef.current;
+    try {
+      await familyApi.permanentlyDeleteAllTrash(trashRevision);
+      setConfirmPurgeAll(false);
+      await loadTrash(true);
+    } catch (err) {
+      onError(err, { title: 'Lomtárürítési hiba', fallbackMessage: 'Az ürítés nem sikerült. Frissítsd a Lomtárat, és ellenőrizd az állapotot.' });
+      await loadTrash(true);
+    } finally { setPurging(false); }
+  }
+
   return (
     <section className="space-y-5">
       <div className="flex flex-wrap items-center justify-between gap-3">
@@ -95,16 +128,24 @@ export function TrashPanel({ workspaceRevision, onRestored, onError }: TrashPane
             A törölt személyek és a megőrzött kapcsolataik innen állíthatók vissza.
           </p>
         </div>
+        <div className="flex flex-wrap gap-2">
+        {items.length > 0 && <button type="button" onClick={() => setConfirmPurgeAll(true)} disabled={purging || Boolean(restoringId)} className="rounded-lg border border-rose-300 px-3 py-2 text-sm font-medium text-rose-700 hover:bg-rose-50 disabled:opacity-50">Lomtár ürítése</button>}
         <button
           type="button"
           onClick={() => void loadTrash(true)}
-          disabled={refreshing || loading || Boolean(restoringId)}
+          disabled={refreshing || loading || Boolean(restoringId) || purging}
           className="inline-flex items-center gap-2 rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50"
         >
           <RefreshCw className={`h-4 w-4 ${refreshing ? 'animate-spin' : ''}`} />
           Frissítés
         </button>
+        </div>
       </div>
+      {confirmPurgeAll && <div role="alertdialog" aria-modal="true" className="rounded-lg border border-rose-300 bg-rose-50 p-4">
+        <p className="font-semibold text-rose-900">Véglegesen törlöd a Lomtár összes normál bejegyzését?</p>
+        <p className="mt-1 text-sm text-rose-800">A művelet nem vonható vissza. A karanténbejegyzések érintetlenek maradnak.</p>
+        <div className="mt-3 flex gap-2"><button type="button" disabled={purging} onClick={() => void handlePurgeAll()} className="rounded-lg bg-rose-700 px-3 py-2 text-sm text-white disabled:opacity-50">{purging ? 'Törlés…' : 'Igen, ürítés'}</button><button type="button" disabled={purging} onClick={() => setConfirmPurgeAll(false)} className="rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm">Mégse</button></div>
+      </div>}
 
       {loadError && (
         <div role="alert" className="rounded-lg border border-rose-200 bg-rose-50 p-3 text-sm text-rose-800">
@@ -167,6 +208,7 @@ export function TrashPanel({ workspaceRevision, onRestored, onError }: TrashPane
                       >
                         {expanded ? 'Részletek bezárása' : 'Részletek'}
                       </button>
+                      <button type="button" onClick={() => setPurgeConfirmId(purgeConfirmId === item.trash_item_id ? null : item.trash_item_id)} disabled={purging || Boolean(restoringId)} className="rounded-lg border border-rose-300 px-3 py-2 text-xs font-medium text-rose-700 hover:bg-rose-50 disabled:opacity-50">Végleges törlés</button>
                       <button
                         type="button"
                         onClick={() => setConfirmId(confirming ? null : item.trash_item_id)}
@@ -179,6 +221,10 @@ export function TrashPanel({ workspaceRevision, onRestored, onError }: TrashPane
                     </div>
                   </div>
 
+                  {purgeConfirmId === item.trash_item_id && <div role="alertdialog" aria-modal="true" className="mt-3 rounded-lg border border-rose-300 bg-rose-50 p-3">
+                    <p className="text-sm font-semibold text-rose-900">Véglegesen törlöd {person.full_name} adatait?</p><p className="mt-1 text-xs text-rose-800">A művelet nem vonható vissza, és az Undo-előzmény is érvényét veszti.</p>
+                    <div className="mt-3 flex gap-2"><button type="button" disabled={purging} onClick={() => void handlePurge(item)} className="rounded-lg bg-rose-700 px-3 py-2 text-xs text-white disabled:opacity-50">{purging ? 'Törlés…' : 'Igen, végleg törlöm'}</button><button type="button" disabled={purging} onClick={() => setPurgeConfirmId(null)} className="rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs">Mégse</button></div>
+                  </div>}
                   {confirming && (
                     <div className="mt-3 rounded-lg border border-amber-200 bg-amber-50 p-3">
                       <p className="text-sm font-medium text-amber-950">

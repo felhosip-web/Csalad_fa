@@ -105,7 +105,7 @@ def _validate_document(value: Any, *, kind: str) -> dict[str, Any]:
 
         status = entry.get("status")
         if not isinstance(status, str) or status not in {
-            "pending", "deleted", "restoring", "restored", "permanently_deleted", "quarantined"
+            "pending", "deleted", "restoring", "restored", "purging", "permanently_deleted", "quarantined"
         }:
             raise WorkspaceRecoveryError(f"A {filename} egyik bejegyzésének állapota érvénytelen.")
         if status == "quarantined":
@@ -115,6 +115,11 @@ def _validate_document(value: Any, *, kind: str) -> dict[str, Any]:
         if not entry["person_id"]:
             raise WorkspaceRecoveryError(f"A {filename} egyik bejegyzéséből hiányzik a személyazonosító.")
         if status == "permanently_deleted":
+            continue
+        if status == "purging" and "payload" not in entry:
+            paths = entry.get("purge_media_paths", [])
+            if not isinstance(paths, list) or any(not isinstance(path, str) for path in paths):
+                raise WorkspaceRecoveryError(f"A {filename} purge_media_paths mezője érvénytelen.")
             continue
 
         payload = entry.get("payload")

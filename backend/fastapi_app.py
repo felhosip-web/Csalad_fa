@@ -204,7 +204,17 @@ def delete_person(person_id: str) -> dict[str, Any]:
 
 @app.get("/api/trash")
 def list_trash() -> dict[str, Any]:
-    return {"items": service.list_trash()}
+    return service.get_trash_snapshot()
+
+
+@app.post("/api/trash/{trash_item_id}/purge")
+def permanently_delete_trash_item(trash_item_id: str, payload: dict[str, Any] = Body(...)) -> dict[str, Any]:
+    return service.permanently_delete_trash_item(trash_item_id, payload.get("expected_revision"))
+
+
+@app.post("/api/trash/purge")
+def permanently_delete_all_trash(payload: dict[str, Any] = Body(...)) -> dict[str, Any]:
+    return service.permanently_delete_all_trash(payload.get("expected_revision"))
 
 
 @app.get("/api/trash/quarantine")

@@ -478,8 +478,21 @@ export const familyApi = {
     );
   },
 
-  listTrash(): Promise<{ items: TrashItem[] }> {
-    return request<{ items: TrashItem[] }>('/api/trash');
+  listTrash(): Promise<{ items: TrashItem[]; revision: number }> {
+    return request<{ items: TrashItem[]; revision: number }>('/api/trash');
+  },
+
+  permanentlyDeleteTrashItem(trashItemId: string, expectedRevision: number): Promise<{ purged: string[]; revision: number }> {
+    return request<{ purged: string[]; revision: number }>(
+      `/api/trash/${encodeURIComponent(trashItemId)}/purge`,
+      { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ expected_revision: expectedRevision }) },
+    );
+  },
+
+  permanentlyDeleteAllTrash(expectedRevision: number): Promise<{ purged: string[]; revision: number }> {
+    return request<{ purged: string[]; revision: number }>('/api/trash/purge', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ expected_revision: expectedRevision }),
+    });
   },
 
   listQuarantinedTrash(): Promise<{ items: QuarantinedTrashItem[] }> {
