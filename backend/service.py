@@ -438,6 +438,9 @@ class FamilyTreeService:
                 if status == "quarantined":
                     items.append(item)
                     continue
+                if status == "purging":
+                    items.append(item)
+                    continue
                 if status not in {"pending", "deleted", "restoring"}:
                     items.append(item)
                     continue
@@ -525,14 +528,40 @@ class FamilyTreeService:
             conn.close()
         if changed:
             self._write_trash_items(current, items)
+        for item in list(self._trash_document()["items"]):
+            if item.get("status") == "purging":
+                self._finish_purge_item(item["trash_item_id"])
+
+    def _finish_purge_item(self, trash_item_id: str) -> None:
+        current = self._trash_document()
+        item = next((row for row in current["items"] if row.get("trash_item_id") == trash_item_id), None)
+        if item is None or item.get("status") != "purging":
+            return
+        payload = item.get("payload") if isinstance(item.get("payload"), dict) else {}
+        person = payload.get("person") if isinstance(payload.get("person"), dict) else {}
+        avatar = person.get("avatar_path") if isinstance(person.get("avatar_path"), str) else ""
+        paths = item.get("purge_media_paths")
+        if not isinstance(paths, list):
+            paths = [avatar] if avatar else []
+            marker = {k: v for k, v in item.items() if k not in {"payload", "unions_after", "relations_after", "unknown_parent_slots_after"}}
+            marker["purge_media_paths"] = paths
+            current = self._write_trash_items(current, [marker if row.get("trash_item_id") == trash_item_id else row for row in current["items"]])
+        for media_path in paths:
+            if isinstance(media_path, str) and media_path and not self._avatar_is_referenced(media_path):
+                delete_media_file(self.workspace_dir, media_path)
+        latest = self._trash_document()
+        final = {"trash_item_id": item["trash_item_id"], "person_id": item["person_id"], "status": "permanently_deleted", "permanently_deleted_at": item.get("purge_started_at") or utc_now_iso()}
+        self._write_trash_items(latest, [final if row.get("trash_item_id") == trash_item_id else row for row in latest["items"]])
+
+    @_workspace_synchronized
+    def get_trash_snapshot(self) -> dict[str, Any]:
+        self._recover_pending_tombstones()
+        current = self._trash_document()
+        return {"items": [row for row in current["items"] if row.get("status") == "deleted"], "revision": current["revision"]}
 
     @_workspace_synchronized
     def list_trash(self) -> list[dict[str, Any]]:
-        self._recover_pending_tombstones()
-        return [
-            item for item in self._trash_document()["items"]
-            if item.get("status") == "deleted"
-        ]
+        return self.get_trash_snapshot()["items"]
 
     @_workspace_synchronized
     def list_quarantined_trash(self) -> list[dict[str, Any]]:
@@ -665,6 +694,39 @@ class FamilyTreeService:
             return {"deleted": deleted.to_dict(), "trash_item_id": item_id}
         finally:
             conn.close()
+
+    @_workspace_synchronized
+    def permanently_delete_trash_item(self, trash_item_id: str, expected_revision: int) -> dict[str, Any]:
+        self._recover_pending_tombstones()
+        current = self._trash_document()
+        if type(expected_revision) is not int or expected_revision != current["revision"]:
+            raise ConflictError("A Lomtár időközben megváltozott. Frissítsd a listát.", code="TRASH_REVISION_CONFLICT")
+        item = next((row for row in current["items"] if row.get("trash_item_id") == trash_item_id and row.get("status") == "deleted"), None)
+        if item is None:
+            raise NotFoundError("A Lomtár-bejegyzés nem található.")
+        generation = self._advance_undo_generation()
+        marker = {**item, "status": "purging", "purge_started_at": utc_now_iso(), "purge_generation": generation}
+        self._write_trash_items(current, [marker if row.get("trash_item_id") == trash_item_id else row for row in current["items"]])
+        self._finish_purge_item(trash_item_id)
+        return {"purged": [trash_item_id], "revision": self._trash_document()["revision"]}
+
+    @_workspace_synchronized
+    def permanently_delete_all_trash(self, expected_revision: int) -> dict[str, Any]:
+        self._recover_pending_tombstones()
+        current = self._trash_document()
+        if type(expected_revision) is not int or expected_revision != current["revision"]:
+            raise ConflictError("A Lomtár időközben megváltozott. Frissítsd a listát.", code="TRASH_REVISION_CONFLICT")
+        targets = [row for row in current["items"] if row.get("status") == "deleted"]
+        if not targets:
+            return {"purged": [], "revision": current["revision"]}
+        generation = self._advance_undo_generation()
+        ids = {row["trash_item_id"] for row in targets}
+        now = utc_now_iso()
+        marked = [{**row, "status": "purging", "purge_started_at": now, "purge_generation": generation} if row.get("trash_item_id") in ids else row for row in current["items"]]
+        self._write_trash_items(current, marked)
+        for item_id in sorted(ids):
+            self._finish_purge_item(item_id)
+        return {"purged": sorted(ids), "revision": self._trash_document()["revision"]}
 
     @_workspace_synchronized
     def restore_person_from_trash(self, trash_item_id: str) -> dict[str, Any]:
@@ -982,7 +1044,7 @@ class FamilyTreeService:
             conn.close()
         for item in self._trash_document()["items"]:
             if item.get("status") not in {
-                "pending", "deleted", "restoring", "quarantined"
+                "pending", "deleted", "restoring", "purging", "quarantined"
             }:
                 continue
             payload = item.get("payload")
