@@ -643,8 +643,8 @@ def replace_workspace(
     prepared_workspace: str | Path,
     *,
     preserve_undo_generation: bool = False,
-) -> None:
-    """Install a validated workspace, invalidating stale Undo unless explicitly preserved."""
+) -> dict[str, object]:
+    """Install a validated workspace and return its installed metadata under lock."""
     root = Path(workspace_dir).resolve()
     prepared = Path(prepared_workspace).resolve()
     with workspace_operation(root):
@@ -810,3 +810,13 @@ def replace_workspace(
             ):
                 shutil.rmtree(transaction)
             raise
+
+        try:
+            installed_metadata = json.loads((root / "meta.json").read_text(encoding="utf-8"))
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise WorkspaceRecoveryError(
+                "A telepített workspace metaadata nem olvasható vissza."
+            ) from exc
+        if not isinstance(installed_metadata, dict):
+            raise WorkspaceRecoveryError("A telepített workspace metaadata hibás szerkezetű.")
+        return installed_metadata
