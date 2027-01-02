@@ -256,7 +256,7 @@ class FamilyTreeRequestHandler(BaseHTTPRequestHandler):
             return
 
         if path == "/api/trash":
-            self._send_json(200, {"items": self.service.list_trash()})
+            self._send_json(200, self.service.get_trash_snapshot())
             return
 
         if path == "/api/trash/quarantine":
