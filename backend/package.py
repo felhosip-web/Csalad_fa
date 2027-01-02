@@ -795,10 +795,10 @@ def import_ftree_package_checked(
         )
         write_workspace_meta(staging, final_meta)
         final_meta = finalize_workspace(staging)
-        replace_workspace(workspace_dir, staging)
-        # Replacement may advance undo.json and refresh its checksum in meta.json.
-        # Return metadata for the installed workspace, not the pre-swap staging copy.
-        final_meta = read_workspace_meta(Path(workspace_dir))
+        # Capture the metadata from this replacement transaction while its
+        # workspace lock is still held; do not reread a potentially newer workspace.
+        installed_metadata = replace_workspace(workspace_dir, staging)
+        final_meta = TreeMeta(**installed_metadata)
 
     return final_meta, legacy_warning
 
