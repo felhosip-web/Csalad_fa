@@ -116,6 +116,11 @@ def _validate_document(value: Any, *, kind: str) -> dict[str, Any]:
             raise WorkspaceRecoveryError(f"A {filename} egyik bejegyzéséből hiányzik a személyazonosító.")
         if status == "permanently_deleted":
             continue
+        if status == "purging" and "payload" not in entry:
+            paths = entry.get("purge_media_paths", [])
+            if not isinstance(paths, list) or any(not isinstance(path, str) for path in paths):
+                raise WorkspaceRecoveryError(f"A {filename} purge_media_paths mezője érvénytelen.")
+            continue
 
         payload = entry.get("payload")
         require_row(payload, {"person": dict}, "payload")
