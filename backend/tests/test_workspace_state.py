@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import json
 from pathlib import Path
 import tempfile
@@ -456,10 +457,14 @@ class WorkspaceStateFileTests(unittest.TestCase):
             initialize_workspace(staged)
             finalize_workspace(staged)
 
-            replace_workspace(destination, staged)
+            installed_metadata = replace_workspace(destination, staged)
 
             self.assertTrue((destination / "family.db").is_file())
             self.assertEqual(read_state_file(destination, "undo")["undo_generation"], 1)
+            self.assertEqual(
+                installed_metadata["checksums"][UNDO_FILE],
+                hashlib.sha256((destination / UNDO_FILE).read_bytes()).hexdigest(),
+            )
 
     def test_ordinary_undo_preserves_remaining_history(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
