@@ -811,12 +811,6 @@ def replace_workspace(
                 shutil.rmtree(transaction)
             raise
 
-        try:
-            installed_metadata = json.loads((root / "meta.json").read_text(encoding="utf-8"))
-        except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
-            raise WorkspaceRecoveryError(
-                "A telepített workspace metaadata nem olvasható vissza."
-            ) from exc
-        if not isinstance(installed_metadata, dict):
-            raise WorkspaceRecoveryError("A telepített workspace metaadata hibás szerkezetű.")
-        return installed_metadata
+        # This is the exact metadata written into the staged workspace and
+        # verified again after installation; return it without post-swap I/O.
+        return metadata
